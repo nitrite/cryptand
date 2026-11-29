@@ -166,7 +166,7 @@ impl ProfileConstants {
                 vlog_min: 2048,
                 blob_threshold: 262144,
                 l0_trigger: 4,
-                fanout: 8,
+                fanout: 4, // F-231: was 8; inline WA 7.7x -> 4.6x (P2, 4M x 1000 B)
                 tier_width: 4,
                 overlap_bound: 2,
                 level_count: 4,

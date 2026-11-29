@@ -334,7 +334,7 @@ impl Default for Superblock {
             page_codec: 0,
             cipher: 0,
             level_count: 4,
-            fanout: 8,
+            fanout: 4,
             l0_trigger: 4,
             tier_width: 4,
             memtable_shards: 8,

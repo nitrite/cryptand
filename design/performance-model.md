@@ -22,7 +22,7 @@ The `desktop` profile unless stated; `12-profiles.md` gives the others, and
 | page size | 8192 B; payload 8160 B. §2's leaf arithmetic is quoted at 4096 B so it can be read against the `mobile` profile too; at 8 KiB every fanout below doubles and every height shrinks by one bucket |
 | `vlog_min` | 256 B — values at or above this go to the value log |
 | `blob_threshold` | 256 KiB |
-| `fanout` (T) | 8 |
+| `fanout` (T) | 4 (8 until F-231) |
 | levels (L) | 4 at 10⁷ documents |
 | `l0_trigger` | 4 |
 | `overlap_bound` | 2 |

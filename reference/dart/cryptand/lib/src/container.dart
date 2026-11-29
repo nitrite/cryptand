@@ -203,7 +203,7 @@ enum Profile {
   // 639-byte reference document in the value log: a pwrite per write, a second
   // fetch per read, and a vlog_segment_bytes extent preallocated to hold what
   // fits in the tree.
-  desktop(3, 8192, 2048, 4, 8, 4, 2, 32 << 20, 64 << 20, 150, 20, 256, 16, 10),
+  desktop(3, 8192, 2048, 4, 4, 4, 2, 32 << 20, 64 << 20, 150, 20, 256, 16, 10),
   server(4, 16384, 4096, 8, 10, 6, 3, 128 << 20, 256 << 20, 150, 25, 1024, 16, 10);
 
   const Profile(

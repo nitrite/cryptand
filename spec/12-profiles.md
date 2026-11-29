@@ -29,7 +29,7 @@ converted to the other by ordinary compaction.
 | **`vlog_min`** (MUST be ≤ `page_size`/4) | **1024** | **1024** | **2048** | **4096** |
 | `blob_threshold` | 65536 | 131072 | 262144 | 262144 |
 | **`l0_trigger`** | 2 | 4 | 4 | 8 |
-| **`fanout`** | 4 | 6 | 8 | 10 |
+| **`fanout`** | 4 | 6 | 4 | 10 |
 | **`tier_width`** | 2 | 3 | 4 | 6 |
 | **`overlap_bound`** | 1 | 2 | 2 | 3 |
 | segment target size | 2 MiB | 8 MiB | 32 MiB | 128 MiB |

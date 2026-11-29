@@ -188,7 +188,7 @@ final class LevelPolicy {
     this.tierWidth = 4,
     this.overlapBound = 2,
     this.levelCount = 4,
-    this.fanout = 8,
+    this.fanout = 4,
   });
 
   /// L0 segments before compaction.

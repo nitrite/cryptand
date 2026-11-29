@@ -217,7 +217,7 @@ void main() {
       expect(Profile.desktop.pageSize, 8192);
       expect(Profile.desktop.vlogMin, 2048);
       expect(Profile.server.vlogMin, 4096);
-      expect(Profile.desktop.fanout, 8);
+      expect(Profile.desktop.fanout, 4); // F-231
       expect(Profile.desktop.filterBitsUpper, 16);
       expect(Profile.desktop.filterBitsLast, 10);
       expect(Profile.server.pageSize, 16384);

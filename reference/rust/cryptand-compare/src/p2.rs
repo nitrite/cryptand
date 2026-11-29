@@ -122,7 +122,12 @@ fn main() {
     let mut db: Box<dyn Kv> = match engine {
         "cryptand" => {
             std::fs::create_dir_all(path).unwrap();
-            Box::new(C(Engine::create(&path.join("db.cff"), Profile::Desktop).unwrap(), path.join("db.cff"), Default::default()))
+            let mut e = Engine::create(&path.join("db.cff"), Profile::Desktop).unwrap();
+            // Experiment knob (F-231): P2_FANOUT overrides the in-memory policy only.
+            if let Ok(f) = std::env::var("P2_FANOUT") {
+                e.policy.fanout = f.parse().unwrap();
+            }
+            Box::new(C(e, path.join("db.cff"), Default::default()))
         }
         "fjall" => {
             let db = fjall::Database::open(fjall::Config::new(path)).unwrap();
