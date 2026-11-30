@@ -128,11 +128,13 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. P2 rerun (human 11-28: both rows) running: `~/p2.sh`, 40 GB x 3 overwrites, rows 1000 B (inline) and
-   4096 B (separated), cryptand/fjall/rocksdb, out `runs/p2b/<engine>-<bytes>.out|.rc`, `done`. Then fill
-   RESULTS.md + README, and revise performance-model P2 for the inline row (it still assumes vlog_min 256).
+1. Human: pick the F-233 policy (inline WA ~1.8x fjall on disk, grows with size). Until then no P2
+   numbers go in RESULTS.md: every Cryptand device figure before F-232 (`runs/p2b`, `runs/p2c`,
+   F-231 sweep) was under-counted. After: rerun P2 both rows on the idle remote with the fixed
+   harness, plus fjall (killed, rc 143, cause unknown) and RocksDB 1000 B (ENOSPC at 99 GB).
 
 ## Log
+- 11-30: P2 runs done. F-232 fixed (harness read process disk bytes; Darwin misses unsynced writeback). F-233 filed: inline WA 1.8x fjall; L1-push-down variant worse, reverted.
 - 11-29: F-231 fixed (human: desktop fanout 8 -> 4, R+J+D + spec 12): 7.7x -> 4.6x at 4 GB; gate quick green; Cryptand P2 rerun queued (`~/p2c.sh`, `runs/p2c/`).
 - 11-28: F-231 filed: inline WA is the all-or-nothing last-level push (L2->L3 ~6.9x of the total).
 - 11-28: F-230 diagnosed (inline values, not a defect); P2 rerun at 40 GB, two rows, launched.

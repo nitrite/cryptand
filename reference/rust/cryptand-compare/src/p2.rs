@@ -3,7 +3,7 @@
 //!
 //! `p2 ENGINE PATH N VALUE_BYTES MULT` loads N keys, then N*MULT uniform-random
 //! overwrites, one barrier (no fsync) every 100k ops. Device bytes come from
-//! the kernel's per-process counter (Darwin `ri_diskio_byteswritten`, Linux
+//! the kernel (Darwin: whole-disk IOBlockStorageDriver bytes, box idle; Linux:
 //! `/proc/self/io` write_bytes), not the file size. ENGINE: cryptand|fjall|rocksdb.
 
 use std::time::Instant;
@@ -15,23 +15,25 @@ use cryptand::value::Value;
 const TREE: u32 = 16;
 const BARRIER: u64 = 100_000;
 
+// F-232: Darwin's per-process `ri_diskio_byteswritten` misses writeback the
+// kernel does for unsynced buffered writes (Cryptand at `Durability::Os` read
+// 0.49-0.79x of the disk's own count; fjall, which fsyncs, 0.99x). Read the
+// whole-disk counter instead: the box must be otherwise idle during a run.
+// `settle` syncs first; only the readings behind `wa_steady` do, since a sync
+// at every progress line writes pages a later overwrite would have absorbed.
 #[cfg(target_os = "macos")]
-fn device_written() -> u64 {
-    let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    // SAFETY: `ri` is a valid, writable rusage_info_v2 and RUSAGE_INFO_V2 names that layout.
-    let rc = unsafe {
-        libc::proc_pid_rusage(
-            std::process::id() as i32,
-            libc::RUSAGE_INFO_V2,
-            &mut ri as *mut _ as *mut libc::rusage_info_t,
-        )
-    };
-    assert_eq!(rc, 0, "proc_pid_rusage");
-    ri.ri_diskio_byteswritten
+fn device_written(settle: bool) -> u64 {
+    if settle {
+        // SAFETY: sync(2) takes no arguments.
+        unsafe { libc::sync() };
+    }
+    let out = std::process::Command::new("ioreg").args(["-c", "IOBlockStorageDriver", "-r", "-k", "Statistics"]).output().unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.split("\"Bytes (Write)\"=").skip(1).map(|t| t.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse::<u64>().unwrap()).sum()
 }
 
 #[cfg(not(target_os = "macos"))]
-fn device_written() -> u64 {
+fn device_written(_settle: bool) -> u64 {
     let s = std::fs::read_to_string("/proc/self/io").unwrap();
     s.lines().find_map(|l| l.strip_prefix("write_bytes: ")).unwrap().trim().parse().unwrap()
 }
@@ -150,12 +152,12 @@ fn main() {
     };
 
     println!("# p2 engine={engine} n={n} value_bytes={vlen} overwrites={}", n * mult);
-    let dev0 = device_written();
+    let dev0 = device_written(true);
     let t = Instant::now();
     let mut buf = Vec::with_capacity(vlen);
     let mut logical = 0u64;
     let report = |db: &dyn Kv, phase: &str, ops: u64, logical: u64, t: &Instant| {
-        let dev = device_written() - dev0;
+        let dev = device_written(false) - dev0;
         println!(
             "phase={phase} ops={ops} logical={logical} device={dev} wa={:.3} secs={:.0}{}",
             dev as f64 / logical.max(1) as f64,
@@ -179,7 +181,7 @@ fn main() {
     db.barrier();
     report(&*db, "load", n, logical, &t);
     let load_logical = logical;
-    let load_dev = device_written() - dev0;
+    let load_dev = device_written(true) - dev0;
 
     let total = n * mult;
     let mut seed = 0x51ED_C0DEu64;
@@ -200,7 +202,7 @@ fn main() {
     db.barrier();
     report(&*db, "final", n + total, logical, &t);
     drop(db);
-    let dev = device_written() - dev0;
+    let dev = device_written(true) - dev0;
     println!(
         "{engine}_wa_steady={:.3} unit=ratio",
         (dev - load_dev) as f64 / (logical - load_logical).max(1) as f64
