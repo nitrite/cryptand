@@ -3108,6 +3108,24 @@ impl Engine {
             to: job.target_level,
             bytes: job.bytes_written,
         });
+        // F-233: levels by size. With a fixed `level_count` the level above the
+        // last must grow to last/fanout in place, rewriting itself at every
+        // fill, and the last level grows with the database (inline P2 at 40 GB:
+        // steady WA 12.8). Once the last level holds more than
+        // `l0_trigger x segment_target_bytes x fanout^last`, a new empty last level opens
+        // below it; the old one, disjoint, is a valid one-group tiered level.
+        // 00 §: `level_count` is "levels currently in use", 1..16.
+        let last = self.policy.last_level();
+        if job.target_level == last && self.policy.level_count < 16 {
+            let base = self.policy.l0_trigger.max(1) as u64 * self.profile.segment_target_bytes as u64;
+            let cap = (0..last).fold(base, |b, _| b.saturating_mul(self.policy.fanout.max(2) as u64));
+            let refs = self.healthy_refs_at(last)?;
+            if self.level_bytes(&refs) > cap {
+                self.policy.level_count += 1;
+                self.sb.level_count = self.policy.level_count;
+                self.profile.level_count = self.policy.level_count;
+            }
+        }
         Ok(())
     }
 
@@ -3158,10 +3176,11 @@ impl Engine {
     /// free ones, and the file ended at 3 789 pages where 3 364 held the same
     /// data. The Java engine already publishes each compaction it runs.
     pub fn compact(&mut self) -> Result<()> {
-        let last = self.policy.last_level();
         self.flush()?;
         let mut compacted = false;
         loop {
+            // F-233: a compaction into the last level can open a new one.
+            let last = self.policy.last_level();
             let mut all: Vec<SegmentRef> = Vec::new();
             for level in 0..=last {
                 all.extend(self.healthy_refs_at(level)?);

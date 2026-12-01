@@ -315,7 +315,8 @@ final class Engine {
   final int? segmentTargetBytes;
 
   final LocalityPolicy policy;
-  final LevelPolicy levels;
+  /// F-233: `levelCount` grows with the data (levels by size).
+  LevelPolicy levels;
 
   /// Whether segments carry a §2.4 filter. Off is the second control for
   /// prediction P10, and it is also what `filter_page = 0` means on disk.
@@ -1886,8 +1887,14 @@ final class Engine {
     // Merging one level at a time put L0 into the last level while L1 still
     // held older versions, so §5's condition 3 failed silently: a tombstone was
     // dropped over a version outside the job, and the key came back.
-    final upper = [for (var l = 0; l < lastLevel; l++) ...refsAt(l)];
-    if (upper.isNotEmpty) _compactInto(upper, lastLevel);
+    // F-233: a compaction into the last level can open a new one, so repeat
+    // until nothing is left above whichever level is last.
+    for (var last = -1; last != lastLevel;) {
+      last = lastLevel;
+      final upper = [for (var l = 0; l < last; l++) ...refsAt(l)];
+      if (upper.isEmpty) break;
+      _compactInto(upper, last);
+    }
     collectWhileOverDebt();
   }
 
@@ -2148,6 +2155,28 @@ final class Engine {
     }
     _levelCache.remove(job.target);
     _invalidateCandidateOrder();
+    // F-233: levels by size. Once the last level holds more than
+    // l0_trigger x segment_target_bytes x fanout^last, a new empty last level
+    // opens below it; the old one, disjoint, is a valid one-group tiered
+    // level. Otherwise the level above the last rewrites itself in place
+    // until it is last/fanout, and the last grows with the data.
+    final last = lastLevel;
+    if (job.target == last && levels.levelCount < 16) {
+      var cap = (levels.l0Trigger < 1 ? 1 : levels.l0Trigger) *
+          (segmentTargetBytes ?? profile.segmentTargetBytes);
+      for (var i = 0; i < last; i++) {
+        cap *= levels.fanout < 2 ? 2 : levels.fanout;
+      }
+      if (_bytesOf(refsAt(last)) > cap) {
+        levels = LevelPolicy(
+            l0Trigger: levels.l0Trigger,
+            tierWidth: levels.tierWidth,
+            overlapBound: levels.overlapBound,
+            levelCount: levels.levelCount + 1,
+            fanout: levels.fanout);
+        _invalidateCandidateOrder();
+      }
+    }
 
     if (job.levelled) pinnedBySnapshots = job.pinned;
     if (job.recluster) coldCollections++;

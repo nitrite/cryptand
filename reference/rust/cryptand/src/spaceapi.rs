@@ -70,7 +70,10 @@ impl SpaceApi for Engine {
                 self.pager.page_size, c.page_size
             ));
         }
+        let levels = self.sb.level_count;
         c.apply_to(&mut self.sb)?;
+        // F-233: levels grow with the data; a profile never takes one away.
+        self.sb.level_count = self.sb.level_count.max(levels);
         self.profile = ProfileConstants::from_superblock(&self.sb);
         self.policy = crate::engine::LevelPolicy {
             l0_trigger: self.sb.l0_trigger,

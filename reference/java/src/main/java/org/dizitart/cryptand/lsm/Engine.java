@@ -3061,6 +3061,20 @@ public final class Engine implements AutoCloseable {
             manifest.add(m);
         }
         sb.levelCount = Math.max(sb.levelCount, target + 1);
+        // F-233: levels by size. Once the last level holds more than
+        // l0_trigger x segment_target_bytes x fanout^last, a new empty last
+        // level opens below it; the old one, disjoint, is a valid one-group
+        // tiered level. Otherwise the level above the last rewrites itself in
+        // place until it is last/fanout, and the last grows with the data.
+        if (target >= last && sb.levelCount < 16) {
+            long cap = (long) Math.max(1, sb.l0Trigger) * sb.segmentTargetBytes;
+            for (int i = 0; i < last; i++) {
+                cap = cap > Long.MAX_VALUE / 16 ? Long.MAX_VALUE : cap * Math.max(2, sb.fanout);
+            }
+            if (bytesOf(manifest.at(last)) > cap) {
+                sb.levelCount = last + 2;
+            }
+        }
         republishLevels();
         compactions.incrementAndGet();
         publishSuperblock(visibleSeq);
@@ -4348,11 +4362,17 @@ public final class Engine implements AutoCloseable {
             // background compactor got here first there is nothing left to
             // compact below, and the stats are just as stale.
             vlogBytesAtLastLiveness = 0;
-            int last = lastLevel();
-            for (int l = 0; l < last; l++) {
-                if (!manifest.at(l).isEmpty()) {
-                    compactLevels(0, last - 1);
-                    return;
+            // F-233: a compaction into the last level can open a new one, so
+            // repeat until nothing is left above whichever level is last.
+            for (boolean moved = true; moved; ) {
+                moved = false;
+                int last = lastLevel();
+                for (int l = 0; l < last; l++) {
+                    if (!manifest.at(l).isEmpty()) {
+                        compactLevels(0, last - 1);
+                        moved = lastLevel() != last;
+                        break;
+                    }
                 }
             }
         } finally {

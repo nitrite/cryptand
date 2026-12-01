@@ -832,3 +832,27 @@ fn flush_writes_one_version_per_key_above_visible_seq() {
     assert_eq!(e.get_at(T, &k, Some(&s)).unwrap().unwrap(), b"v1".to_vec());
     e.release(&s);
 }
+
+#[test]
+fn levels_grow_with_the_last_level_and_survive_reopen() {
+    // F-233: once the last level outgrows `l0_trigger x segment_target_bytes x fanout^last`
+    // a new last level opens; data stays readable, verify stays clean, and the
+    // superblock carries the new count across a reopen.
+    let (t, mut e) = engine("levels-grow", Profile::Desktop);
+    e.profile.segment_target_bytes = 16384; // cap at L3: 4 x 16 KiB x 4^3 = 4 MiB
+    let v = [7u8; 100];
+    for i in 0..60000i64 {
+        e.put(T, &Value::NitriteId(i), &v).unwrap();
+    }
+    e.compact().unwrap();
+    e.commit(Durability::Sync).unwrap();
+    let grown = e.policy.level_count;
+    assert!(grown > 4, "level_count stayed {grown}");
+    assert!(e.verify().unwrap().of(Class::Corruption).is_empty());
+    drop(e);
+    let mut e = Engine::open(&t.path, None).unwrap();
+    assert_eq!(e.policy.level_count, grown);
+    for i in (0..60000i64).step_by(97) {
+        assert_eq!(e.get(T, &Value::NitriteId(i)).unwrap().as_deref(), Some(&v[..]));
+    }
+}

@@ -128,13 +128,13 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. Human: pick the F-233 direction. Both cheap policy tweaks failed (L1 push-down, in-place cap: 40 GB steady 12.8 -> 18.8);
-   the cost is the fixed 4-level shape. Options: more levels as the DB grows, or a leveled last-level push. Until then no P2
-   numbers go in RESULTS.md: every Cryptand device figure before F-232 (`runs/p2b`, `runs/p2c`,
-   F-231 sweep) was under-counted. After: rerun P2 both rows on the idle remote with the fixed
-   harness, plus fjall (killed, rc 143, cause unknown) and RocksDB 1000 B (ENOSPC at 99 GB).
+1. F-233 next step (human 12-01): segment-at-a-time push into the last level (L4->L5 392 GB at 40 GB is
+   the remaining cost). Then F-234 (Dart verify vs Java mutate on a small-segment file). P2 rerun for
+   RESULTS.md after both, on the idle remote with the fixed harness (F-232), plus fjall (rc 143) and
+   RocksDB 1000 B (ENOSPC).
 
 ## Log
+- 12-01: F-233 levels by size in R+J+D (40 GB steady 12.8 -> 10.6); F-234 filed (Dart verify after Java mutate).
 - 12-01: F-233 in-place cap tried at 40 GB: worse (12.8 -> 18.8, cost moved to L2->L2), reverted. Fixed-harness base: 40 GB steady 12.8, 8 GB 7.35 vs fjall 6.08.
 - 11-30: P2 runs done. F-232 fixed (harness read process disk bytes; Darwin misses unsynced writeback). F-233 filed: inline WA 1.8x fjall; L1-push-down variant worse, reverted.
 - 11-29: F-231 fixed (human: desktop fanout 8 -> 4, R+J+D + spec 12): 7.7x -> 4.6x at 4 GB; gate quick green; Cryptand P2 rerun queued (`~/p2c.sh`, `runs/p2c/`).
