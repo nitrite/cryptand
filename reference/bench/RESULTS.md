@@ -336,6 +336,7 @@ RocksDB uses the `nitrite-rocksdb-adapter` config. Logs: remote `bench/runs/p2e`
 | row | engine | load WA | total WA | steady WA | file at end | time |
 |---|---|---:|---:|---:|---:|---:|
 | 1000 B (inline, under vlog_min 2048) | Cryptand | 5.88 | 9.56 | 10.78 | 107 GB | 4826 s |
+| 1000 B (value log, `P2_VLOG_MIN=512`) | Cryptand | 2.04 | 2.91 | 3.19 | 108 GB | 12523 s |
 | 1000 B | RocksDB | 4.30 | 5.45 | 5.84 | 93 GB | 1602 s |
 | 1000 B | fjall | 2.11 | no result: 7.07 at 77.2M of 158.4M ops, then killed (rc 143, cause unknown) | — | — | — |
 | 4096 B (value log) | Cryptand | 1.84 | 2.32 | 2.49 | 103 GB | 4581 s |
@@ -350,6 +351,12 @@ Against P2: the 4096 B row lands on the model (predicted 2.3x, measured 2.32
 total, 2.49 steady). The 1000 B row misses: values below `vlog_min` stay in the
 key index, and Cryptand writes 1.75x more device bytes than RocksDB (9.56 vs
 5.45). The fjall and RocksDB 4096 B ratios are still unmeasured.
+
+With `vlog_min` lowered to 512 (runs/p2v, 12-03), 1000 B values go to the
+value log: steady WA 3.19, 3.4x below inline and 1.8x below RocksDB, but the
+run took 2.6x as long as inline, from repeated 15-22 min commit stalls
+(F-235 promotion reads, F-236 GC holding every live record). The default
+`vlog_min` stays until both are fixed; changing it is a spec 12 decision.
 
 ## Running it
 

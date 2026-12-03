@@ -132,6 +132,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    rows, RocksDB 1000 B (5.45 vs Cryptand 9.56: inline P2 refuted). Missing: RocksDB 4096 B (ENOSPC,
    rerun needs ~120 GB free, `ulimit -n 10240`), fjall both rows (1000 B killed rc 143, 4096 B hung
    9 h at 0 % CPU: file a finding). Human 12-03: reruns "not now". F-234 still open.
+   vlog_min=512 at 1000 B (runs/p2v): steady WA 3.19 vs inline 10.78, RocksDB 5.84, but 2.6x slower
+   (F-235, F-236 stalls). Dart p2 memory run (runs/p2d/dart-1000.*) started 12-03 12:04.
 
 ## Log
 - 12-03: P2e results in RESULTS §9, README, performance-model; RocksDB 4096 ENOSPC, fjall 4096 hung, fjall 1000 killed.
@@ -145,6 +147,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 - 11-28: 6.8 launched (p2 harness, adapter RocksDB config); Cryptand P2 failed, F-230 filed.
 - 11-28: F-229 fixed (D phrase gap = J/R rule, spec 07 §3); gate quick green on remote.
 - 11-28: remote cleaned (129 GB free); A1.4 done (Rust full-text, step 14), F-227 fixed, F-228/F-229 filed; gate quick green.
+- 12-03: P2 vlog_min=512 run: steady WA 3.19 (RESULTS §9); F-235, F-236 filed; Dart tool/p2.dart run queued.
 - 11-27: soak6 PASS (F-226 fixed); 6.7 ticked, soak results in RESULTS.md §8.
 - 11-12: F-225 (Dart free tags = published id, 01 §6 note); F-224 residual documented; gate quick green on remote; soak3 R->J->D launched.
 - 11-12: review of F-205..F-221: F-222 (claim/floor race) and F-223 (failed commit lost catalog edits) found and fixed; F-212 re-fixed; CI failures read and fixed; CI 26/26 green (A1.3 done). F-224: Dart periodic beat (clock isolate), gate green, CI 26/26 (run 43141265762). A push run can stick queued with no jobs: `gh workflow run CI --ref dart-storage`.
