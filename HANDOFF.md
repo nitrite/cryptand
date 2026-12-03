@@ -128,14 +128,17 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. P2 (6.8) half done (runs/p2e, RESULTS §9, model note in performance-model §3.5): Cryptand both
-   rows, RocksDB 1000 B (5.45 vs Cryptand 9.56: inline P2 refuted). Missing: RocksDB 4096 B (ENOSPC,
-   rerun needs ~120 GB free, `ulimit -n 10240`), fjall both rows (1000 B killed rc 143, 4096 B hung
-   9 h at 0 % CPU: file a finding). Human 12-03: reruns "not now". F-234 still open.
-   vlog_min=512 at 1000 B (runs/p2v): steady WA 3.19 vs inline 10.78, RocksDB 5.84, but 2.6x slower
-   (F-235, F-236 stalls). Dart p2 memory run (runs/p2d/dart-1000.*) started 12-03 12:04.
+1. Read the F-235/F-236 verify run (remote `~/p2fix.sh`, launched 12-03 15:35 IST on 6898fd6): out
+   `reference/bench/runs/p2fix/` (`rust-1000.out`, `rust-footprint.log`, then `dart-1000.*`, `done`).
+   PASS = Rust footprint stays near the ~350 MB of the old early phase (was 7.8 GB) with no multi-minute
+   gap between progress lines; Dart peak well under the pre-fix 4.8 GB RSS (`runs/p2d-prefix`, stopped
+   at 99M overwrite ops). Then put the numbers in RESULTS §9 and FINDINGS F-235/F-236. Next code: `collect()`
+   (debt pass) still rewrites the whole cold tier at once; promotion still reads hot values one at a time.
+   Remote clone's old uncommitted edits saved in `~/cryptand-patches/remote-dirty-12-03.diff` (+ stash).
+   P2 RocksDB 4096 / fjall reruns: human 12-03 "not now"; F-234 open.
 
 ## Log
+- 12-03: F-236/F-235 fixed R+D (bounded vlog GC pass, Dart per-segment dead tally, promotion charged to step); P2 verify rerun launched (runs/p2fix).
 - 12-03: P2e results in RESULTS §9, README, performance-model; RocksDB 4096 ENOSPC, fjall 4096 hung, fjall 1000 killed.
 - 12-01: F-233 closed at levels by size (human: no segment push); P2 final rerun launched (runs/p2e).
 - 12-01: F-233 levels by size in R+J+D (40 GB steady 12.8 -> 10.6); F-234 filed (Dart verify after Java mutate).
