@@ -303,7 +303,10 @@ the security pass in [`reference/HARDENING.md`](reference/HARDENING.md).
 | **P4** mechanism | ~10× for a projection | **11.1×** one field, 6.5× two |
 | **P3** write concurrency | near-linear to 8–16 threads | **14.8×** at 32 writer threads with p50 flat — but **only in a durable mode**; without the barrier it peaks at two threads, and that number measures the host's write path, not this design |
 
-**Still unmeasured:** P2, write amplification against Fjall and RocksDB on
-sustained random writes much larger than RAM. Every other figure in `design/`
+**P2, partly measured** (write amplification on 40 GB of random overwrites,
+`reference/bench/RESULTS.md` §9): with 4 KB values in the value log Cryptand
+writes **2.32×** the logical bytes, as predicted, but the fjall and RocksDB runs
+for that row did not finish. With 1000 B values, which stay inline, it
+**misses**: 9.56× against RocksDB's 5.45×. Every other figure in `design/`
 remains an analytic prediction, labelled as such, with the measurement that
 would confirm or refute it.

@@ -200,6 +200,14 @@ hot tier and the promotion write entirely (`spec/04-segments.md` §6.3, §10). S
 the bad case is the one the format has an explicit path around, and the
 benchmark must exercise both.
 
+*Measured (12-03, `reference/bench/RESULTS.md` §9).* The model above holds only
+for values at or above `vlog_min` (2048 under `desktop`). With 4096 B values
+Cryptand measured 2.32× total, 2.49× steady, on the 2.3× midpoint. Smaller
+values stay inline in the key index, and every compaction level rewrites them.
+At 1000 B Cryptand measured **9.56× total** against RocksDB's 5.45×, so for
+inline values P2 is refuted rather than unmeasured. Comparisons with Fjall,
+and with RocksDB at 4096 B, are still open.
+
 ## 4. Write concurrency
 
 | engine | scaling limit |
@@ -707,7 +715,7 @@ write-ahead log, lazy levelling, and per-writer append streams.
 | | claim | confidence |
 |---|---|---|
 | P1 | segment height ≤ 4 below 613 M docs; key-index interior ≤ 2 MiB per 10⁷ docs | high — arithmetic |
-| P2 | **1.4–1.6× fewer device bytes than Fjall, 4–9× fewer than RocksDB, on sustained random writes ≫ RAM** | medium-high — the missing WAL is structural; the GC term is the risk |
+| P2 | **1.4–1.6× fewer device bytes than Fjall, 4–9× fewer than RocksDB, on sustained random writes ≫ RAM** | medium-high — the missing WAL is structural; the GC term is the risk. Measured 12-03: holds at 4096 B (2.32×), refuted for inline values (1000 B: 9.56× vs RocksDB 5.45×), §3.5 |
 | P3 | **≥ 2× RocksDB and ≥ 3× Fjall at 16 writer threads** | medium-high — Fjall as used is single-writer; RocksDB has one WAL |
 | P4 | reads at parity on whole documents, ≥ 3× MVStore on projections, ≥ 5× on key-only scans | medium-high |
 | P5 | paged scan ~1.0–1.2× full scan; Rust's 40.4× collapses | **high** — cause known, directly fixed |

@@ -128,13 +128,13 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. P2 final rerun running on the remote (12-01, `~/p2e.sh`, log `~/p2e.log`, out `runs/p2e/`, done
-   when `runs/p2e/done` says ok): 40 GB, 1000 B and 4096 B rows, Cryptand/fjall/RocksDB, fixed harness
-   (F-232) + levels by size (F-233). Watch fjall (rc 143 last time) and RocksDB 1000 B (ENOSPC). Then
-   fill RESULTS.md and README, revise the P2 model for the inline row. F-233 stopped here (human 12-01:
-   segment push not built, est. <=10%); F-234 still open.
+1. P2 (6.8) half done (runs/p2e, RESULTS §9, model note in performance-model §3.5): Cryptand both
+   rows, RocksDB 1000 B (5.45 vs Cryptand 9.56: inline P2 refuted). Missing: RocksDB 4096 B (ENOSPC,
+   rerun needs ~120 GB free, `ulimit -n 10240`), fjall both rows (1000 B killed rc 143, 4096 B hung
+   9 h at 0 % CPU: file a finding). Human 12-03: reruns "not now". F-234 still open.
 
 ## Log
+- 12-03: P2e results in RESULTS §9, README, performance-model; RocksDB 4096 ENOSPC, fjall 4096 hung, fjall 1000 killed.
 - 12-01: F-233 closed at levels by size (human: no segment push); P2 final rerun launched (runs/p2e).
 - 12-01: F-233 levels by size in R+J+D (40 GB steady 12.8 -> 10.6); F-234 filed (Dart verify after Java mutate).
 - 12-01: F-233 in-place cap tried at 40 GB: worse (12.8 -> 18.8, cost moved to L2->L2), reverted. Fixed-harness base: 40 GB steady 12.8, 8 GB 7.35 vs fjall 6.08.

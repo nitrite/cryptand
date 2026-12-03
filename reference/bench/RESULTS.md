@@ -325,6 +325,32 @@ all verify sound and no RSS / fd / file-size growth from first to last third.
 Rust's earlier soaks (soak3, soak5) failed on RSS from macOS malloc keeping
 freed compaction buffers resident (F-226). Logs: remote `bench/runs/soak3`, `soak6`.
 
+## 9. Write amplification (P2, PLAN 6.8), 12-01 to 12-03
+
+Remote M1 16 GB, internal SSD. `cryptand-compare` bin `p2` at 5f46c63 (after
+F-232 disk counter, F-233 levels by size), Rust engines, desktop profile.
+40 GB loaded in random order, then 3x the dataset in uniform-random overwrites.
+WA = device bytes / logical bytes, device bytes from the process disk counter.
+RocksDB uses the `nitrite-rocksdb-adapter` config. Logs: remote `bench/runs/p2e`.
+
+| row | engine | load WA | total WA | steady WA | file at end | time |
+|---|---|---:|---:|---:|---:|---:|
+| 1000 B (inline, under vlog_min 2048) | Cryptand | 5.88 | 9.56 | 10.78 | 107 GB | 4826 s |
+| 1000 B | RocksDB | 4.30 | 5.45 | 5.84 | 93 GB | 1602 s |
+| 1000 B | fjall | 2.11 | no result: 7.07 at 77.2M of 158.4M ops, then killed (rc 143, cause unknown) | — | — | — |
+| 4096 B (value log) | Cryptand | 1.84 | 2.32 | 2.49 | 103 GB | 4581 s |
+| 4096 B | RocksDB | 3.81 | no result: 4.59 at 15.6M of 29.2M overwrites, ENOSPC | — | — | — |
+| 4096 B | fjall | 2.07 | no result: 4.81 at 834 s, then hung (no progress for 9 h at 0 % CPU), killed | — | — | — |
+
+Partial WAs are cumulative up to that point and not comparable to a total.
+RocksDB 1000 B first failed on the 256 open-files default; it ran under
+`ulimit -n 10240`.
+
+Against P2: the 4096 B row lands on the model (predicted 2.3x, measured 2.32
+total, 2.49 steady). The 1000 B row misses: values below `vlog_min` stay in the
+key index, and Cryptand writes 1.75x more device bytes than RocksDB (9.56 vs
+5.45). The fjall and RocksDB 4096 B ratios are still unmeasured.
+
 ## Running it
 
 ```bash
