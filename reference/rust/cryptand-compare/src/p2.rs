@@ -129,6 +129,11 @@ fn main() {
             if let Ok(f) = std::env::var("P2_FANOUT") {
                 e.policy.fanout = f.parse().unwrap();
             }
+            // Experiment knob: P2_VLOG_MIN sets this database's stored vlog_min (spec cap page/4).
+            if let Ok(m) = std::env::var("P2_VLOG_MIN") {
+                e.sb.vlog_min = m.parse().unwrap();
+                cryptand::limits::check_vlog_min(e.sb.vlog_min, e.sb.page_size()).unwrap();
+            }
             Box::new(C(e, path.join("db.cff"), Default::default()))
         }
         "fjall" => {
