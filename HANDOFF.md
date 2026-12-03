@@ -128,17 +128,17 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. Read the F-235/F-236 verify run (remote `~/p2fix.sh`, launched 12-03 15:35 IST on 6898fd6): out
-   `reference/bench/runs/p2fix/` (`rust-1000.out`, `rust-footprint.log`, then `dart-1000.*`, `done`).
-   PASS = Rust footprint stays near the ~350 MB of the old early phase (was 7.8 GB) with no multi-minute
-   gap between progress lines; Dart peak well under the pre-fix 4.8 GB RSS (`runs/p2d-prefix`, stopped
-   at 99M overwrite ops). Then put the numbers in RESULTS §9 and FINDINGS F-235/F-236. p2fix runs 6898fd6,
-   before the bounded debt pass (R+J+D, next commit): rerun P2 after it for the debt-pass numbers. Promotion
-   still reads hot values one at a time.
-   Remote clone's old uncommitted edits saved in `~/cryptand-patches/remote-dirty-12-03.diff` (+ stash).
-   P2 RocksDB 4096 / fjall reruns: human 12-03 "not now"; F-234 open.
+1. Read the P2 run on f18e3d9 (remote `~/p2g.sh`, launched 12-03 ~19:10 IST, F-235..F-238 all in): out
+   `reference/bench/runs/p2g/` (`rust-1000.out`, `rust-footprint.log`, `dart-1000.*`, `done`). PASS = no
+   multi-minute gap between progress lines (p2fix on 6898fd6 still had 600-800 s gaps: debt pass and
+   in-merge promotion, both fixed since), Rust footprint near p2fix's 674 MB peak, Dart well under 4.8 GB.
+   Then RESULTS §9 and FINDINGS F-235/F-236/F-237.
+   p2fix (6898fd6) Rust: steady WA 3.00 (was 3.19), footprint peak 674 MB (was 7.8 GB), 11665 s; Dart was
+   at peak 1.7 GB RSS when stopped (old code). Open: promotion moves one whole segment per step
+   (ponytail in R `promote_step`); F-234. P2 RocksDB 4096 / fjall reruns: human 12-03 "not now".
 
 ## Log
+- 12-03: F-237 promotion per hot segment, sequential (R+J+D, spec 04 §6.3); F-238 Dart verify dead-cell exemption; gates green; Java crash sweep (every write, seeds 0..40) clean; P2 rerun on f18e3d9 (runs/p2g).
 - 12-03: F-236 debt pass bounded R+J+D (streaming cold-run merge; Dart's whole-level recluster replaced); gates green.
 - 12-03: F-236/F-235 fixed R+D (bounded vlog GC pass, Dart per-segment dead tally, promotion charged to step); P2 verify rerun launched (runs/p2fix).
 - 12-03: P2e results in RESULTS §9, README, performance-model; RocksDB 4096 ENOSPC, fjall 4096 hung, fjall 1000 killed.
