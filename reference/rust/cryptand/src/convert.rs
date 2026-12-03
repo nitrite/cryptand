@@ -342,7 +342,10 @@ impl ConvertApi for Engine {
         } else if c.plain_tree_pages > 0 {
             self.relocate_trees()?;
         } else if !c.plain_vlog.is_empty() {
-            self.rewrite_vlog_segments(c.plain_vlog)?;
+            // F-236: one segment at a time, each bounded by its own size.
+            for id in c.plain_vlog {
+                self.collect_segment(id)?;
+            }
             // The rewrite moved pointers through the memtable.
             self.flush()?;
         } else if self.pager.write_clear {

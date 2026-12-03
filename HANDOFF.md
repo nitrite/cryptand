@@ -132,12 +132,14 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    `reference/bench/runs/p2fix/` (`rust-1000.out`, `rust-footprint.log`, then `dart-1000.*`, `done`).
    PASS = Rust footprint stays near the ~350 MB of the old early phase (was 7.8 GB) with no multi-minute
    gap between progress lines; Dart peak well under the pre-fix 4.8 GB RSS (`runs/p2d-prefix`, stopped
-   at 99M overwrite ops). Then put the numbers in RESULTS §9 and FINDINGS F-235/F-236. Next code: `collect()`
-   (debt pass) still rewrites the whole cold tier at once; promotion still reads hot values one at a time.
+   at 99M overwrite ops). Then put the numbers in RESULTS §9 and FINDINGS F-235/F-236. p2fix runs 6898fd6,
+   before the bounded debt pass (R+J+D, next commit): rerun P2 after it for the debt-pass numbers. Promotion
+   still reads hot values one at a time.
    Remote clone's old uncommitted edits saved in `~/cryptand-patches/remote-dirty-12-03.diff` (+ stash).
    P2 RocksDB 4096 / fjall reruns: human 12-03 "not now"; F-234 open.
 
 ## Log
+- 12-03: F-236 debt pass bounded R+J+D (streaming cold-run merge; Dart's whole-level recluster replaced); gates green.
 - 12-03: F-236/F-235 fixed R+D (bounded vlog GC pass, Dart per-segment dead tally, promotion charged to step); P2 verify rerun launched (runs/p2fix).
 - 12-03: P2e results in RESULTS §9, README, performance-model; RocksDB 4096 ENOSPC, fjall 4096 hung, fjall 1000 killed.
 - 12-01: F-233 closed at levels by size (human: no segment push); P2 final rerun launched (runs/p2e).

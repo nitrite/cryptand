@@ -36,6 +36,23 @@ use crate::vlog::{
 /// One memtable entry, before it becomes a segment cell.
 /// F-096: a heat class's first hot segment; each next one doubles, up to `vlog_segment_bytes`.
 const FIRST_HOT_BYTES: u64 = 256 << 10;
+/// F-236: a debt pass merges at most this many cold runs ...
+const DEBT_PASS_RUNS: usize = 16;
+/// ... holding at most this many `vlog_segment_bytes` of live data.
+const DEBT_PASS_SEGMENTS: u64 = 1;
+/// F-236: a value-log walk reads its segment in pieces of this size.
+const VLOG_WALK_CHUNK: u64 = 256 << 10;
+
+/// F-236: a sequential reader over one value-log segment (`Engine::walk_next`).
+struct VlogWalk {
+    id: u64,
+    base: u64,
+    end: u64,
+    pos: u64,
+    buf: Vec<u8>,
+    buf_at: u64,
+    encrypted: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct MemEntry {
@@ -3463,100 +3480,103 @@ impl Engine {
     /// §6.8 — a collection MUST be triggered by `locality_debt` as well as by
     /// `vlog_space_target_pct`. A space-only trigger left an aged scan at
     /// 1.58x where a debt trigger held it at 1.00x.
+    ///
+    /// F-236: one pass merges the least-live cold runs, at most
+    /// `DEBT_PASS_RUNS` of them and `DEBT_PASS_SEGMENTS` segments of live
+    /// bytes, as a streaming k-way merge: each run is read sequentially and
+    /// every pointer is rewritten as its record moves, so memory is one read
+    /// chunk per run. Merging every cold run at once held each survivor in
+    /// memory and stalled the writer for a pass over the whole cold tier.
+    /// §6.9 asks for the bound when the database is not under write pressure;
+    /// `collect_while_over_debt` and `cluster()` repeat passes until it holds.
     pub fn collect(&mut self) -> Result<()> {
         self.arm()?;
-        // Merge the live records of every cold segment holding live data into
-        // one clustered run. Survivors are emitted in `(tree_id, CKE(key))`
-        // order and the output keeps `clustered` (§6.8's last MUST).
-        let victims: Vec<u64> = self
+        let cold: Vec<VlogStats> = self
             .vlog_stats
-            .iter()
-            .filter(|(_, s)| s.live_bytes > 0 && s.tier == Tier::Cold as u8)
-            .map(|(&id, _)| id)
+            .values()
+            .filter(|s| s.live_bytes > 0 && s.tier == Tier::Cold as u8 && !s.retired())
+            .cloned()
             .collect();
+        if cold.len() < 2 {
+            return Ok(());
+        }
+        // A cold run that is not key-ordered cannot take part in a merge; one
+        // sealed segment at a time, sorted, it becomes one (§6.8's last MUST).
+        let unsorted: Vec<u64> = cold.iter().filter(|s| !s.clustered && s.sealed).map(|s| s.segment_id).collect();
+        if !unsorted.is_empty() {
+            for id in unsorted {
+                self.collect_segment(id)?;
+            }
+            return Ok(());
+        }
+        let mut runs: Vec<&VlogStats> = cold.iter().filter(|s| s.sealed).collect();
+        runs.sort_by_key(|s| s.live_bytes);
+        let cap = DEBT_PASS_SEGMENTS * self.sb.vlog_segment_bytes as u64;
+        let mut victims: Vec<u64> = Vec::new();
+        let mut moved = 0u64;
+        for s in runs {
+            if victims.len() >= DEBT_PASS_RUNS || (victims.len() >= 2 && moved + s.live_bytes > cap) {
+                break;
+            }
+            moved += s.live_bytes;
+            victims.push(s.segment_id);
+        }
         if victims.len() < 2 {
             return Ok(());
         }
-        self.rewrite_vlog_segments(victims)
-    }
-
-    /// Moves every live record out of `victims` into a fresh, sealed COLD
-    /// segment (written in the current mode), and retires the victims.
-    pub(crate) fn rewrite_vlog_segments(&mut self, victims: Vec<u64>) -> Result<()> {
-        // F-081: liveness is computed from segments alone, so a pointer still
-        // in the memtable read as dead and its segment was retired, then
-        // reused. Flushed first, every current pointer is in a segment.
-        self.flush()?;
-        // Build the survivor set by walking the trees, which is what §6.8's
-        // invariant 1 requires: a record is live only if the tree's current
-        // entry for its key is a VLOG pointer to this exact (segment, offset).
-        let mut live: BTreeMap<Vec<u8>, (u32, VlogPointer, Option<u64>)> = BTreeMap::new();
-        let refs = self.all_refs()?;
-        for r in refs {
-            let seg = self.segment(&r)?;
-            let mut hits = Vec::new();
-            for rec in seg.iter() {
-                let rec = rec?;
-                if rec.value_kind != value_kind::VLOG {
-                    continue;
-                }
-                let p = VlogPointer::parse(&rec.value)?;
-                if !victims.contains(&p.segment_id) {
-                    continue;
-                }
-                let uk = rec.user_key().to_vec();
-                let parsed = parse_internal_key(&rec.internal_key)?;
-                hits.push((uk, parsed.tree_id, p));
-            }
-            for (uk, tree, p) in hits {
-                // Only the current entry counts; a superseded record carries
-                // the same key, so a key match alone is not sufficient.
-                if let Some((cur, expiry)) = self.current_pointer(&uk)? {
-                    if cur == p {
-                        live.insert(uk, (tree, p, expiry));
+        self.flush()?; // F-081
+        let mut walks = Vec::with_capacity(victims.len());
+        for &id in &victims {
+            walks.push(self.vlog_walk(id)?);
+        }
+        let mut heads = Vec::with_capacity(walks.len());
+        for w in walks.iter_mut() {
+            heads.push(self.walk_next(w)?);
+        }
+        self.next_cold_bytes = moved; // F-094
+        if let Some(open) = self.vlog_cold_open {
+            self.seal_vlog(open)?;
+        }
+        let mut written: Vec<u64> = Vec::new();
+        let mut last_uk: Option<Vec<u8>> = None;
+        let mut sorted = true;
+        loop {
+            let mut pick: Option<usize> = None;
+            for (i, h) in heads.iter().enumerate() {
+                if let Some((uk, _, _)) = h {
+                    if pick.map_or(true, |p| uk < &heads[p].as_ref().unwrap().0) {
+                        pick = Some(i);
                     }
                 }
             }
-        }
-        // Nothing live: the victims are retired all the same, or a dead
-        // segment would never leave (and a conversion never finish).
-        if !live.is_empty() {
-            self.next_cold_bytes = live.values().map(|(_, p, _)| p.len as u64).sum(); // F-094
-            let dest = self.open_vlog_segment(Tier::Cold, Heat::First, 0)?;
-            let mut rewrites: Vec<(Vec<u8>, VlogPointer, Option<u64>)> = Vec::new();
-            for (uk, (tree, p, expiry)) in &live {
-                let value = self.read_vlog(p)?;
-                // F-046: `uk` is `u32be(tree) || CKE(key)`; see promotion above.
-                let np = self.append_into(Tier::Cold, Heat::First, *tree, &uk[4..], &value)?;
-                self.counters.write_amp_gc += np.len as u64;
-                rewrites.push((uk.clone(), np, *expiry));
+            let Some(i) = pick else { break };
+            let (uk, value, here) = heads[i].take().unwrap();
+            heads[i] = self.walk_next(&mut walks[i])?;
+            let Some((cur, expiry)) = self.current_pointer(&uk)? else { continue };
+            if cur != here {
+                continue;
             }
-            self.mark_clustered(dest, true)?;
-            self.seal_vlog(dest)?;
-            // Step 4: write the updated pointers through the normal commit path.
-            for (uk, np, expiry) in rewrites {
-                self.rewrite_pointer(&uk, np, expiry)?;
+            sorted &= last_uk.as_ref().map_or(true, |l| l <= &uk);
+            let tree = u32::from_be_bytes(uk[0..4].try_into().unwrap());
+            let np = self.append_into(Tier::Cold, Heat::First, tree, &uk[4..], &value)?;
+            self.counters.write_amp_gc += np.len as u64;
+            if written.last() != Some(&np.segment_id) {
+                written.push(np.segment_id);
             }
+            // Only this key's later duplicates see the rewrite, and they are
+            // dead already: a key has one live record.
+            self.rewrite_pointer(&uk, np, expiry)?;
+            last_uk = Some(uk);
         }
-        // ... and into a segment, before the victims leave tree 7 below. Held
-        // only in the memtable, the next commit -- `Engine::commit` does not
-        // flush -- published the retirement with every on-disk pointer still
-        // naming a victim: after a reopen, "VLOG pointer names unknown
-        // segment". Found by M2.2's torture harness.
+        if let Some(open) = self.vlog_cold_open {
+            self.seal_vlog(open)?;
+        }
+        for id in written {
+            self.mark_clustered(id, sorted)?;
+        }
         self.flush()?;
         for v in victims {
-            if let Some(s) = self.vlog_stats.get_mut(&v) {
-                s.live_bytes = 0;
-                s.live_records = 0;
-                s.last_gc_seq = self.next_seq;
-            }
-            self.write_vlog_stats(v)?;
-            // Step 5: the extent is freed once the rewrite commit is durable
-            // and no live snapshot predates it — `min_retained_commit` is what
-            // enforces the second half.
-            if let Some(s) = self.vlog_stats.get(&v).cloned() {
-                self.pager.free_extent(s.start_page, s.pages, self.sb.commit_id);
-            }
+            self.retire_vlog(v)?;
         }
         Ok(())
     }
@@ -3660,72 +3680,61 @@ impl Engine {
         Ok(())
     }
 
-    /// F-236: moves the live records of one sealed segment into the cold tier.
-    /// Walks the segment itself, sequentially, so memory and work are bounded
-    /// by `vlog_segment_bytes`, not by the database: liveness is §6.8's
-    /// invariant 1, the current entry for the record's key naming this exact
+    /// F-236: moves the live records of one sealed segment into the cold tier,
+    /// sorted by key so the output is a clustered run (§6.8). Walks the segment
+    /// itself, sequentially, so memory and work are bounded by
+    /// `vlog_segment_bytes`, not by the database: liveness is §6.8's invariant
+    /// 1, the current entry for the record's key naming this exact
     /// `(segment, offset)`.
-    fn collect_segment(&mut self, id: u64) -> Result<()> {
-        self.flush()?; // F-081, as `rewrite_vlog_segments`
-        let Some(stats) = self.vlog_stats.get(&id).cloned() else { return Ok(()) };
-        let encrypted = self.vlog_encrypted(id)?;
-        let base = stats.start_page * self.pager.page_size as u64 + DATA_OFFSET as u64;
-        let mut buf = std::mem::take(&mut self.extent_buf);
-        buf.clear();
-        buf.extend_from_slice(&self.pager.read_at(base, stats.bytes as usize)?);
+    pub(crate) fn collect_segment(&mut self, id: u64) -> Result<()> {
+        self.flush()?; // F-081
+        if !self.vlog_stats.contains_key(&id) {
+            return Ok(());
+        }
+        let mut w = self.vlog_walk(id)?;
         let mut survivors: Vec<(Vec<u8>, Vec<u8>, Option<u64>)> = Vec::new();
-        let mut at = 0usize;
-        let walked = (|| -> Result<()> {
-            while at < buf.len() {
-                let rec = vlog::decode_record(&buf[at..], encrypted)?;
-                let offset = DATA_OFFSET + at as u32;
-                let (key, value) = if encrypted {
-                    let raw = &buf[at..at + rec.total_len];
-                    let open = |ring: &KeyRing| {
-                        ring.decrypt_vlog(id, offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), raw)
-                    };
-                    let mut rings = self.keys.iter().chain(self.read_only_keys.iter());
-                    let Some(first) = rings.next() else { return Err(Error::CannotUnlock) };
-                    rings.fold(open(first), |r, k| match r {
-                        Err(Error::Tamper(_)) => open(k),
-                        r => r,
-                    })?
-                } else {
-                    (rec.key, rec.value)
-                };
-                let mut uk = rec.tree_id.to_be_bytes().to_vec();
-                uk.extend_from_slice(&key);
-                let here = VlogPointer { segment_id: id, offset, len: rec.total_len as u32 };
-                if let Some((cur, expiry)) = self.current_pointer(&uk)? {
-                    if cur == here {
-                        survivors.push((uk, value, expiry));
-                    }
+        while let Some((uk, value, here)) = self.walk_next(&mut w)? {
+            if let Some((cur, expiry)) = self.current_pointer(&uk)? {
+                if cur == here {
+                    survivors.push((uk, value, expiry));
                 }
-                at += rec.total_len;
             }
-            Ok(())
-        })();
-        self.extent_buf = buf;
-        walked?;
+        }
         if !survivors.is_empty() {
+            survivors.sort_by(|a, b| a.0.cmp(&b.0));
             self.next_cold_bytes = survivors.iter().map(|(_, v, _)| v.len() as u64 + 32).sum(); // F-094
             if let Some(open) = self.vlog_cold_open {
                 self.seal_vlog(open)?;
             }
-            let mut rewrites = Vec::with_capacity(survivors.len());
+            let mut written: Vec<u64> = Vec::new();
             for (uk, value, expiry) in survivors {
                 let tree = u32::from_be_bytes(uk[0..4].try_into().unwrap());
                 let np = self.append_into(Tier::Cold, Heat::First, tree, &uk[4..], &value)?;
                 self.counters.write_amp_gc += np.len as u64;
-                rewrites.push((uk, np, expiry));
-            }
-            for (uk, np, expiry) in rewrites {
+                if written.last() != Some(&np.segment_id) {
+                    written.push(np.segment_id);
+                }
                 self.rewrite_pointer(&uk, np, expiry)?;
             }
+            if let Some(open) = self.vlog_cold_open {
+                self.seal_vlog(open)?;
+            }
+            for s in written {
+                self.mark_clustered(s, true)?;
+            }
         }
-        // As `rewrite_vlog_segments`: pointers reach a segment before the
-        // victim leaves tree 7.
+        // Held only in the memtable, the next commit -- `Engine::commit` does
+        // not flush -- published the retirement with every on-disk pointer
+        // still naming a victim: after a reopen, "VLOG pointer names unknown
+        // segment" (M2.2's torture harness).
         self.flush()?;
+        self.retire_vlog(id)
+    }
+
+    /// §6.8 steps 4-5 for a collected segment: no live bytes left, and its
+    /// extent freed once the rewrite commit is durable and no live snapshot
+    /// predates it (`min_retained_commit` enforces the second half).
+    fn retire_vlog(&mut self, id: u64) -> Result<()> {
         if let Some(s) = self.vlog_stats.get_mut(&id) {
             s.live_bytes = 0;
             s.live_records = 0;
@@ -3736,6 +3745,63 @@ impl Engine {
             self.pager.free_extent(s.start_page, s.pages, self.sb.commit_id);
         }
         Ok(())
+    }
+
+    /// A sequential reader over one value-log segment's records.
+    fn vlog_walk(&mut self, id: u64) -> Result<VlogWalk> {
+        let Some(s) = self.vlog_stats.get(&id) else {
+            return corrupt(format!("unknown value-log segment {id}"));
+        };
+        let base = s.start_page * self.pager.page_size as u64 + DATA_OFFSET as u64;
+        let end = s.bytes;
+        let encrypted = self.vlog_encrypted(id)?;
+        Ok(VlogWalk { id, base, end, pos: 0, buf: Vec::new(), buf_at: 0, encrypted })
+    }
+
+    /// The next record of `w` as `(u32be(tree) || CKE(key), value, pointer)`,
+    /// read in `VLOG_WALK_CHUNK` pieces.
+    fn walk_next(&mut self, w: &mut VlogWalk) -> Result<Option<(Vec<u8>, Vec<u8>, VlogPointer)>> {
+        if w.pos >= w.end {
+            return Ok(None);
+        }
+        let mut refilled = false;
+        let total = loop {
+            let rel = (w.pos - w.buf_at) as usize;
+            let in_buf = w.pos >= w.buf_at && rel <= w.buf.len();
+            let want = match in_buf.then(|| crate::varint::get_uvar(&w.buf[rel..])).and_then(|r| r.ok()) {
+                Some((len, n)) if n as u64 + len <= (w.buf.len() - rel) as u64 => break n + len as usize,
+                Some((len, n)) => n as u64 + len,
+                None => 10,
+            };
+            // A record longer than one chunk takes a second read; one that
+            // still does not fit runs past the watermark.
+            if refilled && (w.buf.len() as u64 >= want || w.buf_at + w.buf.len() as u64 >= w.end) {
+                return corrupt(format!("value-log segment {} has a record past its watermark", w.id));
+            }
+            let size = want.max(VLOG_WALK_CHUNK).min(w.end - w.pos);
+            w.buf = self.pager.read_at(w.base + w.pos, size as usize)?;
+            w.buf_at = w.pos;
+            refilled = true;
+        };
+        let rel = (w.pos - w.buf_at) as usize;
+        let raw = &w.buf[rel..rel + total];
+        let rec = vlog::decode_record(raw, w.encrypted)?;
+        let offset = DATA_OFFSET + w.pos as u32;
+        let (key, value) = if w.encrypted {
+            let open = |ring: &KeyRing| ring.decrypt_vlog(w.id, offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), raw);
+            let mut rings = self.keys.iter().chain(self.read_only_keys.iter());
+            let Some(first) = rings.next() else { return Err(Error::CannotUnlock) };
+            rings.fold(open(first), |r, k| match r {
+                Err(Error::Tamper(_)) => open(k),
+                r => r,
+            })?
+        } else {
+            (rec.key, rec.value)
+        };
+        w.pos += total as u64;
+        let mut uk = rec.tree_id.to_be_bytes().to_vec();
+        uk.extend_from_slice(&key);
+        Ok(Some((uk, value, VlogPointer { segment_id: w.id, offset, len: total as u32 })))
     }
 
     /// §6.9's bound, enforced as an outcome. Collection is triggered when a

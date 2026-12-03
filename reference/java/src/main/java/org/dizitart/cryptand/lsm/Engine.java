@@ -3207,6 +3207,9 @@ public final class Engine implements AutoCloseable {
      * is the state §6.9 measures and which an earlier draft's flag-based metric
      * could not see.
      */
+    /** F-236: cold runs one debt pass merges at most. */
+    private static final int DEBT_PASS_RUNS = 16;
+
     public void clusterIfNeeded() {
         structure.lock();
         try {
@@ -3234,7 +3237,21 @@ public final class Engine implements AutoCloseable {
             if (surplus.size() < 2 && surplus.stream().allMatch(s -> s.clustered)) {
                 return;
             }
-            mergeColdRuns(surplus);
+            // F-236: the least-live runs, at most DEBT_PASS_RUNS of them and one
+            // segment of live bytes. Merging every cold run held each survivor's
+            // value in memory, under `structure`, for a pass over the whole cold
+            // tier; §6.9 is met over repeated passes, as the bound allows.
+            surplus.sort(Comparator.comparingLong(s -> s.liveBytes));
+            List<VlogStats> pass = new ArrayList<>();
+            long moved = 0;
+            for (VlogStats s : surplus) {
+                if (pass.size() >= DEBT_PASS_RUNS || (pass.size() >= 2 && moved + s.liveBytes > sb.vlogSegmentBytes)) {
+                    break;
+                }
+                moved += s.liveBytes;
+                pass.add(s);
+            }
+            mergeColdRuns(pass);
             publishSuperblock(visibleSeq);
             retireCollectedSegments();
         } finally {

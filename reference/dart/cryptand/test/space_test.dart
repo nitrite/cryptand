@@ -194,4 +194,39 @@ void main() {
     ];
     expect(tags, [published]);
   });
+
+  test('F-236: one debt pass merges a bounded set of cold runs', () {
+    // Before the fix a debt pass reclustered the whole last level, rewriting
+    // every cold value: here 32 generations of 1 MiB in one pass.
+    final e = Engine()..autoCollect = false;
+    const gens = 32;
+    for (var g = 0; g < gens; g++) {
+      for (var i = 0; i < 256; i++) {
+        e.put(16, CNitriteId(i * gens + g),
+            Uint8List(4096)..fillRange(0, 4096, g));
+      }
+      e.compact();
+    }
+    final seg = e.vlog.segmentBytes;
+    final before = e.vlog.segments.keys.toSet();
+    final debt0 = e.vlog.localityDebt;
+    e.collectWhileOverDebt(maxPasses: 1);
+    final moved = e.vlog.segments.values
+        .where((s) => !before.contains(s.id))
+        .fold<int>(0, (a, s) => a + s.bytes);
+    expect(debt0 * 100, greaterThan(e.localityDebtPct), reason: 'no debt');
+    expect(moved, greaterThan(0), reason: 'nothing collected');
+    expect(moved, lessThanOrEqualTo(2 * seg), reason: 'one pass moved $moved');
+    for (var p = 0;
+        p < 64 && e.vlog.localityDebt * 100 > e.localityDebtPct;
+        p++) {
+      e.collectWhileOverDebt(maxPasses: 1);
+    }
+    expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct));
+    for (var k = 0; k < gens * 256; k++) {
+      expect(e.get(16, CNitriteId(k)),
+          Uint8List(4096)..fillRange(0, 4096, k % gens),
+          reason: 'key $k');
+    }
+  });
 }

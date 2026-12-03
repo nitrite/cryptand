@@ -1481,8 +1481,10 @@ final class Engine {
     visibleSeq = _nextSeq - 1;
     _emit(const StoreEvent(StoreEventKind.flushed));
     // §5.2: bounded work on the caller's thread. Whatever is left resumes on
-    // the next flush, or on an explicit [drainCompaction].
-    maybeCompact(budgetBytes: compactionStepBytes);
+    // the next flush, or on an explicit [drainCompaction]. Not from inside a
+    // collection (F-236): it runs in `finishCompaction`, with the job that
+    // called it still in flight.
+    if (!_collecting) maybeCompact(budgetBytes: compactionStepBytes);
   }
 
   /// `compaction_step_bytes`, `spec/12-profiles.md` §1.
@@ -1897,7 +1899,7 @@ final class Engine {
       if (upper.isEmpty) break;
       _compactInto(upper, last);
     }
-    collectWhileOverDebt();
+    if (autoCollect) collectWhileOverDebt(); // as Rust's `compact`
   }
 
   /// Collects the cold tier until `locality_debt` is back inside its bound.
@@ -1910,19 +1912,155 @@ final class Engine {
   /// aged scan ended at 25.6 % debt against a 20 % bound, which is the failure
   /// `REPORT.md` asked for when it said "P8 is a claim about databases that get
   /// old and large, and only one of those two has been tested".
+  ///
+  /// F-236: each pass is [_mergeColdRuns], bounded; it was a recluster of the
+  /// whole last level, every cold value rewritten, run to completion.
   void collectWhileOverDebt({int maxPasses = 4}) {
-    var passes = 0;
-    var debt = vlog.localityDebt;
-    while (debt * 100 > localityDebtPct && passes++ < maxPasses) {
-      final refs = refsAt(lastLevel);
-      if (refs.isEmpty) return;
-      _compactInto(refs, lastLevel, forceRecluster: true);
-      // F-209: a pass that did not lower the debt cannot be helped by another
-      // (values too big to pack runs to `vlog_segment_bytes`); four of them
-      // rewrote 1 GB of 16 MiB values four times over in one commit.
-      final after = vlog.localityDebt;
-      if (after >= debt) return;
-      debt = after;
+    final outer = _collecting;
+    _collecting = true;
+    try {
+      var passes = 0;
+      var debt = vlog.localityDebt;
+      while (debt * 100 > localityDebtPct && passes++ < maxPasses) {
+        if (!_mergeColdRuns()) return;
+        // F-209: a pass that did not lower the debt cannot be helped by
+        // another (values too big to pack runs to `vlog_segment_bytes`); four
+        // of them rewrote 1 GB of 16 MiB values four times over in one commit.
+        final after = vlog.localityDebt;
+        if (after >= debt) return;
+        debt = after;
+      }
+    } finally {
+      _collecting = outer;
+    }
+  }
+
+  /// F-236: cold runs one debt pass merges at most.
+  static const debtPassRuns = 16;
+
+  /// §6.8 for the debt bound: merges the least-live sealed cold runs, at most
+  /// [debtPassRuns] of them and one `vlog_segment_bytes` of live data, as a
+  /// streaming k-way merge (each run is already key-ordered, so the output is
+  /// one clustered run). Memory is one record per run. Returns whether it
+  /// merged anything.
+  bool _mergeColdRuns() {
+    // Under a snapshot too: only current records move, a rewrite's fresh seq
+    // is above every snapshot, and a victim an older cell still names is not
+    // freed ([_finishCollection]).
+    vlog.sealCold();
+    final runs = vlog.segments.values
+        .where((s) =>
+            s.sealed && s.tier == VlogTier.cold && s.liveBytes > 0)
+        .toList()
+      ..sort((a, b) => a.liveBytes.compareTo(b.liveBytes));
+    final pass = <VlogSegment>[];
+    var moved = 0;
+    for (final s in runs) {
+      if (pass.length >= debtPassRuns ||
+          (pass.length >= 2 && moved + s.liveBytes > vlog.segmentBytes)) {
+        break;
+      }
+      moved += s.liveBytes;
+      pass.add(s);
+    }
+    if (pass.length < 2) return false;
+    final walks = [for (final s in pass) s.scan(crypto: vlog.crypto).iterator];
+    final heads = <(VlogPointer, Uint8List, Uint8List)?>[
+      for (final w in walks) _nextLive(w)
+    ];
+    while (true) {
+      var pick = -1;
+      for (var i = 0; i < heads.length; i++) {
+        final h = heads[i];
+        if (h == null) continue;
+        if (pick < 0 || compareKeys(h.$2, heads[pick]!.$2) < 0) pick = i;
+      }
+      if (pick < 0) break;
+      final (ptr, uk, value) = heads[pick]!;
+      heads[pick] = _nextLive(walks[pick]);
+      _moveIfLive(ptr, uk, value);
+    }
+    vlog.sealCold();
+    _finishCollection();
+    coldCollections++;
+    return true;
+  }
+
+  /// The next record of [w] as `(pointer, user key, value)`.
+  (VlogPointer, Uint8List, Uint8List)? _nextLive(
+      Iterator<(VlogPointer, int, Uint8List, Uint8List)> w) {
+    if (!w.moveNext()) return null;
+    final (ptr, treeId, key, value) = w.current;
+    return (ptr, userKeyPrefix(treeId, key), value);
+  }
+
+  /// §6.8 steps 2-4 for one record: appended cold and its pointer rewritten
+  /// only if the current entry for its key names this exact record.
+  void _moveIfLive(VlogPointer ptr, Uint8List uk, Uint8List value) {
+    final cur = _winnerAt(uk, null, expiry: false);
+    if (cur == null || cur.valueKind != ValueKind.vlog) return;
+    final p = VlogPointer.decode(cur.value);
+    if (p.segmentId != ptr.segmentId || p.offset != ptr.offset) return;
+    final treeId = ByteData.sublistView(uk).getUint32(0);
+    final cke = Uint8List.sublistView(uk, 4);
+    final moved = vlog.append(
+        treeId: treeId,
+        ckeKey: Uint8List.fromList(cke),
+        value: value,
+        tier: VlogTier.cold);
+    final ik = internalKey(treeId, cke, _nextSeq++, Op.put);
+    _memtable[ik] = _Pending(ik, ValueKind.vlog, moved.encode(),
+        expiryMs: cur.expiryMs);
+    vlog.markDead(ptr);
+  }
+
+  /// Publishes the rewrites, then frees the victims no cell names any more
+  /// (F-055: the counters alone are not proof).
+  void _finishCollection() {
+    flush();
+    vlog.reclaimEmpty(referenced: referencedVlogSegments);
+  }
+
+  /// §6.8 for `vlog_space_target_pct` (F-150): sealed segments at most half
+  /// live, least live first, until one `vlog_segment_bytes` of live data has
+  /// moved. Each victim's survivors (bounded by its size) are sorted, so its
+  /// output is a clustered run.
+  void _collectOverSpaceTarget() {
+    if (vlog.allocatedBytes * 100 <= vlog.liveBytes * vlogSpaceTargetPct) {
+      return;
+    }
+    final victims = vlog.segments.values
+        .where((s) => s.sealed && s.liveBytes * 2 <= s.bytes)
+        .toList()
+      ..sort((a, b) =>
+          (a.liveBytes / (a.bytes == 0 ? 1 : a.bytes))
+              .compareTo(b.liveBytes / (b.bytes == 0 ? 1 : b.bytes)));
+    if (victims.isEmpty) return;
+    final outer = _collecting;
+    _collecting = true;
+    try {
+      vlog.sealCold();
+      var moved = 0;
+      for (final v in victims) {
+        if (v.liveBytes > 0 &&
+            moved > 0 &&
+            moved + v.liveBytes > vlog.segmentBytes) {
+          break;
+        }
+        moved += v.liveBytes;
+        final live = <(VlogPointer, Uint8List, Uint8List)>[];
+        for (final (ptr, treeId, key, value) in v.scan(crypto: vlog.crypto)) {
+          live.add((ptr, userKeyPrefix(treeId, key), value));
+        }
+        live.sort((a, b) => compareKeys(a.$2, b.$2));
+        for (final (ptr, uk, value) in live) {
+          _moveIfLive(ptr, uk, value);
+        }
+        vlog.sealCold();
+      }
+      _finishCollection();
+    } finally {
+      _collecting = outer;
     }
   }
 
@@ -1991,10 +2129,10 @@ final class Engine {
     // §6.8 step 1: collection is triggered by whichever bound is breached
     // first — the space target, or the locality debt. The two have the same
     // cause (surplus runs) without being the same quantity.
-    final recluster = levelled &&
-        (forceRecluster ||
-            vlog.allocatedBytes > vlog.liveBytes * vlogSpaceTargetPct / 100 ||
-            vlog.localityDebt * 100 > localityDebtPct);
+    // F-236: only on request (conversion). Collection by either bound is now
+    // [collectWhileOverDebt] and [_collectOverSpaceTarget], each bounded; a
+    // recluster rewrote every cold value with the whole last level.
+    final recluster = levelled && forceRecluster;
     // F-094: a last-level compaction moves at most every live value into one
     // fresh cold run.
     // ponytail: 2x + 64 KiB covers the framing a re-encrypted record adds
@@ -2218,6 +2356,7 @@ final class Engine {
       _collecting = true;
       try {
         collectWhileOverDebt();
+        _collectOverSpaceTarget();
       } finally {
         _collecting = false;
       }
@@ -2503,9 +2642,13 @@ final class Engine {
       ..clear()
       ..u32be(treeId);
     writeKey(w, key);
-    final prefix = w.takeBytes();
-    final ceiling = at?.seq;
+    return _winnerAt(w.takeBytes(), at?.seq);
+  }
 
+  /// [_winner] by user key, `u32be(tree_id) || CKE(key)`. [expiry] false is
+  /// §6.8's liveness test: an expired cell still exists and a backwards clock
+  /// resurrects it (04 §9, F-060), so collection moves its value too.
+  SegRecord? _winnerAt(Uint8List prefix, int? ceiling, {bool expiry = true}) {
     // The memtable holds records that are sequenced but not yet in a segment.
     // `spec/10-transactions.md` §2 step 5 publishes into it, and a reader at
     // `visible_seq` sees them; a `get` that skipped it would lose every write
@@ -2577,7 +2720,7 @@ final class Engine {
     if (best == null || rd > best.seq) return null;
     if (best.op == Op.delete || best.op == Op.rangeDelete) return null;
     // §9: an expired entry is invisible, "treated exactly as a DELETE".
-    if (_isExpired(best, nowMs)) return null;
+    if (expiry && _isExpired(best, nowMs)) return null;
     return best;
   }
 

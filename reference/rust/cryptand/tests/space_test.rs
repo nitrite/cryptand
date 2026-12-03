@@ -354,3 +354,39 @@ fn f236_one_space_collection_moves_at_most_one_segment_of_survivors() {
         assert_eq!(e.get(16, &Value::NitriteId(i)).unwrap().unwrap(), vec![want; 4096]);
     }
 }
+
+#[test]
+fn f236_one_debt_pass_merges_a_bounded_set_of_cold_runs() {
+    // Before the fix `collect()` merged every cold run at once, holding each
+    // survivor in memory: here 32 generations of 1 MiB in one pass.
+    use cryptand::verify::EngineVerify;
+    let (_t, mut e) = engine("f236-debt", Profile::Mobile);
+    e.auto_collect = false;
+    let seg = e.sb.vlog_segment_bytes as u64;
+    let gens = 32i64;
+    for g in 0..gens {
+        for i in 0..256i64 {
+            let k = i * gens + g; // interleaved, so every run spans the key space
+            e.put(16, &Value::NitriteId(k), &vec![g as u8; 4096]).unwrap();
+        }
+        e.flush().unwrap();
+        e.compact().unwrap();
+    }
+    let total = gens as u64 * 256 * 4096;
+    let before = e.counters.write_amp_gc;
+    e.collect().unwrap();
+    let moved = e.counters.write_amp_gc - before;
+    assert!(moved > 0, "collect() did nothing; the test measures nothing");
+    assert!(moved < total / 2 && moved <= 2 * seg, "one pass moved {moved} of {total} bytes");
+    for _ in 0..64 {
+        if e.locality_debt() * 100.0 <= e.sb.locality_debt_pct as f64 {
+            break;
+        }
+        e.collect().unwrap();
+    }
+    assert!(e.locality_debt() * 100.0 <= e.sb.locality_debt_pct as f64, "debt {}", e.locality_debt());
+    for k in 0..gens * 256 {
+        assert_eq!(e.get(16, &Value::NitriteId(k)).unwrap().unwrap(), vec![(k % gens) as u8; 4096], "key {k}");
+    }
+    assert!(e.verify().unwrap().ok());
+}
