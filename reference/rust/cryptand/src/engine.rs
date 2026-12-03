@@ -448,6 +448,9 @@ pub struct Engine {
     /// `11-conformance.md` §5 — trees whose `params.change_feed` is true.
     pub changefeed_trees: HashSet<u32>,
     job: Option<CompactionJob>,
+    /// §6.3 (F-237): sealed hot segments a last-level compaction has passed,
+    /// promoted one at a time by `promote_step`.
+    promote_due: Vec<u64>,
     /// F-152: bytes put since the last paced compaction step.
     paced_bytes: u64,
     /// F-152: compaction rate over the write rate, 4 raised to 64 by §6's x².
@@ -617,6 +620,7 @@ impl Engine {
             persisted_free: (0, Vec::new()),
             changefeed_trees: HashSet::new(),
             job: None,
+            promote_due: Vec::new(),
             paced_bytes: 0,
             pace: 4.0,
             closed: false,
@@ -818,6 +822,7 @@ impl Engine {
             persisted_free: (0, Vec::new()),
             changefeed_trees: HashSet::new(),
             job: None,
+            promote_due: Vec::new(),
             paced_bytes: 0,
             pace: 4.0,
             closed: false,
@@ -2797,23 +2802,6 @@ impl Engine {
             }
         }
 
-        // §6.3 — promotion clusters a *generation* of surviving values. Each
-        // last-level compaction therefore starts a **fresh** cold segment:
-        // appending a second generation into the open one would leave a segment
-        // holding two runs, which is not key-clustered and which §6.9 counts as
-        // surplus. Merging generations back into one run is collection's job
-        // (§6.8), not promotion's.
-        if reaches_last {
-            if let Some(open) = self.vlog_cold_open {
-                self.seal_vlog(open)?;
-            }
-            // F-094: what this promotion can move at most. F-150: that
-            // counts every superseded version still in a tiered level, so
-            // start small and double on rollover (as F-096's hot tier); one
-            // 16 MiB extent per promotion of 1 MB set the file's high water.
-            let hot: u64 = self.vlog_stats.values().filter(|s| s.tier == Tier::Hot as u8).map(|s| s.live_bytes).sum();
-            self.next_cold_bytes = hot.min(FIRST_HOT_BYTES);
-        }
         // §3.1 (F-161): outputs are capped in bytes, so a builder holds at
         // most one target's worth whatever the level or database size.
         let cap_bytes = self.profile.segment_target_bytes as u64;
@@ -2949,7 +2937,7 @@ impl Engine {
         let budget = budget_bytes.unwrap_or(self.profile.compaction_step_bytes as u64);
         let mut spent = 0u64;
         while let Some(rec) = self.next_merged(job)? {
-            let Some(mut e) = self.compaction_keep(job, rec)? else { continue };
+            let Some(e) = self.compaction_keep(job, rec)? else { continue };
             // §3.1.1: split only between user keys, or two segments of one
             // group (or of the last level) overlap on a user key.
             let split = job.builder.as_ref().is_some_and(|b| {
@@ -2974,26 +2962,6 @@ impl Engine {
                 b.commit_id = self.sb.commit_id;
                 self.sb.next_segment_id += 1;
                 job.builder = Some(b);
-            }
-            // §6.3 — during a compaction that outputs the last level, every
-            // surviving HOT-tier value is promoted into a COLD segment. The
-            // entries arrive in internal-key order, so the cold log is
-            // key-clustered by construction.
-            if job.target_level == self.policy.last_level() && e.value_kind == value_kind::VLOG {
-                let p = VlogPointer::parse(&e.value)?;
-                let hot = self.vlog_stats.get(&p.segment_id).map(|s| s.tier == Tier::Hot as u8);
-                if hot == Some(true) {
-                    let value = self.read_vlog(&p)?;
-                    let parsed = parse_internal_key(&e.internal_key)?;
-                    // F-046: the entry's key, not the record's: an encrypted
-                    // record's key is ciphertext, which decode leaves empty.
-                    let np = self.append_cold(parsed.tree_id, parsed.cke, &value)?;
-                    self.release_vlog(&p);
-                    e.value = np.encode().to_vec();
-                    // F-235: the value read and rewritten is the step's cost;
-                    // counting only the pointer let one step move ~20x its budget.
-                    spent += value.len() as u64;
-                }
             }
             let bytes = e.internal_key.len() + e.value.len() + 16;
             job.builder.as_mut().unwrap().add(e)?;
@@ -3172,16 +3140,20 @@ impl Engine {
         if self.job.is_none() {
             self.job = self.pick_compaction()?;
         }
-        let Some(mut job) = self.job.take() else { return Ok(()) };
+        let Some(mut job) = self.job.take() else { return self.promote_step() };
         if self.step_compaction(&mut job, budget_bytes)? {
             self.job = Some(job);
         } else {
+            let reached_last = job.reaches_last;
             self.finish_compaction(job)?;
+            if reached_last {
+                self.queue_hot_promotion();
+            }
             if self.auto_collect {
                 self.collect_over_space_target()?;
             }
         }
-        Ok(())
+        self.promote_step()
     }
 
     /// §5's full compaction to the last level.
@@ -3222,6 +3194,17 @@ impl Engine {
             }
             self.finish_compaction(job)?;
             compacted = true;
+        }
+        // §6.3: the explicit full compaction promotes the write path's tail
+        // too, as the merge used to.
+        if compacted {
+            for id in self.vlog_open.values().copied().collect::<Vec<_>>() {
+                self.seal_vlog(id)?;
+            }
+            self.queue_hot_promotion();
+        }
+        while !self.promote_due.is_empty() {
+            self.promote_step()?;
         }
         if self.auto_collect {
             self.collect_while_over_debt(4)?;
@@ -3802,6 +3785,33 @@ impl Engine {
         let mut uk = rec.tree_id.to_be_bytes().to_vec();
         uk.extend_from_slice(&key);
         Ok(Some((uk, value, VlogPointer { segment_id: w.id, offset, len: total as u32 })))
+    }
+
+    /// §6.3 (F-237): every sealed hot segment holding live values is due for
+    /// promotion once a compaction into the last level has finished.
+    fn queue_hot_promotion(&mut self) {
+        for s in self.vlog_stats.values() {
+            if s.tier == Tier::Hot as u8 && s.sealed && !s.retired() && s.live_bytes > 0
+                && !self.promote_due.contains(&s.segment_id)
+            {
+                self.promote_due.push(s.segment_id);
+            }
+        }
+    }
+
+    /// §6.3 (F-237): promotes one due hot segment: read sequentially, its
+    /// survivors sorted by key into a clustered cold run (`collect_segment`).
+    /// Promoting inside the last-level merge read each value with its own
+    /// random read in key order, a ~17 min commit at P2 (F-235).
+    /// ponytail: one whole segment per call (64 MiB desktop); make
+    /// `collect_segment` resumable if that pause ever matters.
+    fn promote_step(&mut self) -> Result<()> {
+        let Some(id) = self.promote_due.pop() else { return Ok(()) };
+        let due = self.vlog_stats.get(&id).is_some_and(|s| s.tier == Tier::Hot as u8 && !s.retired());
+        if due {
+            self.collect_segment(id)?;
+        }
+        Ok(())
     }
 
     /// §6.9's bound, enforced as an outcome. Collection is triggered when a

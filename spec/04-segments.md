@@ -834,13 +834,29 @@ and a single `pwrite`.
 
 ### 6.3 Promotion — clustered by construction
 
-**During a compaction that outputs the last level, for every surviving entry
-whose value is a HOT-tier pointer, the implementation MUST either promote the
-value into a COLD segment or re-inline it.**
+**Once a compaction that outputs the last level has finished, every sealed
+HOT-tier segment holding live values MUST be promoted: its live records moved
+into the COLD tier (or re-inlined) by §6.8's steps 2–5, before the next
+compaction into the last level finishes.** A writer MAY promote a segment at a
+time, between other work; an explicit full compaction (`13-operations.md` §5)
+MUST leave no live HOT-tier value.
 
-Because the compaction emits entries in internal-key order, appending promoted
-values in that order yields a COLD segment marked `clustered` in tree 7. The
-implementation MUST set that flag only when the ordering actually holds.
+Each promoted segment is read **sequentially** and its survivors are appended in
+`(tree_id, CKE(key))` order, so each yields a COLD run marked `clustered` in
+tree 7. The implementation MUST set that flag only when the ordering actually
+holds.
+
+**Why after the compaction and not inside it (F-237).** An earlier draft
+promoted inside the last-level merge, which emits entries in key order and so
+clusters a whole generation into one run at no sorting cost. But the hot log is
+in *write* order, so the merge read every promoted value with its own random
+read: at 40 GB of 1000 B values one commit-time compaction step spent ~17
+minutes there (`FINDINGS.md` F-235). Per segment, the same values cost one
+sequential read and the same one cold write, at the price of one cold run per
+hot segment instead of one per generation; those runs are what §6.8's
+collection merges to hold §6.9's bound. A conversion (`14-security.md` §8) MAY
+still move values inside its merge, because it must also move the versions a
+snapshot pins.
 
 Consequences worth stating:
 
@@ -1030,8 +1046,8 @@ every input run is already sorted, this is a merge, not a sort.
 
 **Collection is what keeps the cold tier one run rather than many**, and it is
 therefore not optional maintenance — it is half of §6.9's bound. Promotion
-(§6.3) clusters each generation of surviving values as it passes; only
-collection merges the generations. An implementation that promotes but never
+(§6.3) clusters each hot segment's surviving values into a run; only
+collection merges the runs. An implementation that promotes but never
 collects has a cold tier that is *individually* sorted and *collectively*
 fragmented, which is the exact state §6.9 now measures and which an earlier
 draft's metric could not see.
@@ -1085,7 +1101,7 @@ without the qualifier.** Both halves of that draft flagged a healthy database:
   a freshly loaded database, every live value in one hot run, read **100 %**.
 - A hot run is also the write path's *tail*: it holds everything written since
   the last last-level compaction, and neither remedy §6.9 names can act on it.
-  Promotion (§6.3) happens at the next last-level compaction, which the level
+  Promotion (§6.3) follows the next last-level compaction, which the level
   policy schedules; collection (§6.8) merges cold generations. So a perfectly
   healthy database with one clustered cold run and a live tail read **40 %**,
   and collecting could not move it. A bound whose remedies cannot reach the

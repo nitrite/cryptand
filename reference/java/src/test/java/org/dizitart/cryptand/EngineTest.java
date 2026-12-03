@@ -292,8 +292,9 @@ class EngineTest {
                     e.batch().put(TREE, key(i), big.clone()).commit();
                 }
             }
+            // F-237: no `compact()` here: it now promotes and reclaims the hot
+            // run, leaving no dead space for this liveness check to see.
             e.commitNow();
-            e.compact();
 
             // Recompute, then ask what it concluded. **A counter, not a
             // reclaim**: whether the collector has actually freed a segment by

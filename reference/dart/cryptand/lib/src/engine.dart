@@ -1484,7 +1484,10 @@ final class Engine {
     // the next flush, or on an explicit [drainCompaction]. Not from inside a
     // collection (F-236): it runs in `finishCompaction`, with the job that
     // called it still in flight.
-    if (!_collecting) maybeCompact(budgetBytes: compactionStepBytes);
+    if (!_collecting) {
+      maybeCompact(budgetBytes: compactionStepBytes);
+      _promoteStep();
+    }
   }
 
   /// `compaction_step_bytes`, `spec/12-profiles.md` §1.
@@ -1731,10 +1734,15 @@ final class Engine {
         commit();
       }
       _relocateTrees();
+      // Tree 1's own pages can stand right above the live data, where the
+      // cut refuses to go (F-054); one more commit rewrites it low-first.
+      if (!_cutTail()) {
+        commit();
+        _cutTail();
+      }
     } finally {
       store.lowFirst = false;
     }
-    _cutTail();
     return before - store.pageCount;
   }
 
@@ -1812,7 +1820,8 @@ final class Engine {
   /// Ends the file at its highest live page. The commit rewrites tree 1 at
   /// that page while the live superblock still names the old tree 1, so the
   /// cut is skipped when the two could overlap (Rust `cut_tail`).
-  void _cutTail() {
+  /// Whether it cut.
+  bool _cutTail() {
     var high = 2;
     void top(int end) => high = end > high ? end : high;
     for (var l = 0; l <= lastLevel; l++) {
@@ -1852,7 +1861,7 @@ final class Engine {
     final room = old.length + 8;
     if (high + room >= store.pageCount ||
         old.any((p) => p >= high && p < high + room)) {
-      return;
+      return false;
     }
     store.cutAt(high);
     // Released here rather than by the commit, which would read it back from
@@ -1864,6 +1873,7 @@ final class Engine {
     commit();
     // Only now: until that superblock, the old one named pages past it.
     store.truncateFile();
+    return true;
   }
 
   /// Drops a part-done compaction, §5.2.
@@ -1885,6 +1895,22 @@ final class Engine {
   /// forces the last-level compaction that promotion and cold-tier collection
   /// hang off (§6.3, §6.8).
   void compact() {
+    _compactAll();
+    // §6.3: the explicit full compaction promotes the write path's tail too,
+    // then merges the pointer rewrites down, so no stale cell keeps a
+    // promoted hot segment from being reclaimed (F-237).
+    vlog.sealOpen();
+    _queueHotPromotion();
+    if (_promoteDue.isNotEmpty) {
+      while (_promoteDue.isNotEmpty) {
+        _promoteStep();
+      }
+      _compactAll();
+    }
+    if (autoCollect) collectWhileOverDebt(); // as Rust's `compact`
+  }
+
+  void _compactAll() {
     flush();
     drainCompaction();
     // F-039: every level in one job, as Java's `compactLevels(0, last - 1)`.
@@ -1899,7 +1925,6 @@ final class Engine {
       if (upper.isEmpty) break;
       _compactInto(upper, last);
     }
-    if (autoCollect) collectWhileOverDebt(); // as Rust's `compact`
   }
 
   /// Collects the cold tier until `locality_debt` is back inside its bound.
@@ -2021,6 +2046,56 @@ final class Engine {
     vlog.reclaimEmpty(referenced: referencedVlogSegments);
   }
 
+  /// One sealed segment's live records into the cold tier, read sequentially
+  /// and sorted by key, so the output is a clustered run (§6.3, §6.8).
+  void _moveSegment(VlogSegment v) {
+    vlog.sealCold();
+    final live = <(VlogPointer, Uint8List, Uint8List)>[];
+    for (final (ptr, treeId, key, value) in v.scan(crypto: vlog.crypto)) {
+      live.add((ptr, userKeyPrefix(treeId, key), value));
+    }
+    live.sort((a, b) => compareKeys(a.$2, b.$2));
+    for (final (ptr, uk, value) in live) {
+      _moveIfLive(ptr, uk, value);
+    }
+    vlog.sealCold();
+  }
+
+  /// §6.3 (F-237): sealed hot segments a last-level compaction has passed.
+  final List<int> _promoteDue = [];
+
+  void _queueHotPromotion() {
+    // The control that measures what promotion is worth turns it off.
+    if (!policy.clusteredPromotion) return;
+    for (final v in vlog.segments.values) {
+      if (v.tier == VlogTier.hot &&
+          v.sealed &&
+          v.liveBytes > 0 &&
+          !_promoteDue.contains(v.id)) {
+        _promoteDue.add(v.id);
+      }
+    }
+  }
+
+  /// §6.3 (F-237): promotes one due hot segment ([_moveSegment]). Promoting
+  /// inside the last-level merge read every value with its own random read,
+  /// in key order (F-235: a ~17 min commit at P2).
+  /// ponytail: a whole segment per call; make it resumable if that pause
+  /// ever matters.
+  void _promoteStep() {
+    if (_promoteDue.isEmpty) return;
+    final v = vlog.segments[_promoteDue.removeLast()];
+    if (v == null || v.tier != VlogTier.hot) return;
+    final outer = _collecting;
+    _collecting = true;
+    try {
+      _moveSegment(v);
+      _finishCollection();
+    } finally {
+      _collecting = outer;
+    }
+  }
+
   /// §6.8 for `vlog_space_target_pct` (F-150): sealed segments at most half
   /// live, least live first, until one `vlog_segment_bytes` of live data has
   /// moved. Each victim's survivors (bounded by its size) are sorted, so its
@@ -2048,15 +2123,7 @@ final class Engine {
           break;
         }
         moved += v.liveBytes;
-        final live = <(VlogPointer, Uint8List, Uint8List)>[];
-        for (final (ptr, treeId, key, value) in v.scan(crypto: vlog.crypto)) {
-          live.add((ptr, userKeyPrefix(treeId, key), value));
-        }
-        live.sort((a, b) => compareKeys(a.$2, b.$2));
-        for (final (ptr, uk, value) in live) {
-          _moveIfLive(ptr, uk, value);
-        }
-        vlog.sealCold();
+        _moveSegment(v);
       }
       _finishCollection();
     } finally {
@@ -2322,6 +2389,7 @@ final class Engine {
 
     if (job.levelled) pinnedBySnapshots = job.pinned;
     if (job.recluster) coldCollections++;
+    if (job.levelled) _queueHotPromotion();
     _emit(StoreEvent(StoreEventKind.compacted,
         detail: 'level ${job.target}, ${job.outputs.length} segments, '
             '${job.inputs.length} inputs, ${job.steps} steps'));
@@ -2443,7 +2511,9 @@ final class Engine {
   SegEntry _promote(
       SegRecord rec, int treeId, DeadTally dead, bool recluster,
       {required bool levelled}) {
-    if (!levelled) {
+    // §6.3 (F-237): hot values are promoted after the job, a segment at a
+    // time ([_promoteStep]); only a recluster (conversion) moves them here.
+    if (!levelled || !recluster) {
       return SegEntry(rec.internalKey, rec.valueKind, rec.value,
           expiryMs: rec.expiryMs);
     }

@@ -390,3 +390,26 @@ fn f236_one_debt_pass_merges_a_bounded_set_of_cold_runs() {
     }
     assert!(e.verify().unwrap().ok());
 }
+
+#[test]
+fn f237_promotion_reads_the_hot_log_sequentially() {
+    // Before the fix the last-level merge promoted each hot value with its own
+    // read, in key order (F-235: a ~17 min commit at P2). Keys are written in
+    // a scrambled order so the hot log is not already key-ordered.
+    let (_t, mut e) = engine("f237", Profile::Desktop);
+    e.auto_collect = false;
+    let n = 4000i64;
+    for i in 0..n {
+        let k = (i * 7919) % n;
+        e.put(16, &Value::NitriteId(k), &vec![(k % 251) as u8; 4096]).unwrap();
+    }
+    let before = e.pager.read_calls;
+    e.compact().unwrap();
+    let reads = e.pager.read_calls - before;
+    assert!(reads < n as u64 / 4, "{reads} reads to promote {n} values");
+    let hot: u64 = e.vlog_stats.values().filter(|s| s.tier == 0 && !s.retired()).map(|s| s.live_bytes).sum();
+    assert_eq!(hot, 0, "hot values left after compact()");
+    for k in 0..n {
+        assert_eq!(e.get(16, &Value::NitriteId(k)).unwrap().unwrap(), vec![(k % 251) as u8; 4096]);
+    }
+}

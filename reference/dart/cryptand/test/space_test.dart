@@ -229,4 +229,30 @@ void main() {
           reason: 'key $k');
     }
   });
+
+  test('F-237: promotion reads the hot log sequentially', () {
+    // Before the fix the last-level merge promoted each hot value with its
+    // own read, in key order (F-235: a ~17 min commit at P2). Keys go in
+    // scrambled so the hot log is not already key-ordered.
+    final e = Engine()..autoCollect = false;
+    const n = 4000;
+    Uint8List v(int k) => Uint8List(4096)..fillRange(0, 4096, k % 251);
+    for (var i = 0; i < n; i++) {
+      final k = (i * 7919) % n;
+      e.put(16, CNitriteId(k), v(k));
+    }
+    final before = e.store.readCalls;
+    e.compact();
+    final reads = e.store.readCalls - before;
+    expect(reads, lessThan(n ~/ 4), reason: '$reads reads to promote $n');
+    expect(
+        e.vlog.segments.values
+            .where((s) => s.tier == VlogTier.hot)
+            .fold<int>(0, (a, s) => a + s.liveBytes),
+        0,
+        reason: 'hot values left after compact()');
+    for (var k = 0; k < n; k++) {
+      expect(e.get(16, CNitriteId(k)), v(k), reason: 'key $k');
+    }
+  });
 }

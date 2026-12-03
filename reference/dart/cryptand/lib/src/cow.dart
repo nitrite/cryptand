@@ -752,9 +752,13 @@ final class PageStore {
     return out;
   }
 
+  /// Reads [readAt] has issued (F-237's control).
+  int readCalls = 0;
+
   /// M5 step 3: [len] raw bytes at file offset [pos], no cipher, for the
   /// value log's records (Rust `read_vlog`). Spans pages in memory mode.
   Uint8List readAt(int pos, int len) {
+    readCalls++;
     if (pos < pageSize * 2 || len < 0 || pos + len > _pageCount * pageSize) {
       throw CorruptionException('bytes $pos+$len are outside the store');
     }

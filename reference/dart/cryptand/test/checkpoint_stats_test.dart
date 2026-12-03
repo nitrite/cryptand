@@ -149,6 +149,15 @@ void main() {
       // ran on every compaction, which `spec/04-segments.md` §6.3 confines to
       // the last level.
       e.compact();
+      // F-237: `compact()` now promotes and reclaims the hot run, so the dead
+      // bytes come from a second round of overwrites that a compaction has
+      // observed superseded, still in the open hot run.
+      for (var i = 0; i < 400; i++) {
+        e.put(tree, CNitriteId(i % 20), doc(dict, i));
+      }
+      e
+        ..flush()
+        ..drainCompaction();
       expect(e.checkpointWouldPin(), greaterThan(0),
           reason: 'a limit test needs something to be over the limit');
       expect(() => e.createCheckpoint('big', nowMs: 1000),

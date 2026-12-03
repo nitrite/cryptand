@@ -87,6 +87,8 @@ pub struct Pager {
     free: BTreeMap<(u64, u64), u32>,
     pub min_retained_commit: u64,
     pub page_reads: u64,
+    /// Reads issued by `read_at`, each one syscall (F-237's control).
+    pub read_calls: u64,
     pub page_writes: u64,
     pub bytes_written_device: u64,
     /// Extents preallocated in one grow, so segment extents stay physically
@@ -212,6 +214,7 @@ impl Pager {
             free: BTreeMap::new(),
             min_retained_commit: 0,
             page_reads: 0,
+            read_calls: 0,
             page_writes: 0,
             bytes_written_device: 0,
             grow_chunk_pages: 64,
@@ -511,6 +514,7 @@ impl Pager {
         if len > 1 << 20 {
             self.ensure_within(offset, len as u64)?;
         }
+        self.read_calls += 1;
         let mut buf = vec![0u8; len];
         match &mut self.file {
             Some(f) => {

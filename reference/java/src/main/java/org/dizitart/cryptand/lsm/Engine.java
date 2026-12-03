@@ -2699,8 +2699,49 @@ public final class Engine implements AutoCloseable {
                 return;
             }
         }
+        promoteHot(1);
         collectIfNeeded();
         clusterIfNeeded();
+    }
+
+    /** §6.3 (F-237): set by a compaction into the last level. */
+    private volatile boolean promoteDue;
+
+    /**
+     * §6.3 (F-237): promotes up to {@code max} sealed hot segments, each read
+     * sequentially with its survivors sorted by key into a clustered cold run
+     * ({@link #collectSegment}). Promoting inside the last-level merge read
+     * every value with its own random read, in key order.
+     */
+    private void promoteHot(int max) {
+        // F-027: a moved record's extent cannot be freed under a snapshot, as
+        // collect0; not promoting yet is always correct, and it stays due.
+        if (!promoteDue || !liveSnapshots.isEmpty()) {
+            return;
+        }
+        structure.lock();
+        try {
+            List<VlogStats> due = new ArrayList<>();
+            for (VlogStats st : vlog.allStats()) {
+                if (st.tier == VlogSegment.TIER_HOT && st.sealed && st.liveBytes > 0) {
+                    due.add(st);
+                }
+            }
+            int n = Math.min(max, due.size());
+            for (int i = 0; i < n; i++) {
+                collectSegment(due.get(i), true);
+            }
+            if (n > 0) {
+                republishLevels();
+                publishSuperblock(visibleSeq);
+                retireCollectedSegments();
+            }
+            if (due.size() <= max) {
+                promoteDue = false;
+            }
+        } finally {
+            structure.unlock();
+        }
     }
 
     /**
@@ -2881,9 +2922,6 @@ public final class Engine implements AutoCloseable {
             sources.add(new EntrySource.OfSegment(s));
         }
         EntrySource.Merge merge = new EntrySource.Merge(sources);
-        if (target >= last) {
-            vlog.sizeNextCold(vlog.hotLiveBytes()); // F-094: what this promotion can move at most
-        }
 
         long floor = sb.minRetainedSeq;
         long nowMs = options.clock.getAsLong();
@@ -2988,7 +3026,10 @@ public final class Engine implements AutoCloseable {
                                 cell.hasExpiry(), moved.encode(), 0);
                     }
                 }
-                if (target >= last && cell.kind() == BtreePage.Kind.VLOG) {
+                // F-237: only F-072's conversion moves values inside the merge,
+                // so pinned versions leave the old mode's segments too; §6.3's
+                // promotion is `promoteHot`, a hot segment at a time.
+                if (everything && target >= last && cell.kind() == BtreePage.Kind.VLOG) {
                     // §6.3: during a compaction that outputs the last level, a
                     // surviving HOT-tier value MUST be promoted into a COLD segment
                     // or re-inlined. Because the merge emits entries in
@@ -3043,9 +3084,11 @@ public final class Engine implements AutoCloseable {
         }
 
         if (target >= last) {
-            // The promoted generation is complete, so the cold run it produced
-            // can be sealed - and only a sealed run may claim `clustered`.
-            vlog.sealCold();
+            // §6.3 (F-237): the hot segments this compaction passed are due.
+            promoteDue = true;
+            if (everything) {
+                vlog.sealCold(); // the conversion's cold run, as before
+            }
         }
         for (SegmentMeta m : inputs) {
             manifest.remove(m);
@@ -3618,7 +3661,7 @@ public final class Engine implements AutoCloseable {
         candidates.sort(Comparator.comparingDouble(s -> (double) s.liveBytes / Math.max(1, s.bytes)));
         int budget = Math.min(4, candidates.size());
         for (int i = 0; i < budget; i++) {
-            collectSegment(candidates.get(i));
+            collectSegment(candidates.get(i), false);
         }
         if (budget > 0) {
             republishLevels();
@@ -3628,7 +3671,8 @@ public final class Engine implements AutoCloseable {
         }
     }
 
-    private void collectSegment(VlogStats stats) {
+    /** {@code promote}: §6.3 (F-237), survivors sorted by key into the cold tier. */
+    private void collectSegment(VlogStats stats, boolean promote) {
         final class Survivor {
             private final VlogSegment.Record record;
             private final BtreePage.Leaf entry;
@@ -3732,10 +3776,15 @@ public final class Engine implements AutoCloseable {
         // is what makes GC crash-safe by construction. A partly finished GC
         // leaves duplicate value records, which are garbage, not corruption.
         long lastRewriteSeq = 0;
+        if (promote) {
+            survivors.sort(Comparator.<Survivor>comparingInt(s -> s.record().treeId())
+                    .thenComparing(s -> s.record().key(), BtreePage::memcmp));
+            vlog.sealCold();
+        }
         for (Survivor s : survivors) {
             VlogSegment.Record rec = s.record();
             BtreePage.Leaf old = s.entry();
-            VlogPointer moved = stats.tier == VlogSegment.TIER_COLD
+            VlogPointer moved = promote || stats.tier == VlogSegment.TIER_COLD
                     ? vlog.appendCold(rec.treeId(), rec.key(), rec.value())
                     : vlog.append(rec.treeId(), rec.key(), rec.value(), stats.heat);
             bytesGc.addAndGet(moved.len());
@@ -3746,6 +3795,9 @@ public final class Engine implements AutoCloseable {
                 shadowed.add(new Object[] {rec.treeId(), rec.key(), was.offset()});
             }
             lastRewriteSeq = Math.max(lastRewriteSeq, rewritten);
+        }
+        if (promote) {
+            vlog.sealCold(); // a sealed run claims `clustered` when its order holds
         }
         long visible = Math.max(visibleSeq, completedThrough());
         flushShards(visible);
@@ -4392,6 +4444,28 @@ public final class Engine implements AutoCloseable {
                     }
                 }
             }
+            // §6.3 (F-237): the explicit full compaction promotes the write
+            // path's tail too, then merges the pointer rewrites down.
+            if (promoteDue && liveSnapshots.isEmpty()) {
+                writeGate.writeLock().lock();
+                try {
+                    vlog.sealAll();
+                } finally {
+                    writeGate.writeLock().unlock();
+                }
+                promoteHot(Integer.MAX_VALUE);
+                visible = Math.max(visibleSeq, completedThrough());
+                if (flushShards(visible)) {
+                    makeVisible(visible);
+                }
+                int last = lastLevel();
+                for (int l = 0; l < last; l++) {
+                    if (!manifest.at(l).isEmpty()) {
+                        compactLevels(0, last - 1);
+                        break;
+                    }
+                }
+            }
         } finally {
             structure.unlock();
         }
@@ -4866,7 +4940,7 @@ public final class Engine implements AutoCloseable {
                 // versions move, and a retired segment stays readable and its
                 // extent unfreed until no snapshot predates it (F-037).
                 for (VlogStats st : c.plainVlog) {
-                    collectSegment(st);
+                    collectSegment(st, false);
                 }
                 republishLevels();
                 publishSuperblock(visibleSeq);

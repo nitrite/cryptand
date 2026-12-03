@@ -363,7 +363,12 @@ final class VlogSegment {
         p++) {
       pageOf(p);
     }
-    final buf = store.readAt(_base + ptr.offset, ptr.len);
+    return _decode(ptr, store.readAt(_base + ptr.offset, ptr.len), crypto);
+  }
+
+  /// The record at [ptr], whose [buf] holds exactly its bytes.
+  (int treeId, Uint8List key, Uint8List value) _decode(
+      VlogPointer ptr, Uint8List buf, VlogCrypto? crypto) {
     final r = ByteReader(buf, 0, buf.length);
     final recordLen = r.uvar();
     if (recordLen < 5 || recordLen > r.remaining) {
@@ -373,7 +378,7 @@ final class VlogSegment {
     }
     final bodyStart = r.position;
     final crcAt = bodyStart + recordLen - 4;
-    final stored = ByteData.view(buf.buffer).getUint32(crcAt, Endian.little);
+    final stored = ByteData.sublistView(buf).getUint32(crcAt, Endian.little);
     // F-132: a converting file mixes plaintext and encrypted segments, and
     // byte 39 cannot tell them apart (F-076: Dart writes 0). A record whose
     // clear CRC holds without the counter is plaintext; the tag stays the
@@ -415,25 +420,57 @@ final class VlogSegment {
     return (treeId, key, value);
   }
 
-  /// Iterates every record in order, for garbage collection and verification.
+  /// Iterates every record in order, for garbage collection, promotion and
+  /// verification. F-237: reads the extent in [scanChunk] pieces, not two
+  /// reads per record.
   Iterable<(VlogPointer, int, Uint8List, Uint8List)> scan(
       {VlogCrypto? crypto}) sync* {
     var off = dataOffset;
     final end = dataOffset + bytes;
+    var buf = Uint8List(0);
+    var bufAt = off;
     while (off < end) {
-      final hdr = store.readAt(_base + off, end - off < 10 ? end - off : 10);
-      final r = ByteReader(hdr, 0, hdr.length);
-      final recordLen = r.uvar();
-      final total = r.position + recordLen;
+      var rel = off - bufAt;
+      int? total;
+      if (buf.length - rel >= 1) {
+        final r = ByteReader(buf, rel, buf.length);
+        try {
+          final recordLen = r.uvar();
+          if (r.position - rel + recordLen <= buf.length - rel) {
+            total = r.position - rel + recordLen;
+          }
+        } on Object {
+          total = null; // header cut by the chunk end
+        }
+      }
+      if (total == null) {
+        // A record longer than one chunk is read whole (the header first).
+        final hdr = store.readAt(_base + off, end - off < 10 ? end - off : 10);
+        final r = ByteReader(hdr, 0, hdr.length);
+        final want = r.uvar() + r.position;
+        if (want > end - off) {
+          throw CorruptionException('value-log segment $id has a record past '
+              'its watermark at $off');
+        }
+        final n = want > scanChunk ? want : scanChunk;
+        buf = store.readAt(_base + off, n < end - off ? n : end - off);
+        bufAt = off;
+        rel = 0;
+        total = want;
+      }
       final ptr = VlogPointer(id, off, total);
       // The framing walks without the key either way (section 5.3 keeps
       // `record_len`, the counter and the CRC in the clear); only the payload
       // needs one.
-      final (treeId, key, value) = read(ptr, (_) {}, crypto: crypto);
+      final (treeId, key, value) =
+          _decode(ptr, Uint8List.sublistView(buf, rel, rel + total), crypto);
       yield (ptr, treeId, key, value);
       off += total;
     }
   }
+
+  /// F-237: what [scan] reads at a time.
+  static const scanChunk = 256 << 10;
 }
 
 /// The value log: every segment, plus the page cache reads go through.
