@@ -128,14 +128,15 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. Read the P2 run on 1140ebb (remote `~/p2h.sh`, launched 12-03, F-235..F-239 all in): R, then J (new
-   `bench/P2.java`, -Xmx3g), then D, each 39.6M x 1000 B, 3x overwrites, vlog_min 512, fresh db each (deleted
-   after). Out `reference/bench/runs/p2h/` (`<lang>-1000.out`, `<lang>-footprint.log`, `<lang>-1000.rc`, `done`).
-   PASS = no multi-minute gap between progress lines; footprint near p2fix's Rust 674 MB peak (Dart was 4.8 GB
-   pre-fix). Then RESULTS §9 and FINDINGS F-235..F-239. p2fix (6898fd6) Rust: WA 3.00, peak 674 MB, 600-800 s gaps.
-   Human 12-03: promotion keeps survivors in memory across steps (up to one vlog segment); keep as is. Open: F-234.
+1. Read P2 on 14751a1 (remote `~/p2j.sh`, launched 12-04 ~01:5x IST): J then D, 39.6M x 1000 B, 3x overwrites,
+   vlog_min 512, out `reference/bench/runs/p2h/` (`<lang>-1000.out/.rc`, `<lang>-footprint.log`, `done`). Rust leg
+   already PASS in p2h on 1140ebb: WA 3.03 (steady 3.34), peak 583 MB, 7669 s, file 83.5 GB. Stopped J run (F-240
+   stall) in `p2h/stopped-1140ebb/`. PASS = no multi-minute gap between progress lines; footprint near Rust's.
+   Then RESULTS §9 and FINDINGS F-235..F-240. Open: F-234.
 
 ## Log
+- 12-04: F-240 (J): P2 Java stalled (whole-vlog liveness walk under writeGate, O(n^2)); incremental liveness,
+  step-bound clustering, job stats refreshed per step; gate quick green; P2 J+D relaunched (`~/p2j.sh`).
 - 12-03: F-239 Java test via maintain() (hooks private); Java P2 harness; p2g stopped, P2 R+J+D relaunched fresh (runs/p2h).
 - 12-03: F-239 promotion resumable R+J+D (spec 04 §6.3: bounded steps, paced, liveness rechecked at write); gates green.
 - 12-03: F-237 promotion per hot segment, sequential (R+J+D, spec 04 §6.3); F-238 Dart verify dead-cell exemption; gates green; Java crash sweep (every write, seeds 0..40) clean; P2 rerun on f18e3d9 (runs/p2g).
