@@ -367,6 +367,17 @@ extension EngineVerify on Engine {
     }
   }
 
+  /// Whether a read of the internal key [k]'s user key succeeds.
+  bool _keyReads(Uint8List k) {
+    try {
+      final tree = ByteData.sublistView(k).getUint32(0);
+      get(tree, decodeKey(Uint8List.sublistView(k, 4, k.length - 9)));
+      return true;
+    } on Exception {
+      return false;
+    }
+  }
+
   /// Invariants 1, 3, 4, 5 and 7 over a segment's entries.
   int _checkContents(List<Finding> f, SegmentRef ref, Segment seg) {
     final h = seg.header;
@@ -420,8 +431,14 @@ extension EngineVerify on Engine {
         try {
           vlog.readValue(VlogPointer.decode(rec.value));
         } on Exception catch (e) {
-          f.add(Finding('11.8', 'VLOG pointer does not resolve at entry $n: $e',
-              segmentId: ref.segmentId));
+          // F-238 (Rust's F-048): collection frees a segment once no reader
+          // resolves into it (04 §6.8), so a superseded, deleted or expired
+          // cell may still name it. Corruption only if reading the key fails.
+          if (!_keyReads(k)) {
+            f.add(Finding(
+                '11.8', 'VLOG pointer does not resolve at entry $n: $e',
+                segmentId: ref.segmentId));
+          }
         }
       }
       c.next();
