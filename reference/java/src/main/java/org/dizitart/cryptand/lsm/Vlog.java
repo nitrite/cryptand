@@ -1129,6 +1129,12 @@ public final class Vlog {
         return statsTree.map().get(VlogStats.key(id)) != null;
     }
 
+    /** Tree 7's current entry for {@code id}, or null once retired. */
+    public synchronized VlogStats stats(long id) {
+        byte[] raw = statsTree.get(VlogStats.key(id));
+        return raw == null ? null : VlogStats.fromValue(VlogStats.key(id), Cve.decode(raw));
+    }
+
     /**
      * F-239: {@link #walk} from {@code from} (a record start, or 0 for the
      * first), stopping at the first record start at or past
@@ -1527,7 +1533,7 @@ public final class Vlog {
      * record of default fields — tier HOT, start page 0 — over an id whose head
      * page says otherwise, which §11 invariant 8b classes as corruption.
      */
-    public void recordDead(long segmentId, long bytes, long records) {
+    public synchronized void recordDead(long segmentId, long bytes, long records) {
         if (statsTree.get(VlogStats.key(segmentId)) == null) {
             return;
         }

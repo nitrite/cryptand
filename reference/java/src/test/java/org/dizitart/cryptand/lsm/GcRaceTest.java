@@ -361,6 +361,7 @@ class GcRaceTest {
         e.commitNow(true);
         long before = e.superblock().visibleSeq;
         long gc = e.bytesWrittenGc();
+        e.requestLivenessScan(); // F-240: only compaction drops count otherwise
         e.collectIfNeeded();
         assertTrue(e.bytesWrittenGc() > gc, "GC moved nothing; the test needs it to");
         // A cursor registers the old seq, as a snapshot pinned mid-GC would;
@@ -401,6 +402,7 @@ class GcRaceTest {
         clock[0] = 2000; // the entry expires
         e.commitNow(true);
         long gc = e.bytesWrittenGc();
+        e.requestLivenessScan(); // F-240: only compaction drops count otherwise
         e.collectIfNeeded();
         e.commitNow(true);
         assertTrue(e.vlog().allStats().stream().noneMatch(st -> st.segmentId == 1),
