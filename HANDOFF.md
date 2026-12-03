@@ -128,16 +128,15 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. Read the P2 run on f18e3d9 (remote `~/p2g.sh`, launched 12-03 ~19:10 IST, F-235..F-238 all in): out
-   `reference/bench/runs/p2g/` (`rust-1000.out`, `rust-footprint.log`, `dart-1000.*`, `done`). PASS = no
-   multi-minute gap between progress lines (p2fix on 6898fd6 still had 600-800 s gaps: debt pass and
-   in-merge promotion, both fixed since), Rust footprint near p2fix's 674 MB peak, Dart well under 4.8 GB.
-   Then RESULTS §9 and FINDINGS F-235/F-236/F-237.
-   p2fix (6898fd6) Rust: steady WA 3.00 (was 3.19), footprint peak 674 MB (was 7.8 GB), 11665 s; Dart was
-   at peak 1.7 GB RSS when stopped (old code). F-239 (12-03) made promotion resumable (one step per
-   `compaction_step_bytes`); p2g runs f18e3d9, before it: rerun P2 after p2g for F-239's numbers. Open: F-234. P2 RocksDB 4096 / fjall reruns: human 12-03 "not now".
+1. Read the P2 run on 1140ebb (remote `~/p2h.sh`, launched 12-03, F-235..F-239 all in): R, then J (new
+   `bench/P2.java`, -Xmx3g), then D, each 39.6M x 1000 B, 3x overwrites, vlog_min 512, fresh db each (deleted
+   after). Out `reference/bench/runs/p2h/` (`<lang>-1000.out`, `<lang>-footprint.log`, `<lang>-1000.rc`, `done`).
+   PASS = no multi-minute gap between progress lines; footprint near p2fix's Rust 674 MB peak (Dart was 4.8 GB
+   pre-fix). Then RESULTS §9 and FINDINGS F-235..F-239. p2fix (6898fd6) Rust: WA 3.00, peak 674 MB, 600-800 s gaps.
+   Human 12-03: promotion keeps survivors in memory across steps (up to one vlog segment); keep as is. Open: F-234.
 
 ## Log
+- 12-03: F-239 Java test via maintain() (hooks private); Java P2 harness; p2g stopped, P2 R+J+D relaunched fresh (runs/p2h).
 - 12-03: F-239 promotion resumable R+J+D (spec 04 §6.3: bounded steps, paced, liveness rechecked at write); gates green.
 - 12-03: F-237 promotion per hot segment, sequential (R+J+D, spec 04 §6.3); F-238 Dart verify dead-cell exemption; gates green; Java crash sweep (every write, seeds 0..40) clean; P2 rerun on f18e3d9 (runs/p2g).
 - 12-03: F-236 debt pass bounded R+J+D (streaming cold-run merge; Dart's whole-level recluster replaced); gates green.
