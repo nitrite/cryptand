@@ -24,6 +24,11 @@ class PromotionStepTest {
         o.profile = Profile.MOBILE;
         o.backgroundCompaction = false;
         o.durability = Superblock.Durability.OS;
+        // Two levels: every L0 compaction outputs the last level and queues
+        // promotion. Keys written once, so collection finds nothing to move
+        // and bytesWrittenGc counts promotion alone.
+        o.levelCount = 2;
+        o.memtableEntries = 256;
         int tree = TreeId.FIRST_USER_TREE;
         int n = 3000;
         try (Engine e = Engine.create(dir.resolve("f239.cryptand"), o)) {
@@ -34,13 +39,12 @@ class PromotionStepTest {
                 e.batch().put(tree, Cke.encode(Value.i64(k)), v).commit();
             }
             e.commitNow();
-            e.promoteDue = true; // as a finished last-level compaction sets it
             long step = o.compactionStepBytes;
             long worst = 0;
             long total = 0;
-            for (int i = 0; i < 10_000 && (e.promoteDue || e.promoting != null); i++) {
+            for (int i = 0; i < 200; i++) {
                 long g = e.bytesWrittenGc();
-                e.promoteHot(false);
+                e.maintain();
                 long d = e.bytesWrittenGc() - g;
                 worst = Math.max(worst, d);
                 total += d;

@@ -2709,10 +2709,10 @@ public final class Engine implements AutoCloseable {
     }
 
     /** §6.3 (F-237): set by a compaction into the last level. */
-    volatile boolean promoteDue; // package-private for PromotionStepTest
+    private volatile boolean promoteDue;
 
     /** F-239: the promotion in progress, resumed by each {@link #promoteHot}. */
-    volatile MoveJob promoting;
+    private volatile MoveJob promoting;
 
     /**
      * §6.3 (F-237): promotion, each sealed hot segment read sequentially with
@@ -2722,7 +2722,7 @@ public final class Engine implements AutoCloseable {
      * step of about {@code compactionStepBytes}; {@code all} runs every due
      * segment to the end (explicit compaction).
      */
-    void promoteHot(boolean all) {
+    private void promoteHot(boolean all) {
         // F-027: a moved record's extent cannot be freed under a snapshot, as
         // collect0; pausing is always correct, and the work stays due.
         if (!liveSnapshots.isEmpty() || (promoting == null && !promoteDue)) {
