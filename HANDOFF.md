@@ -134,10 +134,11 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    in-merge promotion, both fixed since), Rust footprint near p2fix's 674 MB peak, Dart well under 4.8 GB.
    Then RESULTS §9 and FINDINGS F-235/F-236/F-237.
    p2fix (6898fd6) Rust: steady WA 3.00 (was 3.19), footprint peak 674 MB (was 7.8 GB), 11665 s; Dart was
-   at peak 1.7 GB RSS when stopped (old code). Open: promotion moves one whole segment per step
-   (ponytail in R `promote_step`); F-234. P2 RocksDB 4096 / fjall reruns: human 12-03 "not now".
+   at peak 1.7 GB RSS when stopped (old code). F-239 (12-03) made promotion resumable (one step per
+   `compaction_step_bytes`); p2g runs f18e3d9, before it: rerun P2 after p2g for F-239's numbers. Open: F-234. P2 RocksDB 4096 / fjall reruns: human 12-03 "not now".
 
 ## Log
+- 12-03: F-239 promotion resumable R+J+D (spec 04 §6.3: bounded steps, paced, liveness rechecked at write); gates green.
 - 12-03: F-237 promotion per hot segment, sequential (R+J+D, spec 04 §6.3); F-238 Dart verify dead-cell exemption; gates green; Java crash sweep (every write, seeds 0..40) clean; P2 rerun on f18e3d9 (runs/p2g).
 - 12-03: F-236 debt pass bounded R+J+D (streaming cold-run merge; Dart's whole-level recluster replaced); gates green.
 - 12-03: F-236/F-235 fixed R+D (bounded vlog GC pass, Dart per-segment dead tally, promotion charged to step); P2 verify rerun launched (runs/p2fix).
