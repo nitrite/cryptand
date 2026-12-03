@@ -2,6 +2,7 @@
 
 mod support;
 use support::*;
+use cryptand::verify::EngineVerify;
 
 use cryptand::container::{Durability, Profile};
 use cryptand::database::Database;
@@ -412,4 +413,36 @@ fn f237_promotion_reads_the_hot_log_sequentially() {
     for k in 0..n {
         assert_eq!(e.get(16, &Value::NitriteId(k)).unwrap().unwrap(), vec![(k % 251) as u8; 4096]);
     }
+}
+
+#[test]
+fn f239_one_step_promotes_at_most_a_step_budget() {
+    // Before the fix one promotion step moved a whole hot segment (64 MiB on
+    // desktop, 4 MiB here): 16 step budgets in a single foreground call.
+    let (_t, mut e) = engine("f239", Profile::Mobile);
+    e.auto_collect = false;
+    let step = e.profile.compaction_step_bytes as u64;
+    let n = 4000i64;
+    let (mut worst, mut total) = (0u64, 0u64);
+    let mut measure = |e: &mut cryptand::engine::Engine, f: &mut dyn FnMut(&mut cryptand::engine::Engine)| {
+        let g = e.counters.write_amp_gc;
+        f(e);
+        let d = e.counters.write_amp_gc - g;
+        worst = worst.max(d);
+        total += d;
+    };
+    for round in 0..8u8 {
+        for i in 0..n {
+            let k = (i * 7919) % n;
+            measure(&mut e, &mut |e| { e.put(16, &Value::NitriteId(k), &vec![round; 4096]).unwrap(); });
+        }
+        measure(&mut e, &mut |e| { e.commit(Durability::Sync).unwrap(); });
+    }
+    assert!(total > 2 * step, "nothing promoted: {total}");
+    assert!(worst <= step + 8192, "one step promoted {worst} B, budget {step}");
+    for k in 0..n {
+        assert!(e.get(16, &Value::NitriteId(k)).unwrap().unwrap() == vec![7u8; 4096], "key {k}");
+    }
+    let r = e.verify().unwrap();
+    assert!(r.ok(), "{:?}", r.findings);
 }

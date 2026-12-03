@@ -54,6 +54,17 @@ struct VlogWalk {
     encrypted: bool,
 }
 
+/// A value-log segment being moved into the cold tier (§6.3, §6.8).
+struct MoveJob {
+    id: u64,
+    walk: VlogWalk,
+    scanned: bool,
+    /// Live records as `(u32be(tree) || CKE(key), value, pointer)`.
+    survivors: Vec<(Vec<u8>, Vec<u8>, VlogPointer)>,
+    next: usize,
+    written: Vec<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct MemEntry {
     pub value_kind: u8,
@@ -451,6 +462,8 @@ pub struct Engine {
     /// §6.3 (F-237): sealed hot segments a last-level compaction has passed,
     /// promoted one at a time by `promote_step`.
     promote_due: Vec<u64>,
+    /// The promotion in progress, resumed by each `promote_step`.
+    promoting: Option<MoveJob>,
     /// F-152: bytes put since the last paced compaction step.
     paced_bytes: u64,
     /// F-152: compaction rate over the write rate, 4 raised to 64 by §6's x².
@@ -621,6 +634,7 @@ impl Engine {
             changefeed_trees: HashSet::new(),
             job: None,
             promote_due: Vec::new(),
+            promoting: None,
             paced_bytes: 0,
             pace: 4.0,
             closed: false,
@@ -823,6 +837,7 @@ impl Engine {
             changefeed_trees: HashSet::new(),
             job: None,
             promote_due: Vec::new(),
+            promoting: None,
             paced_bytes: 0,
             pace: 4.0,
             closed: false,
@@ -3203,7 +3218,7 @@ impl Engine {
             }
             self.queue_hot_promotion();
         }
-        while !self.promote_due.is_empty() {
+        while !self.promote_due.is_empty() || self.promoting.is_some() {
             self.promote_step()?;
         }
         if self.auto_collect {
@@ -3670,48 +3685,89 @@ impl Engine {
     /// 1, the current entry for the record's key naming this exact
     /// `(segment, offset)`.
     pub(crate) fn collect_segment(&mut self, id: u64) -> Result<()> {
+        if let Some(mut j) = self.start_move(id)? {
+            while !self.move_step(&mut j, u64::MAX)? {}
+        }
+        Ok(())
+    }
+
+    fn start_move(&mut self, id: u64) -> Result<Option<MoveJob>> {
         self.flush()?; // F-081
         if !self.vlog_stats.contains_key(&id) {
-            return Ok(());
+            return Ok(None);
         }
-        let mut w = self.vlog_walk(id)?;
-        let mut survivors: Vec<(Vec<u8>, Vec<u8>, Option<u64>)> = Vec::new();
-        while let Some((uk, value, here)) = self.walk_next(&mut w)? {
-            if let Some((cur, expiry)) = self.current_pointer(&uk)? {
-                if cur == here {
-                    survivors.push((uk, value, expiry));
+        let walk = self.vlog_walk(id)?;
+        Ok(Some(MoveJob { id, walk, scanned: false, survivors: Vec::new(), next: 0, written: Vec::new() }))
+    }
+
+    /// One step of `j`, about `budget` bytes read or written; true when done.
+    /// F-239 (resumable promotion): the scan keeps only live records, the
+    /// write rechecks each one (§6.8 invariant 1), since a step boundary lets
+    /// writes, compaction and collection run in between.
+    /// ponytail: survivors stay in memory across steps (at most one
+    /// `vlog_segment_bytes`, as the one-shot move held); spill if that matters.
+    fn move_step(&mut self, j: &mut MoveJob, budget: u64) -> Result<bool> {
+        // Collected meanwhile: its extent is free, so stop reading it.
+        if self.vlog_stats.get(&j.id).map_or(true, |s| s.retired()) {
+            return Ok(true);
+        }
+        let mut spent = 0u64;
+        while !j.scanned {
+            if spent >= budget {
+                return Ok(false);
+            }
+            match self.walk_next(&mut j.walk)? {
+                Some((uk, value, here)) => {
+                    spent += here.len as u64;
+                    if self.current_pointer(&uk)?.is_some_and(|(cur, _)| cur == here) {
+                        j.survivors.push((uk, value, here));
+                    }
+                }
+                None => {
+                    j.scanned = true;
+                    j.survivors.sort_by(|a, b| a.0.cmp(&b.0));
+                    self.next_cold_bytes = j.survivors.iter().map(|(_, v, _)| v.len() as u64 + 32).sum(); // F-094
+                    if let Some(open) = self.vlog_cold_open {
+                        self.seal_vlog(open)?;
+                    }
                 }
             }
         }
-        if !survivors.is_empty() {
-            survivors.sort_by(|a, b| a.0.cmp(&b.0));
-            self.next_cold_bytes = survivors.iter().map(|(_, v, _)| v.len() as u64 + 32).sum(); // F-094
-            if let Some(open) = self.vlog_cold_open {
-                self.seal_vlog(open)?;
+        while j.next < j.survivors.len() {
+            if spent >= budget {
+                return Ok(false);
             }
-            let mut written: Vec<u64> = Vec::new();
-            for (uk, value, expiry) in survivors {
-                let tree = u32::from_be_bytes(uk[0..4].try_into().unwrap());
-                let np = self.append_into(Tier::Cold, Heat::First, tree, &uk[4..], &value)?;
-                self.counters.write_amp_gc += np.len as u64;
-                if written.last() != Some(&np.segment_id) {
-                    written.push(np.segment_id);
-                }
-                self.rewrite_pointer(&uk, np, expiry)?;
+            let (uk, here) = (j.survivors[j.next].0.clone(), j.survivors[j.next].2);
+            let value = std::mem::take(&mut j.survivors[j.next].1);
+            j.next += 1;
+            let Some((cur, expiry)) = self.current_pointer(&uk)? else { continue };
+            if cur != here {
+                continue;
             }
-            if let Some(open) = self.vlog_cold_open {
-                self.seal_vlog(open)?;
+            let tree = u32::from_be_bytes(uk[0..4].try_into().unwrap());
+            let np = self.append_into(Tier::Cold, Heat::First, tree, &uk[4..], &value)?;
+            self.counters.write_amp_gc += np.len as u64;
+            spent += np.len as u64;
+            if j.written.last() != Some(&np.segment_id) {
+                j.written.push(np.segment_id);
             }
-            for s in written {
-                self.mark_clustered(s, true)?;
-            }
+            self.rewrite_pointer(&uk, np, expiry)?;
+        }
+        // Every other cold writer seals before and after itself, so each
+        // segment in `written` holds only this run.
+        if let Some(open) = self.vlog_cold_open {
+            self.seal_vlog(open)?;
+        }
+        for s in std::mem::take(&mut j.written) {
+            self.mark_clustered(s, true)?;
         }
         // Held only in the memtable, the next commit -- `Engine::commit` does
         // not flush -- published the retirement with every on-disk pointer
         // still naming a victim: after a reopen, "VLOG pointer names unknown
         // segment" (M2.2's torture harness).
         self.flush()?;
-        self.retire_vlog(id)
+        self.retire_vlog(j.id)?;
+        Ok(true)
     }
 
     /// §6.8 steps 4-5 for a collected segment: no live bytes left, and its
@@ -3793,23 +3849,31 @@ impl Engine {
         for s in self.vlog_stats.values() {
             if s.tier == Tier::Hot as u8 && s.sealed && !s.retired() && s.live_bytes > 0
                 && !self.promote_due.contains(&s.segment_id)
+                && self.promoting.as_ref().map_or(true, |j| j.id != s.segment_id)
             {
                 self.promote_due.push(s.segment_id);
             }
         }
     }
 
-    /// §6.3 (F-237): promotes one due hot segment: read sequentially, its
-    /// survivors sorted by key into a clustered cold run (`collect_segment`).
-    /// Promoting inside the last-level merge read each value with its own
-    /// random read in key order, a ~17 min commit at P2 (F-235).
-    /// ponytail: one whole segment per call (64 MiB desktop); make
-    /// `collect_segment` resumable if that pause ever matters.
+    /// §6.3 (F-237): one step of promotion: a due hot segment read
+    /// sequentially, its survivors sorted by key into a clustered cold run
+    /// (`move_step`), about `compaction_step_bytes` per call. Promoting inside
+    /// the last-level merge read each value with its own random read in key
+    /// order, a ~17 min commit at P2 (F-235).
     fn promote_step(&mut self) -> Result<()> {
-        let Some(id) = self.promote_due.pop() else { return Ok(()) };
-        let due = self.vlog_stats.get(&id).is_some_and(|s| s.tier == Tier::Hot as u8 && !s.retired());
-        if due {
-            self.collect_segment(id)?;
+        let mut job = match self.promoting.take() {
+            Some(j) => j,
+            None => loop {
+                let Some(id) = self.promote_due.pop() else { return Ok(()) };
+                let due = self.vlog_stats.get(&id).is_some_and(|s| s.tier == Tier::Hot as u8 && !s.retired());
+                if let Some(j) = if due { self.start_move(id)? } else { None } {
+                    break j;
+                }
+            },
+        };
+        if !self.move_step(&mut job, self.profile.compaction_step_bytes as u64)? {
+            self.promoting = Some(job);
         }
         Ok(())
     }

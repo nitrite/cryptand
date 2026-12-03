@@ -1187,6 +1187,9 @@ final class Engine {
     if (_pacedBytes * _pace >= compactionStepBytes) {
       _pacedBytes = 0;
       maybeCompact(budgetBytes: compactionStepBytes);
+      // F-239: promotion steps at the same pace, as Rust's `maybe_compact`;
+      // one per flush fell behind the hot tier once a step was bounded.
+      if (!_collecting) _promoteStep();
       _pace = 4 + 60 * backpressure.delayMs / 100;
     }
   }
@@ -1901,8 +1904,8 @@ final class Engine {
     // promoted hot segment from being reclaimed (F-237).
     vlog.sealOpen();
     _queueHotPromotion();
-    if (_promoteDue.isNotEmpty) {
-      while (_promoteDue.isNotEmpty) {
+    if (_promoteDue.isNotEmpty || _promoting != null) {
+      while (_promoteDue.isNotEmpty || _promoting != null) {
         _promoteStep();
       }
       _compactAll();
@@ -2021,11 +2024,9 @@ final class Engine {
 
   /// §6.8 steps 2-4 for one record: appended cold and its pointer rewritten
   /// only if the current entry for its key names this exact record.
-  void _moveIfLive(VlogPointer ptr, Uint8List uk, Uint8List value) {
-    final cur = _winnerAt(uk, null, expiry: false);
-    if (cur == null || cur.valueKind != ValueKind.vlog) return;
-    final p = VlogPointer.decode(cur.value);
-    if (p.segmentId != ptr.segmentId || p.offset != ptr.offset) return;
+  bool _moveIfLive(VlogPointer ptr, Uint8List uk, Uint8List value) {
+    if (!_isLive(ptr, uk)) return false;
+    final cur = _winnerAt(uk, null, expiry: false)!;
     final treeId = ByteData.sublistView(uk).getUint32(0);
     final cke = Uint8List.sublistView(uk, 4);
     final moved = vlog.append(
@@ -2037,6 +2038,15 @@ final class Engine {
     _memtable[ik] = _Pending(ik, ValueKind.vlog, moved.encode(),
         expiryMs: cur.expiryMs);
     vlog.markDead(ptr);
+    return true;
+  }
+
+  /// §6.8 invariant 1: the current entry for [uk] names exactly [ptr].
+  bool _isLive(VlogPointer ptr, Uint8List uk) {
+    final cur = _winnerAt(uk, null, expiry: false);
+    if (cur == null || cur.valueKind != ValueKind.vlog) return false;
+    final p = VlogPointer.decode(cur.value);
+    return p.segmentId == ptr.segmentId && p.offset == ptr.offset;
   }
 
   /// Publishes the rewrites, then frees the victims no cell names any more
@@ -2048,17 +2058,37 @@ final class Engine {
 
   /// One sealed segment's live records into the cold tier, read sequentially
   /// and sorted by key, so the output is a clustered run (§6.3, §6.8).
-  void _moveSegment(VlogSegment v) {
-    vlog.sealCold();
-    final live = <(VlogPointer, Uint8List, Uint8List)>[];
-    for (final (ptr, treeId, key, value) in v.scan(crypto: vlog.crypto)) {
-      live.add((ptr, userKeyPrefix(treeId, key), value));
+  void _moveSegment(VlogSegment v) => _moveStep(_MoveJob(v, vlog), 1 << 50);
+
+  /// One step of [j], about [budget] bytes scanned or written; true when it
+  /// is over. F-239: a step boundary lets writes, compaction and collection
+  /// run in between, so the write side rechecks liveness ([_moveIfLive]).
+  /// ponytail: survivors stay in memory across steps (at most one
+  /// `vlog_segment_bytes`, as the one-shot move held); spill if it matters.
+  bool _moveStep(_MoveJob j, int budget) {
+    // Collected and freed meanwhile: stop reading its extent.
+    if (!identical(vlog.segments[j.seg.id], j.seg)) return true;
+    var spent = 0;
+    while (!j.scanned) {
+      if (spent >= budget) return false;
+      if (!j.walk.moveNext()) {
+        j.scanned = true;
+        j.live.sort((a, b) => compareKeys(a.$2, b.$2));
+        vlog.sealCold();
+        break;
+      }
+      final (ptr, treeId, key, value) = j.walk.current;
+      spent += ptr.len;
+      final uk = userKeyPrefix(treeId, key);
+      if (_isLive(ptr, uk)) j.live.add((ptr, uk, value));
     }
-    live.sort((a, b) => compareKeys(a.$2, b.$2));
-    for (final (ptr, uk, value) in live) {
-      _moveIfLive(ptr, uk, value);
+    while (j.next < j.live.length) {
+      if (spent >= budget) return false;
+      final (ptr, uk, value) = j.live[j.next++];
+      if (_moveIfLive(ptr, uk, value)) spent += value.length;
     }
     vlog.sealCold();
+    return true;
   }
 
   /// §6.3 (F-237): sealed hot segments a last-level compaction has passed.
@@ -2071,26 +2101,35 @@ final class Engine {
       if (v.tier == VlogTier.hot &&
           v.sealed &&
           v.liveBytes > 0 &&
-          !_promoteDue.contains(v.id)) {
+          !_promoteDue.contains(v.id) &&
+          _promoting?.seg.id != v.id) {
         _promoteDue.add(v.id);
       }
     }
   }
 
-  /// §6.3 (F-237): promotes one due hot segment ([_moveSegment]). Promoting
-  /// inside the last-level merge read every value with its own random read,
-  /// in key order (F-235: a ~17 min commit at P2).
-  /// ponytail: a whole segment per call; make it resumable if that pause
-  /// ever matters.
+  /// F-239: the promotion in progress, resumed by each [_promoteStep].
+  _MoveJob? _promoting;
+
+  /// §6.3 (F-237): one step of promotion, about [compactionStepBytes] of a
+  /// due hot segment ([_moveStep]). Promoting inside the last-level merge read
+  /// every value with its own random read, in key order (F-235: a ~17 min
+  /// commit at P2).
   void _promoteStep() {
-    if (_promoteDue.isEmpty) return;
-    final v = vlog.segments[_promoteDue.removeLast()];
-    if (v == null || v.tier != VlogTier.hot) return;
+    var j = _promoting;
+    while (j == null) {
+      if (_promoteDue.isEmpty) return;
+      final v = vlog.segments[_promoteDue.removeLast()];
+      if (v != null && v.tier == VlogTier.hot) j = _MoveJob(v, vlog);
+    }
+    _promoting = j;
     final outer = _collecting;
     _collecting = true;
     try {
-      _moveSegment(v);
-      _finishCollection();
+      if (_moveStep(j, compactionStepBytes)) {
+        _promoting = null;
+        _finishCollection();
+      }
     } finally {
       _collecting = outer;
     }
@@ -3246,4 +3285,15 @@ final class SmallHistogram {
     }
     return _buckets.length - 1;
   }
+}
+
+/// F-239: a value-log segment being moved into the cold tier (§6.3, §6.8).
+final class _MoveJob {
+  _MoveJob(this.seg, ValueLog vlog)
+      : walk = seg.scan(crypto: vlog.crypto).iterator;
+  final VlogSegment seg;
+  final Iterator<(VlogPointer, int, Uint8List, Uint8List)> walk;
+  bool scanned = false;
+  final live = <(VlogPointer, Uint8List, Uint8List)>[];
+  int next = 0;
 }

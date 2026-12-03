@@ -841,6 +841,14 @@ compaction into the last level finishes.** A writer MAY promote a segment at a
 time, between other work; an explicit full compaction (`13-operations.md` §5)
 MUST leave no live HOT-tier value.
 
+**One segment's promotion MAY span several bounded steps** (`compaction_step_bytes`,
+`12-profiles.md`), so no foreground step moves a whole `vlog_segment_bytes`
+(F-239). Writes, compaction and collection run between steps, so a survivor
+found live while scanning MUST be tested again (§6.8 invariant 1) when it is
+written, and the segment is retired only after its last survivor. Steps MUST be
+paced with the write rate, as compaction is (`10-transactions.md` §6), or the
+hot tier outgrows promotion.
+
 Each promoted segment is read **sequentially** and its survivors are appended in
 `(tree_id, CKE(key))` order, so each yields a COLD run marked `clustered` in
 tree 7. The implementation MUST set that flag only when the ordering actually

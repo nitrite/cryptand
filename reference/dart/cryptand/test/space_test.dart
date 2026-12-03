@@ -255,4 +255,46 @@ void main() {
       expect(e.get(16, CNitriteId(k)), v(k), reason: 'key $k');
     }
   });
+
+  test('F-239: one promotion step moves at most a step budget', () {
+    // Before the fix one step moved a whole hot segment (64 MiB on desktop,
+    // 1 MiB here): 16 step budgets in a single foreground flush.
+    // Two levels: every L0 compaction is a last-level one.
+    final e = Engine(
+        memtableEntries: 500,
+        vlogSegmentBytes: 1 << 20,
+        levels: const LevelPolicy(levelCount: 2))
+      ..autoCollect = false
+      ..compactionStepBytes = 64 << 10;
+    int cold() => e.vlog.segments.values
+        .where((s) => s.tier == VlogTier.cold)
+        .fold<int>(0, (a, s) => a + s.bytes);
+    const n = 1000;
+    var worst = 0, total = 0;
+    void measure(void Function() f) {
+      final c = cold();
+      f();
+      final d = cold() - c;
+      if (d > worst) worst = d;
+      if (d > 0) total += d;
+    }
+
+    for (var round = 0; round < 8; round++) {
+      for (var i = 0; i < n; i++) {
+        final k = (i * 7919) % n;
+        measure(() => e.put(
+            16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round)));
+      }
+      measure(e.commit);
+    }
+    final step = e.compactionStepBytes;
+    expect(total, greaterThan(2 * step), reason: 'nothing promoted');
+    expect(worst, lessThanOrEqualTo(step + 8192),
+        reason: 'one step promoted $worst B, budget $step');
+    for (var k = 0; k < n; k++) {
+      expect(e.get(16, CNitriteId(k)), Uint8List(4096)..fillRange(0, 4096, 7),
+          reason: 'key $k');
+    }
+    expect(e.verifyStructure().isSound, isTrue);
+  });
 }

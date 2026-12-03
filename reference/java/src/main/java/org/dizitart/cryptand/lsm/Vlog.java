@@ -1124,6 +1124,36 @@ public final class Vlog {
         return out;
     }
 
+    /** Whether tree 7 still names segment {@code id} (not retired). */
+    public synchronized boolean hasStats(long id) {
+        return statsTree.map().get(VlogStats.key(id)) != null;
+    }
+
+    /**
+     * F-239: {@link #walk} from {@code from} (a record start, or 0 for the
+     * first), stopping at the first record start at or past
+     * {@code from + budget}, so a pass over one segment can be split into
+     * steps.
+     *
+     * @return the next record start, {@code Long.MAX_VALUE} once the walk
+     *     reached the end, or -1 if it failed
+     */
+    public synchronized long walkSlice(VlogStats stats, long from, long budget,
+            java.util.function.Consumer<Walked> consumer) {
+        VlogSegment seg;
+        try {
+            seg = segment(stats.segmentId);
+        } catch (RuntimeException e) {
+            return -1;
+        }
+        Open open = openOf(stats.segmentId);
+        long end = open != null ? open.watermark : seg.dataOffset + stats.bytes;
+        long start = from == 0 ? seg.dataOffset : from;
+        long limit = budget >= end - start ? end : start + budget;
+        long at = walkRange(seg, start, end, limit, consumer, false);
+        return at < 0 ? -1 : at >= end ? Long.MAX_VALUE : at;
+    }
+
     public synchronized List<VlogStats> allStats() {
         List<VlogStats> out = new ArrayList<>();
         for (Map.Entry<byte[], byte[]> e : statsTree.map().entrySet()) {
@@ -1233,12 +1263,12 @@ public final class Vlog {
      * monitor every foreground append needs.
      */
     private boolean walkTo(VlogSegment seg, long end, java.util.function.Consumer<Walked> consumer) {
-        return walkRange(seg, seg.dataOffset, end, consumer, false);
+        return walkRange(seg, seg.dataOffset, end, end, consumer, false) >= 0;
     }
 
     /** {@link #walkTo} that does not decode record values. */
     private boolean walkKeysTo(VlogSegment seg, long end, java.util.function.Consumer<Walked> consumer) {
-        return walkRange(seg, seg.dataOffset, end, consumer, true);
+        return walkRange(seg, seg.dataOffset, end, end, consumer, true) >= 0;
     }
 
     /**
@@ -1250,10 +1280,11 @@ public final class Vlog {
      */
     private boolean walkRange(VlogSegment seg, long from, long end,
             java.util.function.Consumer<Walked> consumer) {
-        return walkRange(seg, from, end, consumer, false);
+        return walkRange(seg, from, end, end, consumer, false) >= 0;
     }
 
-    private boolean walkRange(VlogSegment seg, long from, long end,
+    /** Stops at the first record start at or past {@code limit}; returns it, or -1. */
+    private long walkRange(VlogSegment seg, long from, long end, long limit,
             java.util.function.Consumer<Walked> consumer, boolean keysOnly) {
         long offset = from;
         long base = pager.offsetOf(seg.startPage);
@@ -1275,7 +1306,7 @@ public final class Vlog {
         long windowAt = -1;
         int windowLen = 0;
 
-        while (offset < end) {
+        while (offset < end && offset < limit) {
             int total;
             VlogSegment.Record rec;
             try {
@@ -1290,7 +1321,7 @@ public final class Vlog {
                         window, at, Math.min(at + 16, windowLen)));
                 long len = r.uvar();
                 if (len < 0 || len > end - offset - r.consumed()) { // F-138
-                    return false;
+                    return -1;
                 }
                 total = (int) (len + r.consumed());
                 byte[] buf;
@@ -1305,12 +1336,12 @@ public final class Vlog {
                 }
                 rec = decodeAt(seg, buf, offset, keysOnly);
             } catch (RuntimeException e) {
-                return false;
+                return -1;
             }
             consumer.accept(new Walked(offset, total, rec));
             offset += total;
         }
-        return true;
+        return offset;
     }
 
     /**

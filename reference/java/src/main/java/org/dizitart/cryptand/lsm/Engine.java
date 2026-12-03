@@ -2688,7 +2688,11 @@ public final class Engine implements AutoCloseable {
             // then sleeps, precisely because it wants compaction to happen —
             // slept its own 5 ms before starting. The writer's stall and the
             // compactor's park ran in series instead of in parallel.
-            java.util.concurrent.locks.LockSupport.parkNanos(5_000_000L);
+            // F-239: a promotion in progress runs its steps back to back; the
+            // locks are released between them, so writers interleave.
+            if (promoting == null || !liveSnapshots.isEmpty()) {
+                java.util.concurrent.locks.LockSupport.parkNanos(5_000_000L);
+            }
         }
     }
 
@@ -2699,46 +2703,57 @@ public final class Engine implements AutoCloseable {
                 return;
             }
         }
-        promoteHot(1);
+        promoteHot(false);
         collectIfNeeded();
         clusterIfNeeded();
     }
 
     /** §6.3 (F-237): set by a compaction into the last level. */
-    private volatile boolean promoteDue;
+    volatile boolean promoteDue; // package-private for PromotionStepTest
+
+    /** F-239: the promotion in progress, resumed by each {@link #promoteHot}. */
+    volatile MoveJob promoting;
 
     /**
-     * §6.3 (F-237): promotes up to {@code max} sealed hot segments, each read
-     * sequentially with its survivors sorted by key into a clustered cold run
-     * ({@link #collectSegment}). Promoting inside the last-level merge read
-     * every value with its own random read, in key order.
+     * §6.3 (F-237): promotion, each sealed hot segment read sequentially with
+     * its survivors sorted by key into a clustered cold run
+     * ({@link #moveStep}). Promoting inside the last-level merge read every
+     * value with its own random read, in key order. F-239: one call is one
+     * step of about {@code compactionStepBytes}; {@code all} runs every due
+     * segment to the end (explicit compaction).
      */
-    private void promoteHot(int max) {
+    void promoteHot(boolean all) {
         // F-027: a moved record's extent cannot be freed under a snapshot, as
-        // collect0; not promoting yet is always correct, and it stays due.
-        if (!promoteDue || !liveSnapshots.isEmpty()) {
+        // collect0; pausing is always correct, and the work stays due.
+        if (!liveSnapshots.isEmpty() || (promoting == null && !promoteDue)) {
             return;
         }
         structure.lock();
         try {
-            List<VlogStats> due = new ArrayList<>();
-            for (VlogStats st : vlog.allStats()) {
-                if (st.tier == VlogSegment.TIER_HOT && st.sealed && st.liveBytes > 0) {
-                    due.add(st);
+            Set<Long> seen = new HashSet<>(); // a deferred segment once per drain
+            do {
+                if (promoting == null) {
+                    VlogStats next = null;
+                    for (VlogStats st : vlog.allStats()) {
+                        if (st.tier == VlogSegment.TIER_HOT && st.sealed && st.liveBytes > 0
+                                && seen.add(st.segmentId)) {
+                            next = st;
+                            break;
+                        }
+                    }
+                    if (next == null) {
+                        promoteDue = false;
+                        return;
+                    }
+                    promoting = new MoveJob(next, true);
                 }
-            }
-            int n = Math.min(max, due.size());
-            for (int i = 0; i < n; i++) {
-                collectSegment(due.get(i), true);
-            }
-            if (n > 0) {
-                republishLevels();
-                publishSuperblock(visibleSeq);
-                retireCollectedSegments();
-            }
-            if (due.size() <= max) {
-                promoteDue = false;
-            }
+                if (moveStep(promoting, all ? Long.MAX_VALUE : options.compactionStepBytes)) {
+                    promoting = null;
+                    republishLevels();
+                    publishSuperblock(visibleSeq);
+                    retireCollectedSegments();
+                }
+            } while (all);
         } finally {
             structure.unlock();
         }
@@ -3649,7 +3664,8 @@ public final class Engine implements AutoCloseable {
         }
         List<VlogStats> candidates = new ArrayList<>();
         for (VlogStats s : vlog.allStats()) {
-            if (s.sealed && s.bytes > 0) {
+            MoveJob pj = promoting; // F-239: a segment mid-promotion is the job's
+            if (s.sealed && s.bytes > 0 && (pj == null || pj.stats.segmentId != s.segmentId)) {
                 candidates.add(s);
             }
         }
@@ -3671,117 +3687,149 @@ public final class Engine implements AutoCloseable {
         }
     }
 
-    /** {@code promote}: §6.3 (F-237), survivors sorted by key into the cold tier. */
-    private void collectSegment(VlogStats stats, boolean promote) {
-        final class Survivor {
-            private final VlogSegment.Record record;
-            private final BtreePage.Leaf entry;
+    /** A value-log record found live, with the entry that named it. */
+    private static final class Survivor {
+        private final VlogSegment.Record record;
+        private final BtreePage.Leaf entry;
 
-            Survivor(VlogSegment.Record record, BtreePage.Leaf entry) {
-                this.record = record;
-                this.entry = entry;
-            }
-
-            public VlogSegment.Record record() {
-                return record;
-            }
-
-            public BtreePage.Leaf entry() {
-                return entry;
-            }
-
-            @Override
-            public boolean equals(Object o) {
-                if (this == o) {
-                    return true;
-                }
-                if (!(o instanceof Survivor)) {
-                    return false;
-                }
-                Survivor that = (Survivor) o;
-                return java.util.Objects.equals(record, that.record)
-                        && java.util.Objects.equals(entry, that.entry);
-            }
-
-            @Override
-            public int hashCode() {
-                return java.util.Objects.hash(record, entry);
-            }
-
-            @Override
-            public String toString() {
-                return "Survivor[" + "record=" + record + ", " + "entry=" + entry + "]";
-            }
+        Survivor(VlogSegment.Record record, BtreePage.Leaf entry) {
+            this.record = record;
+            this.entry = entry;
         }
-        List<Survivor> survivors = new ArrayList<>();
+
+        VlogSegment.Record record() {
+            return record;
+        }
+
+        BtreePage.Leaf entry() {
+            return entry;
+        }
+    }
+
+    /** F-239: a segment being collected or promoted, one step at a time. */
+    private static final class MoveJob {
+        final VlogStats stats;
+        final boolean promote;
+        /** The next record start to scan; {@code Long.MAX_VALUE} once scanned. */
+        long at;
+        final List<Survivor> survivors = new ArrayList<>();
         // F-102: records the memtable alone calls dead - shadowed by a write
         // not yet in a segment - as {tree_id, key, offset}.
-        List<Object[]> shadowed = new ArrayList<>();
+        final List<Object[]> shadowed = new ArrayList<>();
+        int next;
+        long lastRewriteSeq;
+
+        MoveJob(VlogStats stats, boolean promote) {
+            this.stats = stats;
+            this.promote = promote;
+        }
+    }
+
+    /** {@code promote}: §6.3 (F-237), survivors sorted by key into the cold tier. */
+    private void collectSegment(VlogStats stats, boolean promote) {
+        MoveJob j = new MoveJob(stats, promote);
+        while (!moveStep(j, Long.MAX_VALUE)) {
+            // one unbounded step finishes
+        }
+    }
+
+    /**
+     * One step of {@code j}, about {@code budget} bytes scanned or written;
+     * true when it is over (moved, deferred or abandoned). F-239: a step
+     * boundary lets writes, compaction and collection run in between, so the
+     * write side rechecks each survivor ({@code rewriteIfCurrent}).
+     * ponytail: survivors stay in memory across steps (at most one
+     * {@code vlogSegmentBytes}, as the one-shot pass held); spill if it matters.
+     */
+    private boolean moveStep(MoveJob j, long budget) {
+        VlogStats stats = j.stats;
+        // Collected meanwhile (conversion, or a pass that got there first).
+        if (!vlog.hasStats(stats.segmentId)
+                || pendingVlogRemoval.stream().anyMatch(p -> p.segmentId == stats.segmentId)) {
+            return true;
+        }
+        List<Survivor> survivors = j.survivors;
+        List<Object[]> shadowed = j.shadowed;
         long now = GC_NOW;
-        // Every seq a reader can still resolve, not just `visibleSeq` — see
-        // `livenessSeqs`. This is the check that decides what gets freed, so it
-        // is the one where understating loses data: a record referenced only by
-        // a batch that is written but not yet visible read as dead here, was
-        // collected, and its still-live pointer then failed on the next read
-        // with "value-log segment N has no entry in tree 7".
-        // F-027: with no snapshot live (collect0), that is the current seq.
-        // F-093: exclusive, so no batch is between its value-log appends and
-        // its memtable publish while liveness is decided, and read under it,
-        // or a batch published while this waited is past the lookup seq.
-        writeGate.writeLock().lock();
-        boolean complete;
-        try {
-            long[] seqs = {nextSeq.get()};
-            complete = vlog.walk(stats, w -> {
-                // **No yieldStructure here.** Vlog.walk is synchronized, so this
-                // callback runs holding the value-log monitor, and releasing
-                // `structure` under it inverts the lock order every other path
-                // uses -- `structure` first, then the monitor. It deadlocks, and
-                // the JVM named the cycle exactly:
-                //
-                //   main       waits for `structure`, held by the committer
-                //   committer  waits for the Vlog monitor, held by the compactor
-                //   compactor  waits for `structure`, held by the committer
-                //
-                // The liveness scan may yield because it walks *outside* the
-                // monitor; this one may not. A lock released in the wrong order
-                // is not a smaller critical section, it is a different bug.
-                for (long at : seqs) {
-                    BtreePage.Leaf live = lookup(w.record().treeId(), w.record().key(), at, now, false);
-                    if (live != null && live.kind() == BtreePage.Kind.VLOG) {
-                        VlogPointer p = VlogPointer.decode(live.value());
-                        if (p.segmentId() == stats.segmentId && p.offset() == w.offset()) {
-                            survivors.add(new Survivor(w.record(), live));
-                            return;
+        if (j.at != Long.MAX_VALUE) {
+            // Every seq a reader can still resolve, not just `visibleSeq` — see
+            // `livenessSeqs`. This is the check that decides what gets freed, so it
+            // is the one where understating loses data: a record referenced only by
+            // a batch that is written but not yet visible read as dead here, was
+            // collected, and its still-live pointer then failed on the next read
+            // with "value-log segment N has no entry in tree 7".
+            // F-027: with no snapshot live (collect0), that is the current seq.
+            // F-093: exclusive, so no batch is between its value-log appends and
+            // its memtable publish while liveness is decided, and read under it,
+            // or a batch published while this waited is past the lookup seq.
+            writeGate.writeLock().lock();
+            long at;
+            try {
+                long[] seqs = {nextSeq.get()};
+                at = vlog.walkSlice(stats, j.at, budget, w -> {
+                    // **No yieldStructure here.** Vlog.walk is synchronized, so this
+                    // callback runs holding the value-log monitor, and releasing
+                    // `structure` under it inverts the lock order every other path
+                    // uses -- `structure` first, then the monitor. It deadlocks, and
+                    // the JVM named the cycle exactly:
+                    //
+                    //   main       waits for `structure`, held by the committer
+                    //   committer  waits for the Vlog monitor, held by the compactor
+                    //   compactor  waits for `structure`, held by the committer
+                    //
+                    // The liveness scan may yield because it walks *outside* the
+                    // monitor; this one may not. A lock released in the wrong order
+                    // is not a smaller critical section, it is a different bug.
+                    for (long seq : seqs) {
+                        BtreePage.Leaf live = lookup(w.record().treeId(), w.record().key(), seq, now, false);
+                        if (live != null && live.kind() == BtreePage.Kind.VLOG) {
+                            VlogPointer p = VlogPointer.decode(live.value());
+                            if (p.segmentId() == stats.segmentId && p.offset() == w.offset()) {
+                                survivors.add(new Survivor(w.record(), live));
+                                return;
+                            }
                         }
                     }
-                }
-                if (namedBySegments(w.record().treeId(), w.record().key(), stats.segmentId, w.offset(), now)) {
-                    shadowed.add(new Object[] {w.record().treeId(), w.record().key(), w.offset()});
-                }
-            });
-        } finally {
-            writeGate.writeLock().unlock();
-        }
-        if (!complete) {
-            // The walk stopped early, so records past that point were never
-            // examined. Freeing the extent would drop whatever they held:
-            // §6.8's second invariant is that a segment's extent is not freed
-            // until the pointer-rewrite commit is durable, and a rewrite that
-            // never saw a record is not one.
-            return;
+                    if (namedBySegments(w.record().treeId(), w.record().key(), stats.segmentId, w.offset(), now)) {
+                        shadowed.add(new Object[] {w.record().treeId(), w.record().key(), w.offset()});
+                    }
+                });
+            } finally {
+                writeGate.writeLock().unlock();
+            }
+            if (at < 0) {
+                // The walk stopped early, so records past that point were never
+                // examined. Freeing the extent would drop whatever they held:
+                // §6.8's second invariant is that a segment's extent is not freed
+                // until the pointer-rewrite commit is durable, and a rewrite that
+                // never saw a record is not one.
+                return true;
+            }
+            j.at = at;
+            if (at != Long.MAX_VALUE) {
+                return false;
+            }
+            if (j.promote) {
+                survivors.sort(Comparator.<Survivor>comparingInt(s -> s.record().treeId())
+                        .thenComparing(s -> s.record().key(), BtreePage::memcmp));
+                vlog.sealCold();
+            }
+            if (budget != Long.MAX_VALUE) {
+                return false;
+            }
         }
 
         // Step 4: the updated pointers go through the normal commit path, which
         // is what makes GC crash-safe by construction. A partly finished GC
         // leaves duplicate value records, which are garbage, not corruption.
-        long lastRewriteSeq = 0;
-        if (promote) {
-            survivors.sort(Comparator.<Survivor>comparingInt(s -> s.record().treeId())
-                    .thenComparing(s -> s.record().key(), BtreePage::memcmp));
-            vlog.sealCold();
-        }
-        for (Survivor s : survivors) {
+        boolean promote = j.promote;
+        long spent = 0;
+        while (j.next < survivors.size()) {
+            if (spent >= budget) {
+                return false;
+            }
+            Survivor s = survivors.get(j.next);
+            survivors.set(j.next++, null);
             VlogSegment.Record rec = s.record();
             BtreePage.Leaf old = s.entry();
             VlogPointer moved = promote || stats.tier == VlogSegment.TIER_COLD
@@ -3789,13 +3837,15 @@ public final class Engine implements AutoCloseable {
                     : vlog.append(rec.treeId(), rec.key(), rec.value(), stats.heat);
             bytesGc.addAndGet(moved.len());
             bytesDevice.addAndGet(moved.len());
+            spent += moved.len();
             VlogPointer was = VlogPointer.decode(old.value());
             long rewritten = rewriteIfCurrent(rec.treeId(), rec.key(), was, old, moved, now);
             if (rewritten == 0) {
                 shadowed.add(new Object[] {rec.treeId(), rec.key(), was.offset()});
             }
-            lastRewriteSeq = Math.max(lastRewriteSeq, rewritten);
+            j.lastRewriteSeq = Math.max(j.lastRewriteSeq, rewritten);
         }
+        long lastRewriteSeq = j.lastRewriteSeq;
         if (promote) {
             vlog.sealCold(); // a sealed run claims `clustered` when its order holds
         }
@@ -3812,7 +3862,7 @@ public final class Engine implements AutoCloseable {
         for (Object[] r : shadowed) {
             if (namedBySegments((Integer) r[0], (byte[]) r[1], stats.segmentId, (Long) r[2], now)) {
                 deferredCollections.incrementAndGet();
-                return;
+                return true;
             }
         }
 
@@ -3835,7 +3885,7 @@ public final class Engine implements AutoCloseable {
         // holds `structure`, which is the stall this pass exists to remove.
         if (lastRewriteSeq > visibleSeq) {
             deferredCollections.incrementAndGet();
-            return;
+            return true;
         }
         // Step 5, and the ordering is the whole of §6.8's second invariant:
         // "a segment's extent is not freed until the pointer-rewrite commit is
@@ -3850,6 +3900,7 @@ public final class Engine implements AutoCloseable {
         // still reach a pointer into the segment, and a value-log read has no
         // way to resolve a pointer whose segment it cannot look up.
         pendingVlogRemoval.add(stats);
+        return true;
     }
 
     /**
@@ -4446,14 +4497,14 @@ public final class Engine implements AutoCloseable {
             }
             // §6.3 (F-237): the explicit full compaction promotes the write
             // path's tail too, then merges the pointer rewrites down.
-            if (promoteDue && liveSnapshots.isEmpty()) {
+            if ((promoteDue || promoting != null) && liveSnapshots.isEmpty()) {
                 writeGate.writeLock().lock();
                 try {
                     vlog.sealAll();
                 } finally {
                     writeGate.writeLock().unlock();
                 }
-                promoteHot(Integer.MAX_VALUE);
+                promoteHot(true);
                 visible = Math.max(visibleSeq, completedThrough());
                 if (flushShards(visible)) {
                     makeVisible(visible);
