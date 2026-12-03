@@ -743,6 +743,14 @@ final class ValueLog {
     if (s.liveRecords < 0) s.liveRecords = 0;
   }
 
+  /// [markDead] for [records] records of [bytes] in all, in segment [id].
+  void markDeadBytes(int id, int bytes, int records) {
+    final s = segments[id];
+    if (s == null) return;
+    s.liveBytes = s.liveBytes - bytes < 0 ? 0 : s.liveBytes - bytes;
+    s.liveRecords = s.liveRecords - records < 0 ? 0 : s.liveRecords - records;
+  }
+
   /// Returns a dropped segment's file extent to the page space. Set by the
   /// engine, which owns the store; a log with no file under it has no extents.
   void Function(int startPage, int pages)? freeExtent;
@@ -792,4 +800,29 @@ class _Lru {
   }
 
   void clear() => _m.clear();
+}
+
+/// F-236: what a compaction observed dead, summed per segment, so memory is
+/// O(segments touched) rather than O(records dropped).
+class DeadTally {
+  final Map<int, List<int>> _bySegment = {};
+
+  /// Value bytes promoted since the last [takeMoved] (F-235: step cost).
+  int moved = 0;
+
+  void add(VlogPointer p) {
+    final t = _bySegment.putIfAbsent(p.segmentId, () => [0, 0]);
+    t[0] += p.len;
+    t[1]++;
+  }
+
+  int takeMoved() {
+    final m = moved;
+    moved = 0;
+    return m;
+  }
+
+  void applyTo(ValueLog vlog) {
+    _bySegment.forEach((id, t) => vlog.markDeadBytes(id, t[0], t[1]));
+  }
 }

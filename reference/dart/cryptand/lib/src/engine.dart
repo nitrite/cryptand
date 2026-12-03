@@ -64,7 +64,9 @@ final class CompactionJob {
   final bool levelled;
   final int group;
   final List<RunCursor> sources;
-  final List<VlogPointer> dead = [];
+  /// F-236: dead value-log bytes and records per segment, applied at finish.
+  /// One pointer per record held a whole last-level job's worth (40M+ at P2).
+  final DeadTally dead = DeadTally();
 
   /// BLOB pointers of dropped entries; their extents are freed at finish.
   final List<Uint8List> deadBlobs = [];
@@ -2131,7 +2133,9 @@ final class Engine {
             : SegEntry(rec.internalKey, rec.valueKind, rec.value,
                 expiryMs: rec.expiryMs));
       }
-      job.bytesMerged += rec.internalKey.length + rec.value.length;
+      // F-235: a promoted value was read and rewritten; it is the step's cost.
+      job.bytesMerged +=
+          rec.internalKey.length + rec.value.length + job.dead.takeMoved();
       pick.next();
     }
   }
@@ -2183,9 +2187,7 @@ final class Engine {
     _emit(StoreEvent(StoreEventKind.compacted,
         detail: 'level ${job.target}, ${job.outputs.length} segments, '
             '${job.inputs.length} inputs, ${job.steps} steps'));
-    for (final p in job.dead) {
-      vlog.markDead(p);
-    }
+    job.dead.applyTo(vlog);
     // F-050: 01 §5, "a very large value is reclaimed on its own".
     for (final b in job.deadBlobs) {
       final r = ByteReader(b);
@@ -2300,7 +2302,7 @@ final class Engine {
   /// sat at 45 % locality debt against a 20 % bound, with collection running
   /// and returning immediately every time.
   SegEntry _promote(
-      SegRecord rec, int treeId, List<VlogPointer> dead, bool recluster,
+      SegRecord rec, int treeId, DeadTally dead, bool recluster,
       {required bool levelled}) {
     if (!levelled) {
       return SegEntry(rec.internalKey, rec.valueKind, rec.value,
@@ -2330,7 +2332,9 @@ final class Engine {
       value: value,
       tier: VlogTier.cold,
     );
-    dead.add(ptr);
+    dead
+      ..add(ptr)
+      ..moved += value.length;
     return SegEntry(rec.internalKey, ValueKind.vlog, moved.encode(),
         expiryMs: rec.expiryMs);
   }

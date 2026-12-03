@@ -326,3 +326,31 @@ fn f221_copy_on_write_pages_carry_the_commit_that_wrote_them() {
     let zero: Vec<_> = seen.iter().filter(|(_, v)| v.iter().any(|(_, c)| *c == 0)).map(|(t, _)| *t).collect();
     assert!(zero.is_empty(), "trees with commit_id 0 pages: {zero:?} ({seen:?})");
 }
+
+#[test]
+fn f236_one_space_collection_moves_at_most_one_segment_of_survivors() {
+    // Before the fix one pass took every half-dead segment and held all their
+    // survivors in memory (7.8 GB at P2): here ~6 segments' worth in one go.
+    let (_t, mut e) = engine("f236", Profile::Mobile);
+    e.auto_collect = false;
+    let seg = e.profile.vlog_segment_bytes as u64;
+    let n = (8 * seg / 4096) as i64;
+    for i in 0..n {
+        e.put(16, &Value::NitriteId(i), &vec![1u8; 4096]).unwrap();
+    }
+    e.flush().unwrap();
+    for i in (0..n).filter(|i| i % 4 != 0) {
+        e.put(16, &Value::NitriteId(i), &vec![2u8; 4096]).unwrap();
+    }
+    e.flush().unwrap();
+    e.compact().unwrap();
+    let before = e.counters.write_amp_gc;
+    e.collect_over_space_target().unwrap();
+    let moved = e.counters.write_amp_gc - before;
+    assert!(moved > 0, "nothing collected; the test measures nothing");
+    assert!(moved <= 2 * seg, "one pass moved {moved} bytes, segment is {seg}");
+    for i in 0..n {
+        let want = if i % 4 == 0 { 1u8 } else { 2u8 };
+        assert_eq!(e.get(16, &Value::NitriteId(i)).unwrap().unwrap(), vec![want; 4096]);
+    }
+}

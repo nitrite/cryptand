@@ -2973,6 +2973,9 @@ impl Engine {
                     let np = self.append_cold(parsed.tree_id, parsed.cke, &value)?;
                     self.release_vlog(&p);
                     e.value = np.encode().to_vec();
+                    // F-235: the value read and rewritten is the step's cost;
+                    // counting only the pointer let one step move ~20x its budget.
+                    spent += value.len() as u64;
                 }
             }
             let bytes = e.internal_key.len() + e.value.len() + 16;
@@ -3635,7 +3638,104 @@ impl Engine {
         if victims.is_empty() {
             return Ok(());
         }
-        self.rewrite_vlog_segments(victims)
+        // F-236: least live first, until one segment's worth of live bytes
+        // has moved. Taking every half-dead segment at once held all their
+        // survivors in memory (7.8 GB at P2) and stalled the writer for the
+        // whole pass; a dead segment costs nothing and is always taken.
+        let mut victims = victims;
+        victims.sort_by_key(|id| {
+            let s = &self.vlog_stats[id];
+            s.live_bytes * 1000 / (s.pages as u64 * page).max(1)
+        });
+        let cap = self.profile.vlog_segment_bytes as u64;
+        let mut moved = 0u64;
+        for v in victims {
+            let live = self.vlog_stats[&v].live_bytes;
+            if live > 0 && moved > 0 && moved + live > cap {
+                break;
+            }
+            moved += live;
+            self.collect_segment(v)?;
+        }
+        Ok(())
+    }
+
+    /// F-236: moves the live records of one sealed segment into the cold tier.
+    /// Walks the segment itself, sequentially, so memory and work are bounded
+    /// by `vlog_segment_bytes`, not by the database: liveness is §6.8's
+    /// invariant 1, the current entry for the record's key naming this exact
+    /// `(segment, offset)`.
+    fn collect_segment(&mut self, id: u64) -> Result<()> {
+        self.flush()?; // F-081, as `rewrite_vlog_segments`
+        let Some(stats) = self.vlog_stats.get(&id).cloned() else { return Ok(()) };
+        let encrypted = self.vlog_encrypted(id)?;
+        let base = stats.start_page * self.pager.page_size as u64 + DATA_OFFSET as u64;
+        let mut buf = std::mem::take(&mut self.extent_buf);
+        buf.clear();
+        buf.extend_from_slice(&self.pager.read_at(base, stats.bytes as usize)?);
+        let mut survivors: Vec<(Vec<u8>, Vec<u8>, Option<u64>)> = Vec::new();
+        let mut at = 0usize;
+        let walked = (|| -> Result<()> {
+            while at < buf.len() {
+                let rec = vlog::decode_record(&buf[at..], encrypted)?;
+                let offset = DATA_OFFSET + at as u32;
+                let (key, value) = if encrypted {
+                    let raw = &buf[at..at + rec.total_len];
+                    let open = |ring: &KeyRing| {
+                        ring.decrypt_vlog(id, offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), raw)
+                    };
+                    let mut rings = self.keys.iter().chain(self.read_only_keys.iter());
+                    let Some(first) = rings.next() else { return Err(Error::CannotUnlock) };
+                    rings.fold(open(first), |r, k| match r {
+                        Err(Error::Tamper(_)) => open(k),
+                        r => r,
+                    })?
+                } else {
+                    (rec.key, rec.value)
+                };
+                let mut uk = rec.tree_id.to_be_bytes().to_vec();
+                uk.extend_from_slice(&key);
+                let here = VlogPointer { segment_id: id, offset, len: rec.total_len as u32 };
+                if let Some((cur, expiry)) = self.current_pointer(&uk)? {
+                    if cur == here {
+                        survivors.push((uk, value, expiry));
+                    }
+                }
+                at += rec.total_len;
+            }
+            Ok(())
+        })();
+        self.extent_buf = buf;
+        walked?;
+        if !survivors.is_empty() {
+            self.next_cold_bytes = survivors.iter().map(|(_, v, _)| v.len() as u64 + 32).sum(); // F-094
+            if let Some(open) = self.vlog_cold_open {
+                self.seal_vlog(open)?;
+            }
+            let mut rewrites = Vec::with_capacity(survivors.len());
+            for (uk, value, expiry) in survivors {
+                let tree = u32::from_be_bytes(uk[0..4].try_into().unwrap());
+                let np = self.append_into(Tier::Cold, Heat::First, tree, &uk[4..], &value)?;
+                self.counters.write_amp_gc += np.len as u64;
+                rewrites.push((uk, np, expiry));
+            }
+            for (uk, np, expiry) in rewrites {
+                self.rewrite_pointer(&uk, np, expiry)?;
+            }
+        }
+        // As `rewrite_vlog_segments`: pointers reach a segment before the
+        // victim leaves tree 7.
+        self.flush()?;
+        if let Some(s) = self.vlog_stats.get_mut(&id) {
+            s.live_bytes = 0;
+            s.live_records = 0;
+            s.last_gc_seq = self.next_seq;
+        }
+        self.write_vlog_stats(id)?;
+        if let Some(s) = self.vlog_stats.get(&id).cloned() {
+            self.pager.free_extent(s.start_page, s.pages, self.sb.commit_id);
+        }
+        Ok(())
     }
 
     /// §6.9's bound, enforced as an outcome. Collection is triggered when a
