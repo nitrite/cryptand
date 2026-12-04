@@ -25,6 +25,7 @@ interop gate 12/12 directions plaintext+encrypted.
 | M7 | Platforms, Flutter on device, API freeze, dry runs | all | 10-26 | todo |
 | M8 | Freeze 10-27 → RC → final tags 10-30 | all | 10-30 | todo |
 | A1 | Audit 11-11: findings F-215..F-219 | all | before M7 | in progress (F-215, F-216, F-217 fixed 11-11; F-218 fixed, CI 26/26 green 11-12 (run 43116666856); F-219 wired R+J+D 11-11, A1.5; F-220, F-221 fixed; review 11-12: F-222, F-223 fixed, F-212 re-fixed, CI read: 7/26 red, fixes pending a run) |
+| M9 | Dart async write API + background maintenance isolate | B | after P2 | todo (human 12-05: chosen over hysteresis / matching Rust) |
 
 Tracks can run as parallel sessions, each in its own git worktree on its own
 branch, merged into `packaging/v1.0.0`: **A** correctness+security
@@ -429,6 +430,37 @@ and differential tests reach. In priority order:
   A1.5 Verify lines pass; CI green; gate quick green.
 
 ---
+
+## M9 — Dart async write API + background maintenance isolate (human 12-05)
+
+Why: at P2 Dart's writer runs the value-log moves itself (promotion, space
+target, §6.9 debt merges): 60 % of overwrite time, ~200 s per 1.98M overwrites
+against ~40 s for Rust (no merges while writing) and Java (merges on a
+background thread). A Dart isolate cannot share the engine's memory and only
+hands results back through the event loop, which a synchronous `put` loop never
+reaches. So the write API becomes async first. Probe 12-05 (6M, 1f87b2f): of
+moveStep, liveness lookups ~45 %, append ~25 %, scan ~12 %; a lookup ~1.5 us.
+
+- 9.1 [H] Approve the public API break (`Future<void>` put/delete/commit;
+  whether sync variants stay) and whether the Nitrite binding moves in M9.
+  Design note in the Dart REPORT: the isolate opens its own read-only view
+  (file handle, crypto, immutable key segments as of a snapshot), scans the
+  victims, decides liveness against that snapshot, sorts and returns
+  survivors in batches; the main isolate rechecks only what changed since
+  the snapshot (memtable, segments flushed since), appends and publishes.
+  Victim extents are pinned until the isolate lets go (Java F-240's
+  DOUBLE_ALLOCATION trap). Crash safety unchanged: only the main isolate
+  writes. **Verify:** note reviewed by the human.
+- 9.2 Async API in `lib/` and every caller (tests, tools, bench, harness,
+  example: 458 call sites in 56 files at 12-05); the writer yields to the
+  event loop at each paced step. No behaviour change yet. **Verify:** gate
+  quick green; Dart suite, interop, oplog hop unchanged.
+- 9.3 The isolate worker for promotion, space and debt moves; the main
+  isolate keeps the synchronous fallback for `compact()` and close.
+  **Verify:** M2.2 kill test 1000 runs clean with the isolate on; F-241 and
+  F-243 step tests hold; 2.1 fault seeds clean.
+- 9.4 **Verify:** P2 Dart (39.6M x 1000 B, 3x overwrites, vlog_min 512) PASS
+  with no gap over 60 s and each 1.98M overwrite batch at most 2x Rust's.
 
 ## Calendar
 

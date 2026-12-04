@@ -122,6 +122,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Open questions for the human
 
+- M9.1: async Dart write API: do sync put/commit stay alongside? Does the Nitrite binding move in M9 or later?
+
 
 
 - Schedule (human, 11-01): 6.7, 6.8, M7, M8 sequentially, ASAP.
@@ -134,10 +136,11 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    Already in p2h: R PASS on 1140ebb (load 859 s); J PASS on 14751a1 (load 678 s). Stopped D runs:
    `stopped-dart-b6f66fd/` (load 3084 s; 13.9M overwrites in 10.5 ks, one 2163 s gap), `stopped-dart-2018e7a/` (load 1883 s no gaps; overwrite 1.98M in 1460 s then 732 s = F-243),
    `stopped-dart-fd2a06f/`, `stopped-dart-14751a1/`. Then RESULTS §9, FINDINGS F-235..F-243. Open: F-234.
-2. If overwrite still slow: probe recipe = scratch timers per engine call + slow-call log, remote `~/bisect/w-prof`
+2. M9.1 (PLAN): write the design note; needs the human's answers above first. If overwrite still slow meanwhile: probe recipe = scratch timers per engine call + slow-call log, remote `~/bisect/w-prof`
    (deletable). D load 2.2x R is promotion (F-237, all three move every value once) plus Dart's per-op cost.
 
 ## Log
+- 12-05: probe inside moveStep (lookups ~45 %, append ~25 %); human chose async API + background isolate for Dart moves: PLAN M9 added, 9.1 needs approval. D P2 on 1f87b2f still running.
 - 12-05: F-244 (D): F-209 guard back in stepped debt pass, one lookup per moved record (6M probe: 7.2M overwrites 2772 s vs 3815 s). Space trigger same as R; D vlog sits at 1.86x live in overwrite, R/D difference not found. Gate green; D P2 relaunched on 1f87b2f.
 - 12-04: F-243 (D): debt passes ran whole in finishCompaction (17 s commit, overwrite 18x R); stepped job as J F-240; gate quick green; D P2 relaunched on b6f66fd.
 - 12-04: F-242 (D): reclaim walked the whole key index per promoted segment, load quadratic; cached per key segment; gate quick green; D P2 relaunched on 2018e7a.
