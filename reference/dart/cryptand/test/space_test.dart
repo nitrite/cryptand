@@ -349,4 +349,32 @@ void main() {
     }
     expect(e.verifyStructure().isSound, isTrue);
   });
+
+  test('F-242: reclaim walks each key segment once', () {
+    // Before the fix every reclaim with an empty value-log segment walked the
+    // whole key index, and promotion (F-237) empties one per hot segment: a
+    // bulk load got slower as it grew.
+    final e = Engine(
+        memtableEntries: 500,
+        vlogSegmentBytes: 1 << 20,
+        levels: const LevelPolicy(levelCount: 2))
+      ..compactionStepBytes = 64 << 10;
+    const n = 4000;
+    for (var round = 0; round < 3; round++) {
+      for (var i = 0; i < n; i++) {
+        final k = (i * 7919) % n;
+        e.put(16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round));
+      }
+      e.commit();
+    }
+    // Every key segment ever made, at most once each.
+    expect(e.vlogRefWalks, greaterThan(0), reason: 'no reclaim ran');
+    expect(e.vlogRefWalks, lessThanOrEqualTo(e.nextSegmentId),
+        reason: '${e.vlogRefWalks} walks for ${e.nextSegmentId - 1} segments');
+    for (var k = 0; k < n; k++) {
+      expect(e.get(16, CNitriteId(k)), Uint8List(4096)..fillRange(0, 4096, 2),
+          reason: 'key $k');
+    }
+    expect(e.verifyStructure().isSound, isTrue);
+  });
 }

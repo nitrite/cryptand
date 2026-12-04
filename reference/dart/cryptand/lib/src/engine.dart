@@ -2958,15 +2958,38 @@ final class Engine {
         out.add(VlogPointer.decode(p.value).segmentId);
       }
     }
-    for (final seg in liveSegments) {
-      final c = seg.cursor()..seekFirst();
-      while (c.isValid) {
-        final r = c.record();
-        if (r.valueKind == ValueKind.vlog) {
-          out.add(VlogPointer.decode(r.value).segmentId);
-        }
-        c.next();
+    final live = <int>{};
+    for (var l = 0; l <= lastLevel; l++) {
+      for (final r in refsAt(l)) {
+        if (quarantined.containsKey(r.segmentId)) continue;
+        live.add(r.segmentId);
+        out.addAll(_vlogRefs.putIfAbsent(
+            r.segmentId, () => _vlogRefsOf(segment(r))));
       }
+    }
+    _vlogRefs.removeWhere((id, _) => !live.contains(id));
+    return out;
+  }
+
+  /// F-242: the value-log segments each live key segment's cells name. A
+  /// placed segment never changes and `segment_id` is never reused, so each
+  /// is walked once: walking the whole key index on every reclaim (each
+  /// promoted hot segment, F-237) made a bulk load quadratic.
+  final Map<int, Set<int>> _vlogRefs = {};
+
+  /// Key segments [_vlogRefsOf] has walked (F-242's control).
+  int vlogRefWalks = 0;
+
+  Set<int> _vlogRefsOf(Segment seg) {
+    vlogRefWalks++;
+    final out = <int>{};
+    final c = seg.cursor()..seekFirst();
+    while (c.isValid) {
+      final r = c.record();
+      if (r.valueKind == ValueKind.vlog) {
+        out.add(VlogPointer.decode(r.value).segmentId);
+      }
+      c.next();
     }
     return out;
   }
