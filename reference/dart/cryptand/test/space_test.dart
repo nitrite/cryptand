@@ -350,6 +350,52 @@ void main() {
     expect(e.verifyStructure().isSound, isTrue);
   });
 
+  test('F-243: one debt step reads at most a step budget', () {
+    // Before the fix a paced compaction ran up to four whole debt passes
+    // (each up to one vlog_segment_bytes of cold runs) on the writer's
+    // thread: a 17 s commit at P2. Space target off, so only debt moves; a
+    // 5 % bound, since this workload holds it near 9 %.
+    final e = Engine(
+        memtableEntries: 500,
+        vlogSegmentBytes: 1 << 20,
+        vlogSpaceTargetPct: 1 << 20,
+        localityDebtPct: 5,
+        levels: const LevelPolicy(levelCount: 2))
+      ..compactionStepBytes = 64 << 10;
+    const n = 1000;
+    var worst = 0;
+    void measure(void Function() f) {
+      final r = e.store.readCalls;
+      f();
+      final d = e.store.readCalls - r;
+      if (d > worst) worst = d;
+    }
+
+    final last = List.filled(n, 0);
+    for (var round = 0; round < 8; round++) {
+      for (var i = 0; i < n; i++) {
+        final k = (i * 7919) % n;
+        if (k % 3 == round % 3 && round > 0) continue;
+        last[k] = round;
+        measure(() => e.put(
+            16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round)));
+      }
+      measure(e.commit);
+    }
+    expect(e.coldCollections, greaterThan(0), reason: 'no debt pass ran');
+    expect(worst, lessThanOrEqualTo(4),
+        reason: 'one step issued $worst value-log reads');
+    e.compact();
+    expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct),
+        reason: 'debt bound not restored by compact');
+    for (var k = 0; k < n; k++) {
+      expect(e.get(16, CNitriteId(k)),
+          Uint8List(4096)..fillRange(0, 4096, last[k]),
+          reason: 'key $k');
+    }
+    expect(e.verifyStructure().isSound, isTrue);
+  });
+
   test('F-242: reclaim walks each key segment once', () {
     // Before the fix every reclaim with an empty value-log segment walked the
     // whole key index, and promotion (F-237) empties one per hot segment: a

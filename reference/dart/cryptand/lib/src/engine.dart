@@ -1192,6 +1192,7 @@ final class Engine {
       if (!_collecting) {
         _promoteStep();
         _spaceStep(compactionStepBytes); // F-241
+        if (autoCollect) _clusterStep(compactionStepBytes); // F-243
       }
       _pace = 4 + 60 * backpressure.delayMs / 100;
     }
@@ -1494,6 +1495,7 @@ final class Engine {
       maybeCompact(budgetBytes: compactionStepBytes);
       _promoteStep();
       _spaceStep(compactionStepBytes); // F-241
+      if (autoCollect) _clusterStep(compactionStepBytes); // F-243
     }
   }
 
@@ -1908,6 +1910,7 @@ final class Engine {
     // promoted hot segment from being reclaimed (F-237).
     vlog.sealOpen();
     _queueHotPromotion();
+    _clusterStep(); // F-243: as is a debt pass
     _spaceStep(); // F-241: a space pass in progress holds promotion off
     if (_promoteDue.isNotEmpty || _promoting != null) {
       while (_promoteDue.isNotEmpty || _promoting != null) {
@@ -1981,6 +1984,17 @@ final class Engine {
   /// one clustered run). Memory is one record per run. Returns whether it
   /// merged anything.
   bool _mergeColdRuns() {
+    _clusterStep(); // F-243: a pass in progress first
+    final pass = _debtPass();
+    if (pass == null) return false;
+    _clustering = _MoveJob(pass);
+    _clusterStep();
+    return true;
+  }
+
+  /// The least-live sealed cold runs, at most [debtPassRuns] of them and one
+  /// `vlog_segment_bytes` of live data; null under two.
+  List<VlogSegment>? _debtPass() {
     // Under a snapshot too: only current records move, a rewrite's fresh seq
     // is above every snapshot, and a victim an older cell still names is not
     // freed ([_finishCollection]).
@@ -2000,35 +2014,37 @@ final class Engine {
       moved += s.liveBytes;
       pass.add(s);
     }
-    if (pass.length < 2) return false;
-    final walks = [for (final s in pass) s.scan(crypto: vlog.crypto).iterator];
-    final heads = <(VlogPointer, Uint8List, Uint8List)?>[
-      for (final w in walks) _nextLive(w)
-    ];
-    while (true) {
-      var pick = -1;
-      for (var i = 0; i < heads.length; i++) {
-        final h = heads[i];
-        if (h == null) continue;
-        if (pick < 0 || compareKeys(h.$2, heads[pick]!.$2) < 0) pick = i;
-      }
-      if (pick < 0) break;
-      final (ptr, uk, value) = heads[pick]!;
-      heads[pick] = _nextLive(walks[pick]);
-      _moveIfLive(ptr, uk, value);
-    }
-    vlog.sealCold();
-    _finishCollection();
-    coldCollections++;
-    return true;
+    return pass.length < 2 ? null : pass;
   }
 
-  /// The next record of [w] as `(pointer, user key, value)`.
-  (VlogPointer, Uint8List, Uint8List)? _nextLive(
-      Iterator<(VlogPointer, int, Uint8List, Uint8List)> w) {
-    if (!w.moveNext()) return null;
-    final (ptr, treeId, key, value) = w.current;
-    return (ptr, userKeyPrefix(treeId, key), value);
+  /// F-243: the debt pass in progress, resumed by each [_clusterStep].
+  _MoveJob? _clustering;
+
+  /// F-243: about [budget] bytes of a debt pass (§6.9) read or written, as
+  /// promotion (F-239) and Java's F-240; null runs the rest of the pass. A
+  /// whole pass (four of them, after every paced compaction) ran on the
+  /// writer's thread: a 17 s commit and 18x Rust's overwrite time at P2.
+  /// Survivors are sorted by key, so the output is one clustered run.
+  void _clusterStep([int? budget]) {
+    if (_promoting != null || _spacing != null) return; // one move job
+    var j = _clustering;
+    if (j == null) {
+      if (budget == null || vlog.localityDebt * 100 <= localityDebtPct) return;
+      final pass = _debtPass();
+      if (pass == null) return;
+      j = _clustering = _MoveJob(pass);
+    }
+    final outer = _collecting;
+    _collecting = true;
+    try {
+      if (_moveStep(j, budget ?? 1 << 50)) {
+        _clustering = null;
+        _finishCollection();
+        coldCollections++;
+      }
+    } finally {
+      _collecting = outer;
+    }
   }
 
   /// §6.8 steps 2-4 for one record: appended cold and its pointer rewritten
@@ -2072,17 +2088,26 @@ final class Engine {
   /// `vlog_segment_bytes`, as the one-shot move held); spill if it matters.
   bool _moveStep(_MoveJob j, int budget) {
     // Collected and freed meanwhile: stop reading its extent.
-    if (!identical(vlog.segments[j.seg.id], j.seg)) return true;
+    // F-243: a debt pass stops there too, as Java's; what it rewrote is
+    // garbage in the runs it leaves.
+    for (final s in j.runs) {
+      if (!identical(vlog.segments[s.id], s)) return true;
+    }
     var spent = 0;
     while (!j.scanned) {
       if (spent >= budget) return false;
-      if (!j.walk.moveNext()) {
+      final w = j.walk;
+      if (w == null || !w.moveNext()) {
+        if (j.run < j.runs.length) {
+          j.walk = j.runs[j.run++].scan(crypto: vlog.crypto).iterator;
+          continue;
+        }
         j.scanned = true;
         j.live.sort((a, b) => compareKeys(a.$2, b.$2));
         vlog.sealCold();
         break;
       }
-      final (ptr, treeId, key, value) = j.walk.current;
+      final (ptr, treeId, key, value) = w.current;
       spent += ptr.len;
       final uk = userKeyPrefix(treeId, key);
       if (_isLive(ptr, uk)) j.live.add((ptr, uk, value));
@@ -2107,7 +2132,7 @@ final class Engine {
           v.sealed &&
           v.liveBytes > 0 &&
           !_promoteDue.contains(v.id) &&
-          _promoting?.seg.id != v.id) {
+          _promoting?.runs.first.id != v.id) {
         _promoteDue.add(v.id);
       }
     }
@@ -2123,12 +2148,12 @@ final class Engine {
   void _promoteStep() {
     // F-241: one move job writes the cold run at a time; interleaved steps
     // cut each other's runs.
-    if (_spacing != null) return;
+    if (_spacing != null || _clustering != null) return;
     var j = _promoting;
     while (j == null) {
       if (_promoteDue.isEmpty) return;
       final v = vlog.segments[_promoteDue.removeLast()];
-      if (v != null && v.tier == VlogTier.hot) j = _MoveJob(v, vlog);
+      if (v != null && v.tier == VlogTier.hot) j = _MoveJob([v]);
     }
     _promoting = j;
     final outer = _collecting;
@@ -2180,7 +2205,8 @@ final class Engine {
   /// promotion (F-239); null runs the rest of the pass. A dead victim is not
   /// read: [_finishCollection]'s reclaim retires it.
   void _spaceStep([int? budget]) {
-    if (_promoting != null) return; // F-241: one move job at a time
+    // F-241: one move job at a time
+    if (_promoting != null || _clustering != null) return;
     final outer = _collecting;
     _collecting = true;
     try {
@@ -2189,7 +2215,7 @@ final class Engine {
         if (j == null) {
           if (_spaceDue.isEmpty) return;
           final v = vlog.segments[_spaceDue.removeLast()];
-          if (v == null || _promoting?.seg.id == v.id) continue;
+          if (v == null || _promoting?.runs.first.id == v.id) continue;
           if (v.liveBytes > 0 &&
               _spaceMoved > 0 &&
               _spaceMoved + v.liveBytes > vlog.segmentBytes) {
@@ -2198,7 +2224,7 @@ final class Engine {
             return;
           }
           _spaceMoved += v.liveBytes;
-          if (v.liveBytes > 0) j = _spacing = _MoveJob(v, vlog);
+          if (v.liveBytes > 0) j = _spacing = _MoveJob([v]);
         }
         if (j != null) {
           if (!_moveStep(j, budget ?? 1 << 50)) return;
@@ -2507,7 +2533,7 @@ final class Engine {
     if (autoCollect && !_collecting) {
       _collecting = true;
       try {
-        collectWhileOverDebt();
+        // F-243: the debt pass is stepped by the write path.
         _collectOverSpaceTarget();
       } finally {
         _collecting = false;
@@ -3357,10 +3383,11 @@ final class SmallHistogram {
 
 /// F-239: a value-log segment being moved into the cold tier (§6.3, §6.8).
 final class _MoveJob {
-  _MoveJob(this.seg, ValueLog vlog)
-      : walk = seg.scan(crypto: vlog.crypto).iterator;
-  final VlogSegment seg;
-  final Iterator<(VlogPointer, int, Uint8List, Uint8List)> walk;
+  _MoveJob(this.runs);
+  /// One segment (promotion, space) or a debt pass's runs (F-243).
+  final List<VlogSegment> runs;
+  int run = 0;
+  Iterator<(VlogPointer, int, Uint8List, Uint8List)>? walk;
   bool scanned = false;
   final live = <(VlogPointer, Uint8List, Uint8List)>[];
   int next = 0;
