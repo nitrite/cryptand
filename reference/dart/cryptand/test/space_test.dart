@@ -297,4 +297,56 @@ void main() {
     }
     expect(e.verifyStructure().isSound, isTrue);
   });
+
+  test('F-241: one space-target step reads at most a step budget', () {
+    // Before the fix a paced compaction ran the whole space pass on the
+    // writer's thread: every near-dead victim read in full (580 s at P2).
+    // Promotion on: it and the space pass take turns (one move job at a time).
+    final e = Engine(
+        memtableEntries: 500,
+        vlogSegmentBytes: 1 << 20,
+        levels: const LevelPolicy(levelCount: 2))
+      ..compactionStepBytes = 64 << 10;
+    const n = 1000;
+    var worst = 0, total = 0;
+    void measure(void Function() f) {
+      final r = e.store.readCalls;
+      f();
+      final d = e.store.readCalls - r;
+      if (d > worst) worst = d;
+      total += d;
+    }
+
+    // Each round rewrites two keys in three, so old segments end part live:
+    // victims that must be read, not just retired.
+    final last = List.filled(n, 0);
+    for (var round = 0; round < 8; round++) {
+      for (var i = 0; i < n; i++) {
+        final k = (i * 7919) % n;
+        if (k % 3 == round % 3 && round > 0) continue;
+        last[k] = round;
+        measure(() => e.put(
+            16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round)));
+      }
+      measure(e.commit);
+    }
+    // A 64 KiB step reads at most one 256 KiB scan chunk, plus a record cut
+    // by the chunk end; a promotion ending in a call lets the space pass
+    // start in the same call.
+    expect(total, greaterThan(8), reason: 'nothing collected');
+    expect(worst, lessThanOrEqualTo(4),
+        reason: 'one step issued $worst value-log reads');
+    expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct * 2),
+        reason: 'interleaved moves fragmented the cold tier');
+    e.compact();
+    expect(e.vlog.allocatedBytes * 100,
+        lessThanOrEqualTo(e.vlog.liveBytes * e.vlogSpaceTargetPct * 2),
+        reason: 'space not reclaimed');
+    for (var k = 0; k < n; k++) {
+      expect(e.get(16, CNitriteId(k)),
+          Uint8List(4096)..fillRange(0, 4096, last[k]),
+          reason: 'key $k');
+    }
+    expect(e.verifyStructure().isSound, isTrue);
+  });
 }

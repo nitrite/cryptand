@@ -1189,7 +1189,10 @@ final class Engine {
       maybeCompact(budgetBytes: compactionStepBytes);
       // F-239: promotion steps at the same pace, as Rust's `maybe_compact`;
       // one per flush fell behind the hot tier once a step was bounded.
-      if (!_collecting) _promoteStep();
+      if (!_collecting) {
+        _promoteStep();
+        _spaceStep(compactionStepBytes); // F-241
+      }
       _pace = 4 + 60 * backpressure.delayMs / 100;
     }
   }
@@ -1490,6 +1493,7 @@ final class Engine {
     if (!_collecting) {
       maybeCompact(budgetBytes: compactionStepBytes);
       _promoteStep();
+      _spaceStep(compactionStepBytes); // F-241
     }
   }
 
@@ -1904,13 +1908,18 @@ final class Engine {
     // promoted hot segment from being reclaimed (F-237).
     vlog.sealOpen();
     _queueHotPromotion();
+    _spaceStep(); // F-241: a space pass in progress holds promotion off
     if (_promoteDue.isNotEmpty || _promoting != null) {
       while (_promoteDue.isNotEmpty || _promoting != null) {
         _promoteStep();
       }
       _compactAll();
     }
-    if (autoCollect) collectWhileOverDebt(); // as Rust's `compact`
+    if (autoCollect) {
+      collectWhileOverDebt(); // as Rust's `compact`
+      _collectOverSpaceTarget();
+      _spaceStep(); // F-241: the explicit request finishes the pass
+    }
   }
 
   void _compactAll() {
@@ -2056,10 +2065,6 @@ final class Engine {
     vlog.reclaimEmpty(referenced: referencedVlogSegments);
   }
 
-  /// One sealed segment's live records into the cold tier, read sequentially
-  /// and sorted by key, so the output is a clustered run (§6.3, §6.8).
-  void _moveSegment(VlogSegment v) => _moveStep(_MoveJob(v, vlog), 1 << 50);
-
   /// One step of [j], about [budget] bytes scanned or written; true when it
   /// is over. F-239: a step boundary lets writes, compaction and collection
   /// run in between, so the write side rechecks liveness ([_moveIfLive]).
@@ -2116,6 +2121,9 @@ final class Engine {
   /// every value with its own random read, in key order (F-235: a ~17 min
   /// commit at P2).
   void _promoteStep() {
+    // F-241: one move job writes the cold run at a time; interleaved steps
+    // cut each other's runs.
+    if (_spacing != null) return;
     var j = _promoting;
     while (j == null) {
       if (_promoteDue.isEmpty) return;
@@ -2139,7 +2147,12 @@ final class Engine {
   /// live, least live first, until one `vlog_segment_bytes` of live data has
   /// moved. Each victim's survivors (bounded by its size) are sorted, so its
   /// output is a clustered run.
+  ///
+  /// F-241: queues the pass; [_spaceStep] runs it. A pass run whole after a
+  /// paced compaction read every victim in full on the writer's thread (580 s
+  /// at P2: the cap is on live bytes moved, not bytes read).
   void _collectOverSpaceTarget() {
+    if (_spacing != null || _spaceDue.isNotEmpty) return; // one in progress
     if (vlog.allocatedBytes * 100 <= vlog.liveBytes * vlogSpaceTargetPct) {
       return;
     }
@@ -2150,21 +2163,53 @@ final class Engine {
           (a.liveBytes / (a.bytes == 0 ? 1 : a.bytes))
               .compareTo(b.liveBytes / (b.bytes == 0 ? 1 : b.bytes)));
     if (victims.isEmpty) return;
+    _spaceDue.addAll(victims.reversed.map((v) => v.id));
+    _spaceMoved = 0;
+  }
+
+  /// F-241: victims of the queued space pass, least live last (popped first).
+  final List<int> _spaceDue = [];
+
+  /// F-241: the victim being moved, resumed by each [_spaceStep].
+  _MoveJob? _spacing;
+
+  /// Live bytes the space pass in progress has taken.
+  int _spaceMoved = 0;
+
+  /// F-241: about [budget] bytes of the space pass read or written, as
+  /// promotion (F-239); null runs the rest of the pass. A dead victim is not
+  /// read: [_finishCollection]'s reclaim retires it.
+  void _spaceStep([int? budget]) {
+    if (_promoting != null) return; // F-241: one move job at a time
     final outer = _collecting;
     _collecting = true;
     try {
-      vlog.sealCold();
-      var moved = 0;
-      for (final v in victims) {
-        if (v.liveBytes > 0 &&
-            moved > 0 &&
-            moved + v.liveBytes > vlog.segmentBytes) {
-          break;
+      while (true) {
+        var j = _spacing;
+        if (j == null) {
+          if (_spaceDue.isEmpty) return;
+          final v = vlog.segments[_spaceDue.removeLast()];
+          if (v == null || _promoting?.seg.id == v.id) continue;
+          if (v.liveBytes > 0 &&
+              _spaceMoved > 0 &&
+              _spaceMoved + v.liveBytes > vlog.segmentBytes) {
+            _spaceDue.clear();
+            _finishCollection();
+            return;
+          }
+          _spaceMoved += v.liveBytes;
+          if (v.liveBytes > 0) j = _spacing = _MoveJob(v, vlog);
         }
-        moved += v.liveBytes;
-        _moveSegment(v);
+        if (j != null) {
+          if (!_moveStep(j, budget ?? 1 << 50)) return;
+          _spacing = null;
+        }
+        if (_spaceDue.isEmpty) {
+          _finishCollection();
+          return;
+        }
+        if (budget != null && j != null) return;
       }
-      _finishCollection();
     } finally {
       _collecting = outer;
     }

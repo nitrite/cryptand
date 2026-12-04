@@ -464,6 +464,13 @@ pub struct Engine {
     promote_due: Vec<u64>,
     /// The promotion in progress, resumed by each `promote_step`.
     promoting: Option<MoveJob>,
+    /// F-241: victims of the queued space-target pass, least live last
+    /// (popped first), run by `space_step`.
+    space_due: Vec<u64>,
+    /// F-241: the space-target victim being moved.
+    spacing: Option<MoveJob>,
+    /// F-241: live bytes the space-target pass in progress has taken.
+    space_moved: u64,
     /// F-152: bytes put since the last paced compaction step.
     paced_bytes: u64,
     /// F-152: compaction rate over the write rate, 4 raised to 64 by §6's x².
@@ -635,6 +642,9 @@ impl Engine {
             job: None,
             promote_due: Vec::new(),
             promoting: None,
+            space_due: Vec::new(),
+            spacing: None,
+            space_moved: 0,
             paced_bytes: 0,
             pace: 4.0,
             closed: false,
@@ -838,6 +848,9 @@ impl Engine {
             job: None,
             promote_due: Vec::new(),
             promoting: None,
+            space_due: Vec::new(),
+            spacing: None,
+            space_moved: 0,
             paced_bytes: 0,
             pace: 4.0,
             closed: false,
@@ -3155,20 +3168,23 @@ impl Engine {
         if self.job.is_none() {
             self.job = self.pick_compaction()?;
         }
-        let Some(mut job) = self.job.take() else { return self.promote_step() };
-        if self.step_compaction(&mut job, budget_bytes)? {
-            self.job = Some(job);
-        } else {
-            let reached_last = job.reaches_last;
-            self.finish_compaction(job)?;
-            if reached_last {
-                self.queue_hot_promotion();
-            }
-            if self.auto_collect {
-                self.collect_over_space_target()?;
+        if let Some(mut job) = self.job.take() {
+            if self.step_compaction(&mut job, budget_bytes)? {
+                self.job = Some(job);
+            } else {
+                let reached_last = job.reaches_last;
+                self.finish_compaction(job)?;
+                if reached_last {
+                    self.queue_hot_promotion();
+                }
+                if self.auto_collect {
+                    self.queue_space_pass();
+                }
             }
         }
-        self.promote_step()
+        self.promote_step()?;
+        // F-241: the space pass steps at the same pace as promotion.
+        self.space_step(self.profile.compaction_step_bytes as u64)
     }
 
     /// §5's full compaction to the last level.
@@ -3218,6 +3234,8 @@ impl Engine {
             }
             self.queue_hot_promotion();
         }
+        // F-241: a space pass in progress holds promotion off; finish it.
+        self.space_step(u64::MAX)?;
         while !self.promote_due.is_empty() || self.promoting.is_some() {
             self.promote_step()?;
         }
@@ -3637,7 +3655,21 @@ impl Engine {
     /// levels keep superseded versions, and 1 MB of values sat in 18 MB of
     /// pages. Victims are sealed segments at most half live; a fully dead
     /// one is retired without a rewrite.
+    ///
+    /// Runs a whole pass: the explicit path. The write path queues it
+    /// (`queue_space_pass`) and runs it a step at a time (`space_step`).
     pub fn collect_over_space_target(&mut self) -> Result<()> {
+        self.queue_space_pass();
+        self.space_step(u64::MAX)
+    }
+
+    /// F-241: queues one space-target pass, unless one is in progress. Run
+    /// whole after a paced compaction, a pass read every victim in full on the
+    /// writer's thread: the cap is on live bytes moved, not bytes read.
+    fn queue_space_pass(&mut self) {
+        if self.spacing.is_some() || !self.space_due.is_empty() {
+            return;
+        }
         let page = self.pager.page_size as u64;
         let (mut space, mut live) = (0u64, 0u64);
         for s in self.vlog_stats.values().filter(|s| !s.retired()) {
@@ -3645,7 +3677,7 @@ impl Engine {
             live += s.live_bytes;
         }
         if space * 100 <= live * self.sb.vlog_space_target_pct as u64 {
-            return Ok(());
+            return;
         }
         let victims: Vec<u64> = self
             .vlog_stats
@@ -3654,7 +3686,7 @@ impl Engine {
             .map(|s| s.segment_id)
             .collect();
         if victims.is_empty() {
-            return Ok(());
+            return;
         }
         // F-236: least live first, until one segment's worth of live bytes
         // has moved. Taking every half-dead segment at once held all their
@@ -3665,17 +3697,53 @@ impl Engine {
             let s = &self.vlog_stats[id];
             s.live_bytes * 1000 / (s.pages as u64 * page).max(1)
         });
-        let cap = self.profile.vlog_segment_bytes as u64;
-        let mut moved = 0u64;
-        for v in victims {
-            let live = self.vlog_stats[&v].live_bytes;
-            if live > 0 && moved > 0 && moved + live > cap {
-                break;
-            }
-            moved += live;
-            self.collect_segment(v)?;
+        victims.reverse();
+        self.space_due = victims;
+        self.space_moved = 0;
+    }
+
+    /// F-241: about `budget` bytes of the queued space pass read or written,
+    /// as promotion (F-239); `u64::MAX` runs the rest of it. A dead victim is
+    /// retired without being read.
+    fn space_step(&mut self, budget: u64) -> Result<()> {
+        if self.promoting.is_some() {
+            return Ok(()); // F-241: one move job at a time
         }
-        Ok(())
+        let cap = self.profile.vlog_segment_bytes as u64;
+        loop {
+            let mut job = match self.spacing.take() {
+                Some(j) => j,
+                None => {
+                    let Some(id) = self.space_due.pop() else { return Ok(()) };
+                    let Some(s) = self.vlog_stats.get(&id) else { continue };
+                    if s.retired() || self.promoting.as_ref().is_some_and(|j| j.id == id) {
+                        continue;
+                    }
+                    let live = s.live_bytes;
+                    if live > 0 && self.space_moved > 0 && self.space_moved + live > cap {
+                        self.space_due.clear();
+                        return Ok(());
+                    }
+                    self.space_moved += live;
+                    if live == 0 {
+                        self.flush()?; // F-081, as `start_move`
+                        self.retire_vlog(id)?;
+                        continue;
+                    }
+                    match self.start_move(id)? {
+                        Some(j) => j,
+                        None => continue,
+                    }
+                }
+            };
+            if !self.move_step(&mut job, budget)? {
+                self.spacing = Some(job);
+                return Ok(());
+            }
+            if budget != u64::MAX {
+                return Ok(());
+            }
+        }
     }
 
     /// F-236: moves the live records of one sealed segment into the cold tier,
@@ -3862,6 +3930,11 @@ impl Engine {
     /// the last-level merge read each value with its own random read in key
     /// order, a ~17 min commit at P2 (F-235).
     fn promote_step(&mut self) -> Result<()> {
+        // F-241: one move job writes the cold run at a time; interleaved
+        // steps cut each other's runs (and wrote one out of key order).
+        if self.spacing.is_some() {
+            return Ok(());
+        }
         let mut job = match self.promoting.take() {
             Some(j) => j,
             None => loop {

@@ -446,3 +446,44 @@ fn f239_one_step_promotes_at_most_a_step_budget() {
     let r = e.verify().unwrap();
     assert!(r.ok(), "{:?}", r.findings);
 }
+
+#[test]
+fn f241_one_space_target_step_moves_at_most_a_step_budget() {
+    // Before the fix a paced compaction ran the whole space pass on the
+    // writer's thread: every near-dead victim read in full and up to one
+    // `vlog_segment_bytes` moved in one call (580 s for Dart at P2).
+    let (_t, mut e) = engine("f241", Profile::Mobile);
+    let step = e.profile.compaction_step_bytes as u64;
+    let n = 4000i64;
+    let (mut worst, mut total) = (0u64, 0u64);
+    let mut measure = |e: &mut cryptand::engine::Engine, f: &mut dyn FnMut(&mut cryptand::engine::Engine)| {
+        let g = e.counters.write_amp_gc;
+        f(e);
+        let d = e.counters.write_amp_gc - g;
+        worst = worst.max(d);
+        total += d;
+    };
+    // Each round rewrites two keys in three, so old segments end part live:
+    // victims that must be read, not just retired.
+    let mut last = vec![0u8; n as usize];
+    for round in 0..8u8 {
+        for i in 0..n {
+            let k = (i * 7919) % n;
+            if round > 0 && k % 3 == (round % 3) as i64 {
+                continue;
+            }
+            last[k as usize] = round;
+            measure(&mut e, &mut |e| { e.put(16, &Value::NitriteId(k), &vec![round; 4096]).unwrap(); });
+        }
+        measure(&mut e, &mut |e| { e.commit(Durability::Sync).unwrap(); });
+    }
+    // Promotion and the space pass each take one step per call.
+    assert!(total > 4 * step, "nothing collected: {total}");
+    assert!(worst <= 2 * (step + 8192), "one call moved {worst} B, step budget {step}");
+    e.compact().unwrap();
+    for k in 0..n {
+        assert!(e.get(16, &Value::NitriteId(k)).unwrap().unwrap() == vec![last[k as usize]; 4096], "key {k}");
+    }
+    let r = e.verify().unwrap();
+    assert!(r.ok(), "{:?}", r.findings);
+}
