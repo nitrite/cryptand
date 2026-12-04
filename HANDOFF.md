@@ -128,18 +128,18 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. Read Dart P2 on fd2a06f (F-241; remote `~/p2d.sh`, launched 12-04 ~17:3x IST), 39.6M x 1000 B, 3x overwrites,
-   vlog_min 512, out `reference/bench/runs/p2h/` (`dart-1000.out/.rc`, `dart-footprint.log`, `done`). PASS = no
-   multi-minute gap between progress lines. Already in p2h: R PASS on 1140ebb (WA 3.03, 583 MB, 7669 s, 83.5 GB);
-   J PASS on 14751a1 (6407 s, file 78.9 GB, footprint 3.2 GB JVM, no gap > 10 min). Stopped D on 14751a1 in
-   `p2h/stopped-dart-14751a1/` (7.9M/118.8M overwrites after 24145 s).
-   Then RESULTS §9 and FINDINGS F-235..F-241. Open: F-234.
-2. To file: Dart compaction cost is ~85 % post-compaction vlog work (6M probe at 993 s: maybeCompact 645 s, key merge
-   94 s, debt merges 270 s, promotion 269 s, 61M liveness lookups for 8.6M writes). Bisect (6M load): 8825656 86 s,
-   F-237 f2be9c0 275 s, F-239 ad2bbb6 400 s; overwrite gaps up to 10 min already before F-237. Probe in remote
-   `~/bisect/` (worktrees `w-*`, `prof*.out`; scratch, deletable).
+1. Read Dart P2 on 2018e7a (F-241 + F-242; remote `~/p2d.sh`, launched 12-04 ~19:4x IST), 39.6M x 1000 B, 3x
+   overwrites, vlog_min 512, out `reference/bench/runs/p2h/` (`dart-1000.out/.rc`, `dart-footprint.log`, `done`).
+   PASS = no multi-minute gap between progress lines. Already in p2h: R PASS on 1140ebb (WA 3.03, 583 MB, 7669 s,
+   83.5 GB); J PASS on 14751a1 (6407 s, 78.9 GB, footprint 3.2 GB JVM). Stopped D runs: `stopped-dart-14751a1/`
+   (F-241 hang), `stopped-dart-fd2a06f/` (17.8M load in 2677 s, pre-F-242). Then RESULTS §9, FINDINGS F-235..F-242.
+   Open: F-234.
+2. If the overwrite phase still shows gaps: they predate F-237 (8825656 6M probe: up to 10 min). Probe recipe:
+   scratch timers per engine call + slow-call log, remote `~/bisect/` (worktrees `w-*`, `prof*.out`; deletable).
+   6M load now 218 s under the probe (8825656: 86 s): promotion 64 s and key merge 63 s, linear.
 
 ## Log
+- 12-04: F-242 (D): reclaim walked the whole key index per promoted segment, load quadratic; cached per key segment; gate quick green; D P2 relaunched on 2018e7a.
 - 12-04: J P2 PASS on 14751a1; D P2 stalled (F-241: space-target pass 580 s on the writer), stopped; bisect + probe; F-241 fixed R+D (resumable space job, one move job at a time); gate quick green; D P2 relaunched (`~/p2d.sh`).
 - 12-04: F-240 (J): P2 Java stalled (whole-vlog liveness walk under writeGate, O(n^2)); incremental liveness,
   step-bound clustering, job stats refreshed per step; gate quick green; P2 J+D relaunched (`~/p2j.sh`).
