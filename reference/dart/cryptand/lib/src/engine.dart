@@ -2019,6 +2019,8 @@ final class Engine {
 
   /// F-243: the debt pass in progress, resumed by each [_clusterStep].
   _MoveJob? _clustering;
+  double _debtBefore = 0;
+  bool _debtStuck = false;
 
   /// F-243: about [budget] bytes of a debt pass (§6.9) read or written, as
   /// promotion (F-239) and Java's F-240; null runs the rest of the pass. A
@@ -2029,10 +2031,15 @@ final class Engine {
     if (_promoting != null || _spacing != null) return; // one move job
     var j = _clustering;
     if (j == null) {
-      if (budget == null || vlog.localityDebt * 100 <= localityDebtPct) return;
+      if (budget == null ||
+          _debtStuck ||
+          vlog.localityDebt * 100 <= localityDebtPct) {
+        return;
+      }
       final pass = _debtPass();
       if (pass == null) return;
       j = _clustering = _MoveJob(pass);
+      _debtBefore = vlog.localityDebt;
     }
     final outer = _collecting;
     _collecting = true;
@@ -2041,6 +2048,9 @@ final class Engine {
         _clustering = null;
         _finishCollection();
         coldCollections++;
+        // F-209 (lost in F-243): a pass that did not lower the debt cannot
+        // be helped by another until a compaction changes the runs.
+        if (vlog.localityDebt >= _debtBefore) _debtStuck = true;
       }
     } finally {
       _collecting = outer;
@@ -2050,8 +2060,11 @@ final class Engine {
   /// §6.8 steps 2-4 for one record: appended cold and its pointer rewritten
   /// only if the current entry for its key names this exact record.
   bool _moveIfLive(VlogPointer ptr, Uint8List uk, Uint8List value) {
-    if (!_isLive(ptr, uk)) return false;
-    final cur = _winnerAt(uk, null, expiry: false)!;
+    // F-244: one lookup decides liveness and supplies the expiry.
+    final cur = _winnerAt(uk, null, expiry: false);
+    if (cur == null || cur.valueKind != ValueKind.vlog) return false;
+    final p = VlogPointer.decode(cur.value);
+    if (p.segmentId != ptr.segmentId || p.offset != ptr.offset) return false;
     final treeId = ByteData.sublistView(uk).getUint32(0);
     final cke = Uint8List.sublistView(uk, 4);
     final moved = vlog.append(
@@ -2534,6 +2547,7 @@ final class Engine {
       _collecting = true;
       try {
         // F-243: the debt pass is stepped by the write path.
+        _debtStuck = false;
         _collectOverSpaceTarget();
       } finally {
         _collecting = false;
