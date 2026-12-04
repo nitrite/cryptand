@@ -128,13 +128,19 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. Read P2 on 14751a1 (remote `~/p2j.sh`, launched 12-04 ~01:5x IST): J then D, 39.6M x 1000 B, 3x overwrites,
-   vlog_min 512, out `reference/bench/runs/p2h/` (`<lang>-1000.out/.rc`, `<lang>-footprint.log`, `done`). Rust leg
-   already PASS in p2h on 1140ebb: WA 3.03 (steady 3.34), peak 583 MB, 7669 s, file 83.5 GB. Stopped J run (F-240
-   stall) in `p2h/stopped-1140ebb/`. PASS = no multi-minute gap between progress lines; footprint near Rust's.
-   Then RESULTS §9 and FINDINGS F-235..F-240. Open: F-234.
+1. Read Dart P2 on fd2a06f (F-241; remote `~/p2d.sh`, launched 12-04 ~17:3x IST), 39.6M x 1000 B, 3x overwrites,
+   vlog_min 512, out `reference/bench/runs/p2h/` (`dart-1000.out/.rc`, `dart-footprint.log`, `done`). PASS = no
+   multi-minute gap between progress lines. Already in p2h: R PASS on 1140ebb (WA 3.03, 583 MB, 7669 s, 83.5 GB);
+   J PASS on 14751a1 (6407 s, file 78.9 GB, footprint 3.2 GB JVM, no gap > 10 min). Stopped D on 14751a1 in
+   `p2h/stopped-dart-14751a1/` (7.9M/118.8M overwrites after 24145 s).
+   Then RESULTS §9 and FINDINGS F-235..F-241. Open: F-234.
+2. To file: Dart compaction cost is ~85 % post-compaction vlog work (6M probe at 993 s: maybeCompact 645 s, key merge
+   94 s, debt merges 270 s, promotion 269 s, 61M liveness lookups for 8.6M writes). Bisect (6M load): 8825656 86 s,
+   F-237 f2be9c0 275 s, F-239 ad2bbb6 400 s; overwrite gaps up to 10 min already before F-237. Probe in remote
+   `~/bisect/` (worktrees `w-*`, `prof*.out`; scratch, deletable).
 
 ## Log
+- 12-04: J P2 PASS on 14751a1; D P2 stalled (F-241: space-target pass 580 s on the writer), stopped; bisect + probe; F-241 fixed R+D (resumable space job, one move job at a time); gate quick green; D P2 relaunched (`~/p2d.sh`).
 - 12-04: F-240 (J): P2 Java stalled (whole-vlog liveness walk under writeGate, O(n^2)); incremental liveness,
   step-bound clustering, job stats refreshed per step; gate quick green; P2 J+D relaunched (`~/p2j.sh`).
 - 12-03: F-239 Java test via maintain() (hooks private); Java P2 harness; p2g stopped, P2 R+J+D relaunched fresh (runs/p2h).
