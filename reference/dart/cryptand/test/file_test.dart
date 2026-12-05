@@ -343,6 +343,28 @@ void main() {
     expect(back.engine.cacheEvictions, greaterThan(0));
   });
 
+  test('F-245: an evicted segment keeps its filter layout', () async {
+    final path = tmp('evict-filter');
+    final db = fresh();
+    for (var i = 0; i < 100; i++) {
+      await db.engine.put(t, CNitriteId(i), Uint8List.fromList([i]));
+      if (i % 10 == 9) await db.engine.flush();
+    }
+    await DatabaseFile.save(db, path);
+    final back = await DatabaseFile.open(path);
+    back.engine.pageCacheBytes = 1; // one resident segment
+    for (var i = 0; i < 100; i++) {
+      expect(back.engine.get(t, CNitriteId(i)), [i]);
+    }
+    final filtered =
+        back.engine.manifest.all.whereType<SegmentRef>().map(back.engine.segment)
+            .where((s) => s.hasFilter);
+    expect(filtered, isNotEmpty);
+    for (final s in filtered) {
+      expect(s.filterLayout, isNotNull, reason: 'segment ${s.header.segmentId}');
+    }
+  });
+
   test('a reopen preserves every extent, byte for byte', () async {
     final path = tmp('stable');
     final db = fresh();

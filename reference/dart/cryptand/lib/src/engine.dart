@@ -476,6 +476,12 @@ final class Engine {
 
   int cacheHits = 0, cacheMisses = 0, cacheEvictions = 0;
 
+  /// F-245: filter layouts of evicted segments, by `segment_id`, so a miss
+  /// does not re-read every filter page to probe one block. A few ints per
+  /// segment; dropped when the segment leaves the manifest.
+  /// ponytail: unbounded by count, one entry per live segment.
+  final Map<int, FilterLayout> _filterLayouts = {};
+
   /// Overrides the profile's page cache budget; for tests.
   int? pageCacheBytes;
 
@@ -495,7 +501,8 @@ final class Engine {
     }
     cacheMisses++;
     final p = store.segmentPages(r.startPage, r.pages, r.nonce);
-    final seg = _named(r, Segment.lazy(p.head, p.page, r.pages, pageSize));
+    final seg = _named(r, Segment.lazy(p.head, p.page, r.pages, pageSize))
+      ..filterLayout = _filterLayouts.remove(r.segmentId);
     _admit(seg);
     return seg;
   }
@@ -543,6 +550,7 @@ final class Engine {
       final victim = extents.keys.first;
       if (identical(extents[victim], seg)) break;
       final v = extents.remove(victim)!;
+      if (v.filterLayout case final l?) _filterLayouts[victim] = l;
       resident -= v.residentBytes;
       _evictedPageReads += v.pageReads;
       cacheEvictions++;
@@ -1581,6 +1589,7 @@ final class Engine {
   void _retire(SegmentRef ref) {
     manifest.remove(ref);
     extents.remove(ref.segmentId);
+    _filterLayouts.remove(ref.segmentId);
     // A segment a file placed keeps its extent there until something frees
     // it, and nothing else does: every segment compacted away after a reopen
     // was a leak. At the store's commit id, so the live superblock's pages

@@ -17,6 +17,16 @@ import 'errors.dart';
 import 'filter.dart';
 import 'limits.dart';
 
+/// F-245: a segment's filter header and page layout. The engine keeps it past
+/// the segment's eviction ([Engine.segment]): rebuilding it reads and
+/// checksums every filter page, which a cache miss then paid per probe.
+typedef FilterLayout = ({
+  int blockCount,
+  int probes,
+  List<int> starts,
+  List<int> lens,
+});
+
 /// Entry operations, `spec/04-segments.md` section 1.
 class Op {
   static const int put = 0;
@@ -1525,11 +1535,10 @@ final class Segment {
   /// F-166: the filter's header and page layout, not its blocks. A decoded
   /// filter per cached segment was charged to nothing; a probe now reads its
   /// one block from the segment's pages, which the page cache budgets.
-  ({int blockCount, int probes, List<int> starts, List<int> lens})? _layout;
+  FilterLayout? filterLayout;
 
-  ({int blockCount, int probes, List<int> starts, List<int> lens})
-      _filterLayout() {
-    if (_layout case final l?) return l;
+  FilterLayout _filterLayout() {
+    if (filterLayout case final l?) return l;
     final first = header.filterPage;
     final starts = <int>[], lens = <int>[];
     var have = 0;
@@ -1561,7 +1570,7 @@ final class Segment {
       throw CorruptionException(
           'filter declares $blockCount blocks but has ${have - 20} bytes');
     }
-    return _layout =
+    return filterLayout =
         (blockCount: blockCount, probes: probes, starts: starts, lens: lens);
   }
 
