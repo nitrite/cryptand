@@ -442,7 +442,7 @@ reaches. So the write API becomes async first. Probe 12-05 (6M, 1f87b2f): of
 moveStep, liveness lookups ~45 %, append ~25 %, scan ~12 %; a lookup ~1.5 us.
 
 - 9.1 [H] Approve the public API break: **async only, no sync variants**
-  (human 12-05); the Nitrite binding stays out of M9 (assumed, PLAN scope).
+  (human 12-05). The Nitrite adapter is in M9 (human 12-05): 9.5.
   Design note in the Dart REPORT: the isolate opens its own read-only view
   (file handle, crypto, immutable key segments as of a snapshot), scans the
   victims, decides liveness against that snapshot, sorts and returns
@@ -461,6 +461,12 @@ moveStep, liveness lookups ~45 %, append ~25 %, scan ~12 %; a lookup ~1.5 us.
   F-243 step tests hold; 2.1 fault seeds clean.
 - 9.4 **Verify:** P2 Dart (39.6M x 1000 B, 3x overwrites, vlog_min 512) PASS
   with no gap over 60 s and each 1.98M overwrite batch at most 2x Rust's.
+- 9.5 `nitrite_cryptand_adapter` in `nitrite-flutter/packages/` (own repo,
+  own branch), on the pattern of `nitrite_hive_adapter`: Nitrite's
+  `NitriteStore`/`NitriteMap` are already async, so they map onto 9.2's API.
+  None exists today (12-05). **Verify:** Nitrite's store test suite run
+  against the adapter green; a Nitrite database written through it passes
+  Cryptand `verify` and opens in Rust and Java.
 
 ## Calendar
 

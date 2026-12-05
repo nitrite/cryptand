@@ -122,7 +122,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Open questions for the human
 
-- M9.1: review the design note (`reference/dart/cryptand/REPORT.md` "M9.1"). Decided: async only (12-05). Assumed: Nitrite binding not in M9.
+- M9.1: review the design note (`reference/dart/cryptand/REPORT.md` "M9.1"). Decided: async only (12-05). Nitrite adapter in M9 as 9.5 (12-05; none exists yet, Nitrite store API already async).
 
 
 

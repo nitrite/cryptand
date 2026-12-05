@@ -91,7 +91,9 @@ in-memory store, so the 655 tests prove the indirection; (1) open on
 **Decided by the human (12-05):** Dart's writer stops running value-log moves
 itself; they go to a background isolate, as Java's run on a background thread.
 The write API becomes **async only**: no synchronous variants. The Nitrite
-binding is not part of M9 (PLAN: SDK adapters come after the engines).
+adapter is part of M9 (human 12-05): none exists yet, and Nitrite's
+`NitriteStore`/`NitriteMap` are already async, so 9.5 builds
+`nitrite_cryptand_adapter` on the async API.
 
 **Why.** At P2 the writer spends ~60 % of overwrite time moving value-log
 records (promotion F-237/F-239, space target F-241, §6.9 debt merges F-243):
