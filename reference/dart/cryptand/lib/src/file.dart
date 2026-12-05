@@ -23,6 +23,7 @@ library;
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -425,11 +426,28 @@ abstract final class DatabaseFile {
   /// 13 §8 for the writer: publish this process in the sidecar and heartbeat
   /// it. A sidecar that cannot be opened leaves readers volatile (they say
   /// why) and `MULTIPROC_READ` unset: no coordination claimed that was not had.
+  /// Its own function, so the isolate's closure captures only these two.
+  static Future<List<(VlogPointer, Uint8List, Uint8List, int?)>?> _scanIn(
+          String path, List<int> ids) =>
+      Isolate.run(() {
+        final db = DatabaseFile.openReadOnly(path);
+        try {
+          return db.engine.liveSurvivorsSync(ids);
+        } finally {
+          db.engine.closeSync(flushMemtable: false);
+        }
+      });
+
   static void _attachWriter(Engine e, String path) {
     try {
       e.multiproc = Multiproc.writer(
           Sidecar.openWriter(path, defaultReaderHeartbeatMs, _chmodOwnerOnly));
       e.featuresOptional |= 1 << Feature.multiprocRead;
+      // M9.3: value-log move scans run on a read-only view in another
+      // isolate; its reader slot keeps the pages it reads from reuse.
+      // ponytail: encrypted files scan inline (the key would cross isolates).
+      e.offloadScan =
+          (ids) => e.vlog.crypto != null ? Future.value(null) : _scanIn(path, ids);
     } on FileSystemException {
       // no coordination
     }

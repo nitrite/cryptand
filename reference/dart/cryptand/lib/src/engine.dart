@@ -11,6 +11,7 @@
 /// measured here at all, and `REPORT.md` says so rather than pretending.
 library;
 
+import 'dart:async';
 import 'dart:collection';
 import 'dart:typed_data';
 
@@ -1046,23 +1047,30 @@ final class Engine {
 
   /// Writes one document. See [EngineSync.putSync].
   Future<void> put(int treeId, CValue key, Uint8List encodedValue,
-          {int? expiryMs}) async =>
-      _putS(treeId, key, encodedValue, expiryMs: expiryMs);
+          {int? expiryMs}) async {
+    _putS(treeId, key, encodedValue, expiryMs: expiryMs);
+    await _yieldToWorker();
+  }
 
   /// Deletes `[start, end)` in one write. See [EngineSync.removeRangeSync].
   Future<void> removeRange(int treeId, CValue start, CValue end) async =>
       _removeRangeS(treeId, start, end);
 
   /// Writes a tombstone. See [EngineSync.removeSync].
-  Future<void> remove(int treeId, CValue key) async => _removeS(treeId, key);
+  Future<void> remove(int treeId, CValue key) async {
+    _removeS(treeId, key);
+    await _yieldToWorker();
+  }
 
   /// Writes an `EMPTY` entry. See [EngineSync.putEmptySync].
   Future<void> putEmpty(int treeId, CValue key) async =>
       _putEmptyS(treeId, key);
 
   /// Commits; returns the commit id. See [EngineSync.commitSync].
-  Future<int> commit({Durability durability = Durability.sync}) async =>
-      _commitS(durability: durability);
+  Future<int> commit({Durability durability = Durability.sync}) async {
+    if (_remoteActive > 0) await Future<void>.delayed(Duration.zero);
+    return _commitS(durability: durability);
+  }
 
   /// Turns the memtable into an L0 segment. See [EngineSync.flushSync].
   Future<void> flush() async => _flushS();
@@ -1103,6 +1111,7 @@ final class Engine {
       ..bytes(endCke);
     if (_memtable[ik] == null) _memtableRangeDeletes++;
     _memtable[ik] = _Pending(ik, ValueKind.inline, w.takeBytes());
+    if (_offloadScan != null) _rangeSince = true; // M9.3
     if (_liveTransactions > 0) {
       _writtenAt[Transaction.keyOf(treeId, startCke)] = seq;
     }
@@ -1139,6 +1148,7 @@ final class Engine {
     final seq = _nextSeq++;
     final ik = internalKey(treeId, cke, seq, Op.put);
     _memtable[ik] = _Pending(ik, ValueKind.empty, Uint8List(0));
+    _touch(treeId, cke);
     _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     _feed(treeId, seq, 'put', cke, key);
     if (_memtable.length >= memtableEntries) _flushS();
@@ -1171,6 +1181,7 @@ final class Engine {
               ik,
               w.isDelete ? ValueKind.empty : ValueKind.inline,
               w.isDelete ? Uint8List(0) : w.value);
+          _touch(w.treeId, w.cke);
           _writtenAt[Transaction.keyOf(w.treeId, w.cke)] = seq;
         }
         release(s);
@@ -1208,6 +1219,7 @@ final class Engine {
       stored = encodedValue;
     }
     _memtable[ik] = _Pending(ik, kind, stored, expiryMs: expiryMs);
+    _touch(treeId, cke);
     if (_liveTransactions > 0) {
       _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     }
@@ -1370,6 +1382,10 @@ final class Engine {
     _pruneWrittenAt();
     _emit(StoreEvent(StoreEventKind.commit,
         commitId: commitId, visibleSeq: visibleSeq));
+    _commitTouched();
+    final d = _awaitCommit;
+    _awaitCommit = null;
+    if (d != null && !_inlineOnly) _scanRemote(d);
     return commitId;
   }
 
@@ -1399,6 +1415,7 @@ final class Engine {
   /// reopening after a kill takes the same path as after a clean close".
   void _closeS({bool flushMemtable = true}) {
     if (_closed) return;
+    _inlineOnly = true;
     _emit(const StoreEvent(StoreEventKind.closing));
     try {
       if (flushMemtable && _memtable.isNotEmpty) _commitS();
@@ -1938,6 +1955,16 @@ final class Engine {
   /// forces the last-level compaction that promotion and cold-tier collection
   /// hang off (§6.3, §6.8).
   void _compactS() {
+    final outerInline = _inlineOnly;
+    _inlineOnly = true;
+    try {
+      _compactBody();
+    } finally {
+      _inlineOnly = outerInline;
+    }
+  }
+
+  void _compactBody() {
     _compactAll();
     // §6.3: the explicit full compaction promotes the write path's tail too,
     // then merges the pointer rewrites down, so no stale cell keeps a
@@ -1991,7 +2018,9 @@ final class Engine {
   /// whole last level, every cold value rewritten, run to completion.
   void collectWhileOverDebt({int maxPasses = 4}) {
     final outer = _collecting;
+    final outerInline = _inlineOnly;
     _collecting = true;
+    _inlineOnly = true;
     try {
       var passes = 0;
       var debt = vlog.localityDebt;
@@ -2006,6 +2035,7 @@ final class Engine {
       }
     } finally {
       _collecting = outer;
+      _inlineOnly = outerInline;
     }
   }
 
@@ -2074,6 +2104,7 @@ final class Engine {
       if (pass == null) return;
       j = _clustering = _MoveJob(pass);
       _debtBefore = vlog.localityDebt;
+      _offload(j);
     }
     final outer = _collecting;
     _collecting = true;
@@ -2099,6 +2130,13 @@ final class Engine {
     if (cur == null || cur.valueKind != ValueKind.vlog) return false;
     final p = VlogPointer.decode(cur.value);
     if (p.segmentId != ptr.segmentId || p.offset != ptr.offset) return false;
+    _rewrite(ptr, uk, value, cur.expiryMs);
+    return true;
+  }
+
+  /// §6.8 steps 2-4 once liveness is decided: appended cold, the pointer
+  /// rewritten, the old record dead.
+  void _rewrite(VlogPointer ptr, Uint8List uk, Uint8List value, int? expiryMs) {
     final treeId = ByteData.sublistView(uk).getUint32(0);
     final cke = Uint8List.sublistView(uk, 4);
     final moved = vlog.append(
@@ -2108,9 +2146,141 @@ final class Engine {
         tier: VlogTier.cold);
     final ik = internalKey(treeId, cke, _nextSeq++, Op.put);
     _memtable[ik] = _Pending(ik, ValueKind.vlog, moved.encode(),
-        expiryMs: cur.expiryMs);
+        expiryMs: expiryMs);
+    _touch(treeId, cke);
     vlog.markDead(ptr);
+  }
+
+  // -------------------------------------------------------------------------
+  // M9.3: value-log moves scanned off the writer's isolate
+  // -------------------------------------------------------------------------
+
+  /// Scans a move job's victims on a read-only view of the last commit in
+  /// another isolate and returns the survivors sorted by key, or null if a
+  /// victim is not in that view. Set by `DatabaseFile` for a plaintext file
+  /// writer; null (in memory, encrypted) scans inline.
+  Future<List<_Survivor>?> Function(List<int> victimIds)? _offloadScan;
+
+  /// Keys written since the last commit, while a scanned job may still be
+  /// applied: their snapshot verdict may be stale. Hashes, so a collision
+  /// only costs the full lookup.
+  final Set<int> _recent = {};
+  bool _rangeSince = false;
+  int _remoteActive = 0;
+
+  /// Jobs scanned by the worker, and ones that fell back inline.
+  int workerJobs = 0, workerFallbacks = 0;
+
+  /// Set while a synchronous caller needs a job finished now (`compact`,
+  /// close, an unbounded pass): no offload, and a scan in flight is redone
+  /// inline.
+  bool _inlineOnly = false;
+
+  static int _keyHash(int treeId, List<int> cke) =>
+      Object.hash(treeId, Object.hashAll(cke));
+
+  void _touch(int treeId, List<int> cke) {
+    if (_offloadScan != null) _recent.add(_keyHash(treeId, cke));
+  }
+
+  /// At a commit with no scanned job pending, every later reader view
+  /// includes what is recorded so far.
+  void _commitTouched() {
+    if (_remoteActive > 0) return;
+    _recent.clear();
+    _rangeSince = false;
+  }
+
+  /// A paced job waits for the next commit, whose state the worker reads:
+  /// a write still in the memtable could make a victim record live that the
+  /// last commit calls dead.
+  _MoveJob? _awaitCommit;
+
+  int _sinceYield = 0;
+
+  /// A worker's answer is an event; a writer that never leaves the
+  /// microtask queue would never see it.
+  Future<void> _yieldToWorker() async {
+    if (_remoteActive > 0 && ++_sinceYield >= 256) {
+      _sinceYield = 0;
+      await Future<void>.delayed(Duration.zero);
+    }
+  }
+
+  void _offload(_MoveJob j) {
+    if (_offloadScan == null || _inlineOnly) return;
+    j.remote = true;
+    _remoteActive++;
+    workerJobs++;
+    _awaitCommit = j;
+  }
+
+  void _scanRemote(_MoveJob j) {
+    if (!j.remote) return;
+    final token = j.token = Object();
+    unawaited(_offloadScan!([for (final s in j.runs) s.id]).then((r) {
+      if (!identical(j.token, token) || _closed) return;
+      if (r == null) {
+        _unremote(j);
+        return;
+      }
+      j.live.addAll(r);
+      j.fast = true;
+    }, onError: (Object _) {
+      if (identical(j.token, token)) _unremote(j);
+    }));
+  }
+
+  /// Back to an inline scan from the start; a late worker answer is dropped.
+  void _unremote(_MoveJob j) {
+    if (!j.remote) return;
+    j.remote = false;
+    j.token = null;
+    if (identical(_awaitCommit, j)) _awaitCommit = null;
+    j.live.clear();
+    j.fast = false;
+    _remoteActive--;
+    workerFallbacks++;
+  }
+
+  void _remoteDone(_MoveJob j) {
+    if (!j.remote) return;
+    if (identical(_awaitCommit, j)) _awaitCommit = null;
+    j.remote = false;
+    j.token = null;
+    _remoteActive--;
+  }
+
+  /// A worker survivor: rewritten without a lookup unless its key was
+  /// written since the snapshot it was decided on.
+  bool _applyMoved(VlogPointer ptr, Uint8List uk, Uint8List value, int? expiryMs) {
+    if (_rangeSince ||
+        _recent.contains(_keyHash(
+            ByteData.sublistView(uk).getUint32(0), Uint8List.sublistView(uk, 4)))) {
+      return _moveIfLive(ptr, uk, value);
+    }
+    _rewrite(ptr, uk, value, expiryMs);
     return true;
+  }
+
+  /// The survivors of [victimIds] as this engine (a read-only view) sees
+  /// them, sorted by key; null if one is not in this view.
+  List<_Survivor>? _liveSurvivors(List<int> victimIds) {
+    final out = <_Survivor>[];
+    for (final id in victimIds) {
+      final seg = vlog.segments[id];
+      if (seg == null || !seg.sealed) return null;
+      for (final (ptr, treeId, key, value) in seg.scan(crypto: vlog.crypto)) {
+        final uk = userKeyPrefix(treeId, key);
+        final cur = _winnerAt(uk, null, expiry: false);
+        if (cur == null || cur.valueKind != ValueKind.vlog) continue;
+        final p = VlogPointer.decode(cur.value);
+        if (p.segmentId != ptr.segmentId || p.offset != ptr.offset) continue;
+        out.add((ptr, uk, value, cur.expiryMs));
+      }
+    }
+    out.sort((a, b) => compareKeys(a.$2, b.$2));
+    return out;
   }
 
   /// §6.8 invariant 1: the current entry for [uk] names exactly [ptr].
@@ -2138,7 +2308,20 @@ final class Engine {
     // F-243: a debt pass stops there too, as Java's; what it rewrote is
     // garbage in the runs it leaves.
     for (final s in j.runs) {
-      if (!identical(vlog.segments[s.id], s)) return true;
+      if (!identical(vlog.segments[s.id], s)) {
+        _remoteDone(j);
+        return true;
+      }
+    }
+    if (j.remote && !j.fast) {
+      // M9.3: the worker has not answered; a synchronous caller redoes the
+      // scan inline.
+      if (!_inlineOnly && budget < 1 << 50) return false;
+      _unremote(j);
+    }
+    if (j.fast && !j.scanned) {
+      j.scanned = true;
+      vlog.sealCold();
     }
     var spent = 0;
     while (!j.scanned) {
@@ -2157,14 +2340,19 @@ final class Engine {
       final (ptr, treeId, key, value) = w.current;
       spent += ptr.len;
       final uk = userKeyPrefix(treeId, key);
-      if (_isLive(ptr, uk)) j.live.add((ptr, uk, value));
+      if (_isLive(ptr, uk)) j.live.add((ptr, uk, value, null));
     }
     while (j.next < j.live.length) {
       if (spent >= budget) return false;
-      final (ptr, uk, value) = j.live[j.next++];
-      if (_moveIfLive(ptr, uk, value)) spent += value.length;
+      final (ptr, uk, value, expiryMs) = j.live[j.next++];
+      if (j.fast
+          ? _applyMoved(ptr, uk, value, expiryMs)
+          : _moveIfLive(ptr, uk, value)) {
+        spent += value.length;
+      }
     }
     vlog.sealCold();
+    _remoteDone(j);
     return true;
   }
 
@@ -2202,6 +2390,7 @@ final class Engine {
       final v = vlog.segments[_promoteDue.removeLast()];
       if (v != null && v.tier == VlogTier.hot) j = _MoveJob([v]);
     }
+    if (!identical(_promoting, j)) _offload(j);
     _promoting = j;
     final outer = _collecting;
     _collecting = true;
@@ -2271,7 +2460,10 @@ final class Engine {
             return;
           }
           _spaceMoved += v.liveBytes;
-          if (v.liveBytes > 0) j = _spacing = _MoveJob([v]);
+          if (v.liveBytes > 0) {
+            j = _spacing = _MoveJob([v]);
+            if (budget != null) _offload(j);
+          }
         }
         if (j != null) {
           if (!_moveStep(j, budget ?? 1 << 50)) return;
@@ -3430,6 +3622,10 @@ final class SmallHistogram {
 }
 
 /// F-239: a value-log segment being moved into the cold tier (§6.3, §6.8).
+/// A value-log record to move: pointer, user key, value, and the expiry
+/// its current cell carries (set when the worker decided liveness).
+typedef _Survivor = (VlogPointer, Uint8List, Uint8List, int?);
+
 final class _MoveJob {
   _MoveJob(this.runs);
   /// One segment (promotion, space) or a debt pass's runs (F-243).
@@ -3437,14 +3633,28 @@ final class _MoveJob {
   int run = 0;
   Iterator<(VlogPointer, int, Uint8List, Uint8List)>? walk;
   bool scanned = false;
-  final live = <(VlogPointer, Uint8List, Uint8List)>[];
+  final live = <_Survivor>[];
   int next = 0;
+
+  /// M9.3: scanned by the worker ([Engine._offload]); [fast] once its
+  /// survivors are here.
+  bool remote = false, fast = false;
+  Object? token;
 }
 
 /// M9.2: the synchronous write path, for this package's own code (catalog,
 /// indexes, file operations, the maintenance steps). Not exported: the
 /// public API is [Engine]'s async methods.
 extension EngineSync on Engine {
+  /// M9.3: the worker's half, on a read-only view.
+  List<(VlogPointer, Uint8List, Uint8List, int?)>? liveSurvivorsSync(
+          List<int> victimIds) =>
+      _liveSurvivors(victimIds);
+  set offloadScan(
+          Future<List<(VlogPointer, Uint8List, Uint8List, int?)>?> Function(
+                  List<int>)?
+              f) =>
+      _offloadScan = f;
   void putSync(int treeId, CValue key, Uint8List encodedValue,
           {int? expiryMs}) =>
       _putS(treeId, key, encodedValue, expiryMs: expiryMs);
