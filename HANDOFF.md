@@ -129,17 +129,16 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. M9.4 FAIL on 7cbd25d: D P2 stopped at 17.8M overwrites (`runs/p2h/stopped-dart-7cbd25d/`): load 1168 s
-   (R 859, J 678), overwrite ~380 s per 1.98M batch vs R ~25 s (about 14x), steady, no single stall.
-   6M CPU profile (`runs/p2prof/profile.txt`) does not reproduce (18M overwrites 490 s); writer: stepCompaction 42 %,
-   vlog append 24 %, `Engine.bounds` 15 %, `ValueLog.localityDebt` 12 % (copies + sorts every cold segment per paced
-   step; `spaceAmplification` folds all segments twice). Suspect: per-write cost grows with segment count.
-   Running: 39.6M profile (remote `~/p2prof.sh`, out `runs/p2prof40/profile.txt`, ~45 min from 12-05 ~12:00).
-   Read it; if bounds/localityDebt dominate, the human chose to wait for it before picking the cache (refresh once
-   per flush vs exact version-keyed: markDead changes liveBytes every overwrite, so an exact cache barely helps).
-   Check R and J do the same per step (fix in all three).
+1. M9.4 still open. F-245 (2807fb7) fixed the main Dart cost at P2 39.6M: segment-cache misses rebuilt the
+   filter layout (every filter page crc'd per probe, 58 % of writer). 39.6M JIT profile after (`runs/p2prof40b/`):
+   overwrite ~83 s per 1.98M batch (was ~380 s AOT on 7cbd25d; R ~25 s), so ~3.3x R, PASS needs <= 2x.
+   Writer now: stepCompaction 45 %, vlog append 18 %, commit 15 %, `Engine.bounds` 13 % (`localityDebt` sorts
+   all cold segments per paced step). Next: relaunch AOT D P2 (`~/p2d.sh`) on 2807fb7 for the real number,
+   then decide on caching bounds/localityDebt (human: refresh per flush vs exact). Check F-245 in R and J
+   (layout cached on the segment object; does eviction lose it?).
 
 ## Log
+- 12-05: 39.6M profile: real cost was filter-layout rebuild on segment-cache miss (58 %), not localityDebt. F-245 fixed (D), gate quick green; rerun profile: overwrite ~4.5x faster, ~3.3x R.
 - 12-05: M9.4 D P2 on 7cbd25d FAIL (overwrite ~14x R), stopped; 6M VM-service CPU profile: bounds+localityDebt 27 % of writer, scale-dependent suspect; 39.6M profile running.
 - 12-05: M9.3 fast path: the touched-key set is cleared when a scan starts (was only at a commit with no job pending, so never under load: every survivor took the lookup). 6M probe: ~99 % of moves fast, writer move time about halved. Gate green, 1000 kills 0 failures. D P2 restarted on it.
 - 12-05: M9.3 verified (gate green, `torture.py dart 0 1000` 0 failures, 3000 fault seeds). Seed 843 had failed on a harness gap: Dart replayed `batch` as plain writes recorded once, and a flush inside it (a job finishing) put `visibleSeq` mid-batch; now each write is recorded at its own seq.
