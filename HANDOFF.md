@@ -129,15 +129,18 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. Read Dart P2 on 1f87b2f (F-241..F-244; remote `~/p2d.sh`, launched 12-05), 39.6M x 1000 B, 3x
-   overwrites, vlog_min 512, out `reference/bench/runs/p2h/` (`dart-1000.out/.rc`, `dart-footprint.log`).
-   PASS = no multi-minute gap between progress lines, overwrite chunk (1.98M) near R's ~40 s / J's ~40 s.
-   Already in p2h: R PASS on 1140ebb (load 859 s); J PASS on 14751a1 (load 678 s). Stopped D runs:
-   `stopped-dart-b6f66fd/` (load 3084 s; 13.9M overwrites in 10.5 ks, one 2163 s gap), `stopped-dart-2018e7a/` (load 1883 s no gaps; overwrite 1.98M in 1460 s then 732 s = F-243),
-   `stopped-dart-fd2a06f/`, `stopped-dart-14751a1/`. Then RESULTS §9, FINDINGS F-235..F-243. Open: F-234.
-2. M9.4: relaunch D P2 on the M9.3 build (remote `~/p2d.sh`), PASS = no gap over 60 s, each 1.98M overwrite batch at most 2x R.
+1. M9.4 FAIL on 7cbd25d: D P2 stopped at 17.8M overwrites (`runs/p2h/stopped-dart-7cbd25d/`): load 1168 s
+   (R 859, J 678), overwrite ~380 s per 1.98M batch vs R ~25 s (about 14x), steady, no single stall.
+   6M CPU profile (`runs/p2prof/profile.txt`) does not reproduce (18M overwrites 490 s); writer: stepCompaction 42 %,
+   vlog append 24 %, `Engine.bounds` 15 %, `ValueLog.localityDebt` 12 % (copies + sorts every cold segment per paced
+   step; `spaceAmplification` folds all segments twice). Suspect: per-write cost grows with segment count.
+   Running: 39.6M profile (remote `~/p2prof.sh`, out `runs/p2prof40/profile.txt`, ~45 min from 12-05 ~12:00).
+   Read it; if bounds/localityDebt dominate, the human chose to wait for it before picking the cache (refresh once
+   per flush vs exact version-keyed: markDead changes liveBytes every overwrite, so an exact cache barely helps).
+   Check R and J do the same per step (fix in all three).
 
 ## Log
+- 12-05: M9.4 D P2 on 7cbd25d FAIL (overwrite ~14x R), stopped; 6M VM-service CPU profile: bounds+localityDebt 27 % of writer, scale-dependent suspect; 39.6M profile running.
 - 12-05: M9.3 fast path: the touched-key set is cleared when a scan starts (was only at a commit with no job pending, so never under load: every survivor took the lookup). 6M probe: ~99 % of moves fast, writer move time about halved. Gate green, 1000 kills 0 failures. D P2 restarted on it.
 - 12-05: M9.3 verified (gate green, `torture.py dart 0 1000` 0 failures, 3000 fault seeds). Seed 843 had failed on a harness gap: Dart replayed `batch` as plain writes recorded once, and a flush inside it (a job finishing) put `visibleSeq` mid-batch; now each write is recorded at its own seq.
 - 12-05: M9.3 Dart value-log moves scanned in an isolate (`DatabaseFile._scanIn`: read-only open pinned by its sidecar slot) for plaintext file writers; job waits for the next commit, keys written since go through the full lookup, compact/close/debt loop stay inline. 786 tests.
