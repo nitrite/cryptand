@@ -85,7 +85,7 @@ abstract final class DatabaseFile {
     if (raf != null && e.publisher != null && _samePath(raf.path, path)) {
       if (writerId != null) e.writerId = writerId;
       if (keyslots != null) _keyslots[e] = keyslots;
-      e.commit();
+      e.commitSync();
       return;
     }
     // Publishing a superblock is a commit, and §6's reclamation rule is
@@ -544,9 +544,9 @@ abstract final class DatabaseFile {
     }
     // A quiet, durable state: memtable flushed, value-log segments sealed;
     // close()'s own steps, so the live pages can be read before the handle goes.
-    e.commit();
+    e.commitSync();
     e.vlog.sealOpen();
-    e.commit();
+    e.commitSync();
     // F-143: as Rust, only live pages must open under the old key. A dead
     // page may be sealed under a master key since replaced by
     // decrypt-then-encrypt; it is re-sealed only if it opens.
@@ -562,7 +562,7 @@ abstract final class DatabaseFile {
       for (final r in e.manifest.all)
         for (var i = 0; i < r.pages; i++) r.startPage + i,
     };
-    e.close(flushMemtable: false);
+    e.closeSync(flushMemtable: false);
     final ps = e.pageSize;
     final vlogs = [
       for (final v in e.vlog.segments.values)
@@ -1308,7 +1308,7 @@ extension KeyApi on Database {
         credential, kdf, tCost, mCostKib, parallelism, label);
     _keyslots[engine] = Uint8List.fromList(area)
       ..setRange(free * Keyslot.size, (free + 1) * Keyslot.size, slot.encode());
-    engine.commit();
+    engine.commitSync();
     return free;
   }
 
@@ -1328,7 +1328,7 @@ extension KeyApi on Database {
     // 14 §8.2: zeros, not merely state = 0.
     _keyslots[engine] = Uint8List.fromList(area)
       ..fillRange(index * Keyslot.size, (index + 1) * Keyslot.size, 0);
-    engine.commit();
+    engine.commitSync();
   }
 
   /// 14 §8.2: zero every keyslot in **both** superblock slots. Irreversible.
@@ -1337,8 +1337,8 @@ extension KeyApi on Database {
     _keyslots[engine] = Uint8List(area.length);
     // One commit per superblock slot: either may hold an intact copy.
     engine
-      ..commit()
-      ..commit();
+      ..commitSync()
+      ..commitSync();
   }
 }
 
@@ -1452,9 +1452,9 @@ extension ConvertApi on Database {
     }
     // A quiet state; the open value-log segments sealed so none mixes
     // plaintext and encrypted framing.
-    e.commit();
+    e.commitSync();
     e.vlog.sealOpen();
-    e.commit();
+    e.commitSync();
     final master = randomBytes(32);
     final uuid = Uint8List.fromList(e.databaseUuid);
     final slot = _wrapSlot(master, uuid, 0, credential, kdf, tCost, mCostKib,
@@ -1487,7 +1487,7 @@ extension ConvertApi on Database {
           NonceAllocator.open(sb.nextNonce,
               (floor) => DatabaseFile._publishNonceFloor(
                   raf, e.superblock!, ring, floor)));
-    e.commit();
+    e.commitSync();
   }
 
   /// 14 §8.3's mirror, which "MUST make the user confirm it": refused unless
@@ -1507,13 +1507,13 @@ extension ConvertApi on Database {
       throw const InvalidArgumentException(
           'the file is not encrypted, or is not unlocked');
     }
-    e.commit();
+    e.commitSync();
     e.vlog.sealOpen();
     e.featuresOptional |= _converting;
     e.installKeys(ring, nonces); // strict off: plaintext is now expected
     e.store.writePlain = true;
     e.vlog.writePlain = true;
-    e.commit();
+    e.commitSync();
   }
 
   bool get _decrypting => engine.store.writePlain;
@@ -1600,7 +1600,7 @@ extension ConvertApi on Database {
       throw const InvalidArgumentException(
           'the file is not encrypted, or is not unlocked; call encrypt() first');
     }
-    e.commit();
+    e.commitSync();
     final c = _census();
     if (c.segments.isNotEmpty || c.vlogs > 0) {
       // Every segment, every level, into the last level in one job, values
@@ -1628,8 +1628,8 @@ extension ConvertApi on Database {
       e.featuresOptional &= ~(_converting | (1 << Feature.cipher));
       e
         ..destroyKeys()
-        ..commit()
-        ..commit();
+        ..commitSync()
+        ..commitSync();
       e.store.writePlain = false;
       e.vlog.writePlain = false;
       return false;
@@ -1640,11 +1640,11 @@ extension ConvertApi on Database {
         e.featuresOptional &= ~_converting;
         e
           ..installKeys(e.keys!, e.nonces!)
-          ..commit();
+          ..commitSync();
       }
       return false;
     }
-    e.commit();
+    e.commitSync();
     return true;
   }
 }

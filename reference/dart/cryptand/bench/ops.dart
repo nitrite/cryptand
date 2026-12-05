@@ -49,8 +49,8 @@ String tmpPath(String tag) {
 }
 
 /// Fills a database and returns `(logical bytes, elapsed seconds, index)`.
-({int logical, double secs, TreeDescriptor? index}) fill(
-    Database db, int n, bool withIndex) {
+Future<({int logical, double secs, TreeDescriptor? index})> fill(
+    Database db, int n, bool withIndex) async {
   final c = db.createCollection('orders');
   final idx = withIndex ? c.createIndex(['ordStatusTxt']) : null;
   var logical = 0;
@@ -58,9 +58,9 @@ String tmpPath(String tag) {
   for (var i = 0; i < n; i++) {
     final d = benchDoc(i);
     logical += encodeValue(d).length;
-    c.put(CNitriteId(snowflakeId(i)), d);
+    await c.put(CNitriteId(snowflakeId(i)), d);
   }
-  db.engine.flush();
+  await db.engine.flush();
   sw.stop();
   return (
     logical: logical,
@@ -69,7 +69,7 @@ String tmpPath(String tag) {
   );
 }
 
-void main(List<String> args) {
+void main(List<String> args) async {
   final n = args.isNotEmpty ? int.parse(args.first) : 20000;
   stdout.writeln('# cryptand ops bench -- dart');
   stdout.writeln(
@@ -87,7 +87,7 @@ void main(List<String> args) {
       vlogMin: Profile.desktop.vlogMin,
       memtableEntries: 4096,
       levels: LevelPolicy.desktop));
-  final r = fill(db, n, true);
+  final r = await fill(db, n, true);
   db.engine.drainCompaction();
   DatabaseFile.save(db, path);
 
@@ -193,7 +193,7 @@ void main(List<String> args) {
       memtableEntries: 4096,
       levels: LevelPolicy.desktop));
   db2.engine.store.pageCodec = Codec.lz4;
-  fill(db2, n, true);
+  await fill(db2, n, true);
   db2.engine.drainCompaction();
   DatabaseFile.save(db2, path2);
   final bytesOn = File(path2).lengthSync();
@@ -208,7 +208,7 @@ void main(List<String> args) {
   final key = List<int>.filled(32, 7);
   final db3 = DatabaseFile.create(path3,
       credential: key, kdf: Keyslot.kdfRaw, profile: Profile.desktop);
-  final enc = fill(db3, n, true);
+  final enc = await fill(db3, n, true);
   DatabaseFile.save(db3, path3);
   row('cipher_write_ratio', f(enc.secs / r.secs, 3), 'ratio', primary: false);
 

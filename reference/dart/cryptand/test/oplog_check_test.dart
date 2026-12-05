@@ -157,7 +157,7 @@ class _Run {
     return _hex(sha256(b.takeBytes()));
   }
 
-  void write(Map<String, dynamic> w) {
+  Future<void> write(Map<String, dynamic> w) async {
     final t = w['t'] as int;
     final k = _unhex(w['k'] as String);
     switch (w['op']) {
@@ -165,10 +165,10 @@ class _Run {
         final v = valueBytes(w['v']['n'] as int, w['v']['s'] as int);
         final x = (w['x'] as int?) ?? 0;
         tree(t)[k] = (v: v, x: x);
-        e.put(t, CBytes(k), v, expiryMs: x == 0 ? null : x);
+        await e.put(t, CBytes(k), v, expiryMs: x == 0 ? null : x);
       case 'del':
         tree(t).remove(k);
-        e.remove(t, CBytes(k));
+        await e.remove(t, CBytes(k));
       default:
         throw Diverged('${w['op']} not allowed here');
     }
@@ -179,22 +179,22 @@ class _Run {
     return snaps[j['at']] ?? (throw ArgumentError('invalid log'));
   }
 
-  void step(Map<String, dynamic> j) {
+  Future<void> step(Map<String, dynamic> j) async {
     switch (j['op']) {
       case 'put' || 'del':
-        write(j);
+        await write(j);
         record();
       case 'range_del':
         final t = j['t'] as int;
         final lo = _unhex(j['lo'] as String), hi = _unhex(j['hi'] as String);
         tree(t).removeWhere((k, _) => _memcmp(k, lo) >= 0 && _memcmp(k, hi) < 0);
-        e.removeRange(t, CBytes(lo), CBytes(hi));
+        await e.removeRange(t, CBytes(lo), CBytes(hi));
         record();
       case 'batch':
         // ponytail: sequential writes; `visibleSeq` moves only at commit, so
         // no snapshot can split them.
         for (final w in j['ops'] as List) {
-          write(w as Map<String, dynamic>);
+          await write(w as Map<String, dynamic>);
         }
         record();
       case 'get':
@@ -227,7 +227,7 @@ class _Run {
         snapModels.remove(j['id']);
         e.release(s);
       case 'commit':
-        e.commit(
+        await e.commit(
             durability: switch (j['d']) {
           'none' => Durability.none,
           'os' => Durability.os,
@@ -235,12 +235,12 @@ class _Run {
           _ => Durability.full,
         });
       case 'checkpoint':
-        e.flush();
-        e.commit(durability: Durability.full);
+        await e.flush();
+        await e.commit(durability: Durability.full);
       case 'gc':
         if (snaps.isEmpty) e.collect(); // as Rust and Java: not under a snapshot
       case 'compact':
-        e.compact();
+        await e.compact();
         e.collectWhileOverDebt(); // Rust's compact runs GC while over debt
       case 'shrink':
         e.shrink();
@@ -268,9 +268,9 @@ class _Run {
         e.nowMs = clock;
       case 'reopen':
         if (snaps.isNotEmpty) throw ArgumentError('invalid log');
-        e.commit();
+        await e.commit();
         DatabaseFile.save(db, path);
-        e.close();
+        await e.close();
         db = DatabaseFile.open(path, key: encrypted ? _key : null);
         e.nowMs = clock;
         history
@@ -313,7 +313,7 @@ int _modelApply(_Run r, Map<String, dynamic> j) {
 /// lines before [from] (1-based, header = 1) update only the model; [db] is
 /// created ([from] = 2) or opened as another language left it and its digest
 /// checked; lines `[from, to)` are replayed; then commit, save, close.
-String hop(List<String> lines, String db, int from, int to) {
+Future<String> hop(List<String> lines, String db, int from, int to) async {
   final h = jsonDecode(lines[0]) as Map<String, dynamic>;
   final profile = switch (h['profile']) {
     'mobile' => Profile.mobile,
@@ -340,15 +340,15 @@ String hop(List<String> lines, String db, int from, int to) {
   for (var n = from - 1; n < to - 1; n++) {
     final j = jsonDecode(lines[n]) as Map<String, dynamic>;
     try {
-      r.step(j);
+      await r.step(j);
     } on Diverged catch (x) {
       throw Diverged('line ${n + 1}: ${j['op']} — $x');
     }
   }
-  r.e.commit();
+  await r.e.commit();
   final d = r.digestCheck();
   DatabaseFile.save(r.db, db);
-  r.e.close();
+  await r.e.close();
   return d;
 }
 
@@ -372,7 +372,7 @@ _Run _header(List<String> lines, String db) {
 /// M2.2 child, as Rust's `oplog_check --child`: replays the log on [db],
 /// printing `ack N` (N the 1-based line) after every durable op. The parent
 /// (`tools/torture.py dart`) kills it with SIGKILL.
-void _tortureChild(List<String> lines, String db) {
+Future<void> _tortureChild(List<String> lines, String db) async {
   final r = _header(lines, db)..create();
   print('created'); // before this, a kill may leave a file that is not yet a database
   r.history[0] = {};
@@ -383,7 +383,7 @@ void _tortureChild(List<String> lines, String db) {
     final j = jsonDecode(lines[n]) as Map<String, dynamic>;
     if (!(fault && j['op'] == 'commit')) {
       try {
-        r.step(j);
+        await r.step(j);
       } catch (x) {
         throw Diverged('line ${n + 1}: ${j['op']} — $x');
       }
@@ -391,13 +391,13 @@ void _tortureChild(List<String> lines, String db) {
     if (_durable(j) || r.erased) print('ack ${n + 1}');
     if (r.erased) return; // nothing can open the file again
   }
-  r.e.close();
+  await r.e.close();
 }
 
 /// M2.2 check after the kill, as Rust's `torture_check`: [db] opens, verify
 /// finds nothing but warnings, and its data equals the model after some line
 /// at or past [ack]. Returns that line.
-int _tortureCheck(List<String> lines, String db, int ack) {
+Future<int> _tortureCheck(List<String> lines, String db, int ack) async {
   final r = _header(lines, db);
   // A conversion may be cut anywhere, so the file may be either; and from an
   // acknowledged-or-later `erase` on, nothing may unlock it.
@@ -456,12 +456,12 @@ int _tortureCheck(List<String> lines, String db, int ack) {
     }
     throw Diverged('matches no state at or after line $ack; last: $last');
   } finally {
-    r.e.close(flushMemtable: false);
+    await r.e.close(flushMemtable: false);
   }
 }
 
 /// Replays one log; returns the digest or throws Diverged('line N: …').
-String replay(List<String> lines, Directory dir) {
+Future<String> replay(List<String> lines, Directory dir) async {
   final h = jsonDecode(lines[0]) as Map<String, dynamic>;
   if (h['oplog'] != 1) throw Diverged('line 1: not an oplog v1');
   final profile = switch (h['profile']) {
@@ -476,10 +476,10 @@ String replay(List<String> lines, Directory dir) {
   final r = _Run(path, h['encrypted'] == true, profile, (h['trees'] as int?) ?? 1)..create();
   r.history[0] = {};
   try {
-    return _replayOn(r, lines);
+    return await _replayOn(r, lines);
   } finally {
     try {
-      r.e.close(flushMemtable: false);
+      await r.e.close(flushMemtable: false);
     } catch (_) {
       // a diverged engine may fail its close; the handle is released anyway
     }
@@ -487,12 +487,12 @@ String replay(List<String> lines, Directory dir) {
   }
 }
 
-String _replayOn(_Run r, List<String> lines) {
+Future<String> _replayOn(_Run r, List<String> lines) async {
   for (var n = 1; n < lines.length; n++) {
     if (lines[n].trim().isEmpty) continue;
     final j = jsonDecode(lines[n]) as Map<String, dynamic>;
     try {
-      r.step(j);
+      await r.step(j);
     } on Diverged catch (x) {
       throw Diverged('line ${n + 1}: ${j['op']} — $x');
     } catch (x) {
@@ -515,12 +515,12 @@ List<File> _logs(String dir) => Directory(dir)
     .toList()
   ..sort((a, b) => a.path.compareTo(b.path));
 
-void _replayAll(List<File> files) {
+Future<void> _replayAll(List<File> files) async {
   final tmp = Directory.systemTemp.createTempSync('oplog_check');
   final fails = <String>[];
   for (final f in files) {
     try {
-      replay(f.readAsLinesSync(), tmp);
+      await replay(f.readAsLinesSync(), tmp);
     } on Diverged catch (x) {
       fails.add('${f.uri.pathSegments.last}: $x');
     }
@@ -532,16 +532,16 @@ void _replayAll(List<File> files) {
 /// `dart compile exe test/oplog_check_test.dart` gives the M2.2 child and
 /// checker (`--child LOG DB`, `--after-kill LOG DB ACK`); with no arguments
 /// it is the test suite.
-void main([List<String> args = const []]) {
+Future<void> main([List<String> args = const []]) async {
   if (args.isNotEmpty) {
     final lines = File(args[1]).readAsLinesSync();
     try {
       if (args[0] == '--child') {
-        _tortureChild(lines, args[2]);
+        await _tortureChild(lines, args[2]);
         print('done');
       } else if (args[0] == '--after-kill') {
         print('ok state after line '
-            '${_tortureCheck(lines, args[2], int.parse(args[3]))}');
+            '${await _tortureCheck(lines, args[2], int.parse(args[3]))}');
       } else {
         throw ArgumentError('unknown mode ${args[0]}');
       }
@@ -558,20 +558,20 @@ void main([List<String> args = const []]) {
     expect(valueBytes(0, 5), isEmpty);
   });
 
-  test('regress logs replay', () {
+  test('regress logs replay', () async {
     final files = _logs('../../conformance/oplog/regress');
     expect(files, isNotEmpty);
-    _replayAll(files);
+    await _replayAll(files);
   });
 
   // `OPLOG_SHRINK=FILE` writes a minimal still-failing log to FILE.min
   // (greedy chunk removal, as Rust's and Java's).
   final shrink = Platform.environment['OPLOG_SHRINK'];
-  test('shrink', () {
+  test('shrink', () async {
     final tmp = Directory.systemTemp.createTempSync('oplog_shrink');
-    bool fails(List<String> l) {
+    Future<bool> fails(List<String> l) async {
       try {
-        replay(l, tmp);
+        await replay(l, tmp);
         return false;
       } on Diverged {
         return true;
@@ -581,13 +581,13 @@ void main([List<String> args = const []]) {
     }
 
     var lines = File(shrink!).readAsLinesSync().where((l) => l.trim().isNotEmpty).toList();
-    expect(fails(lines), isTrue, reason: 'the log does not fail');
+    expect(await fails(lines), isTrue, reason: 'the log does not fail');
     for (var chunk = (lines.length - 1) ~/ 2; chunk >= 1;) {
       var dropped = false;
       for (var i = 1; i < lines.length;) {
         final end = i + chunk < lines.length ? i + chunk : lines.length;
         final trial = [...lines.sublist(0, i), ...lines.sublist(end)];
-        if (fails(trial)) {
+        if (await fails(trial)) {
           lines = trial;
           dropped = true;
         } else {
@@ -603,9 +603,9 @@ void main([List<String> args = const []]) {
 
   // `OPLOG_HOP="LOG DB FROM TO"` runs one hop leg and prints its digest.
   final hopArgs = Platform.environment['OPLOG_HOP']?.split(' ');
-  test('hop', () {
+  test('hop', () async {
     try {
-      print('ok digest ${hop(File(hopArgs![0]).readAsLinesSync(), hopArgs[1], int.parse(hopArgs[2]), int.parse(hopArgs[3]))}');
+      print('ok digest ${await hop(File(hopArgs![0]).readAsLinesSync(), hopArgs[1], int.parse(hopArgs[2]), int.parse(hopArgs[3]))}');
     } catch (x) {
       print('FAIL $x'); // a refused open is a failed leg too
       rethrow;

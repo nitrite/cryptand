@@ -25,7 +25,7 @@ interop gate 12/12 directions plaintext+encrypted.
 | M7 | Platforms, Flutter on device, API freeze, dry runs | all | 10-26 | todo |
 | M8 | Freeze 10-27 → RC → final tags 10-30 | all | 10-30 | todo |
 | A1 | Audit 11-11: findings F-215..F-219 | all | before M7 | in progress (F-215, F-216, F-217 fixed 11-11; F-218 fixed, CI 26/26 green 11-12 (run 43116666856); F-219 wired R+J+D 11-11, A1.5; F-220, F-221 fixed; review 11-12: F-222, F-223 fixed, F-212 re-fixed, CI read: 7/26 red, fixes pending a run) |
-| M9 | Dart async write API + background maintenance isolate | B | after P2 | todo (human 12-05: chosen over hysteresis / matching Rust) |
+| M9 | Dart async write API + background maintenance isolate | B | after P2 | in progress (9.1 approved 12-05; 9.2 data write path async 12-05, 9.2b file/admin ops next) |
 
 Tracks can run as parallel sessions, each in its own git worktree on its own
 branch, merged into `packaging/v1.0.0`: **A** correctness+security
@@ -455,6 +455,16 @@ moveStep, liveness lookups ~45 %, append ~25 %, scan ~12 %; a lookup ~1.5 us.
   example: 458 call sites in 56 files at 12-05); the writer yields to the
   event loop at each paced step. No behaviour change yet. **Verify:** gate
   quick green; Dart suite, interop, oplog hop unchanged.
+  - Done 12-05 for the data write path: `Engine` put/putEmpty/remove/
+    removeRange/commit/flush/compact/close, `Collection` put/remove,
+    `Transaction` put/remove/commit. Library code writes through the
+    unexported `EngineSync` extension. Lints `discarded_futures`,
+    `unawaited_futures`, `avoid_void_async` guard every caller.
+- 9.2b The rest of the write surface async: `DatabaseFile`
+  create/open/save/rotateMasterKey/addKey/removeKey/cryptoErase/encrypt/
+  decrypt/convertStep, `Database` createCollection/createIndex and the
+  spatial/full-text/vector index writers, `Engine.shrink`.
+  **Verify:** as 9.2.
 - 9.3 The isolate worker for promotion, space and debt moves; the main
   isolate keeps the synchronous fallback for `compact()` and close.
   **Verify:** M2.2 kill test 1000 runs clean with the isolate on; F-241 and

@@ -106,8 +106,8 @@ final class Fixture {
 
   Engine get e => db.engine;
 
-  static Fixture build(String path,
-      {Uint8List? key, int documents = 180, int flushEvery = 45}) {
+  static Future<Fixture> build(String path,
+      {Uint8List? key, int documents = 180, int flushEvery = 45}) async {
     final f = File(path);
     if (f.existsSync()) f.deleteSync();
     final db = key == null
@@ -144,33 +144,33 @@ final class Fixture {
         IndexDescriptor.fromDescriptor(idxDesc), NameDict());
     // Section 5.4: the reserved names SHOULD occupy `name_id` 1..5.
     for (final r in ['_id', '_revision', '_modified', '_source', '_type']) {
-      fx.intern(r);
+      await fx.intern(r);
     }
     for (var i = 0; i < documents; i++) {
-      fx.put(document(i));
-      if (i % flushEvery == flushEvery - 1) db.engine.flush();
+      await fx.put(document(i));
+      if (i % flushEvery == flushEvery - 1) await db.engine.flush();
     }
-    db.engine.flush();
+    await db.engine.flush();
     return fx;
   }
 
-  int intern(String name) {
+  Future<int> intern(String name) async {
     final existing = names.idOf(name);
     if (existing != null) return existing;
     final id = names.intern(name);
-    e.put(dict, CInt.of(NumType.u32, id), encodeValue(CStr(name)));
+    await e.put(dict, CInt.of(NumType.u32, id), encodeValue(CStr(name)));
     return id;
   }
 
-  void put(CDoc doc) {
+  Future<void> put(CDoc doc) async {
     final id = (doc['_id']! as CNitriteId).id;
     for (final name in doc.fields.keys) {
-      intern(name);
+      await intern(name);
     }
     for (final k in indexKeysFor(idx, doc, CNitriteId(id))) {
-      e.putEmpty(index, decodeKey(k));
+      await e.putEmpty(index, decodeKey(k));
     }
-    e.put(data, CNitriteId(id), encodeValue(doc, dict: names));
+    await e.put(data, CNitriteId(id), encodeValue(doc, dict: names));
   }
 
   List<(int, String, Uint8List)> rows() {
@@ -337,7 +337,7 @@ final class Entry {
       };
 }
 
-void main(List<String> args) {
+void main(List<String> args) async {
   final outDir = args.isEmpty
       ? Directory('${Directory.current.path}/../../conformance/files')
       : Directory(args[0]);
@@ -388,7 +388,7 @@ void main(List<String> args) {
   // -------------------------------------------------------------------------
   stdout.writeln('golden files:');
   final corePath = '${tmp.path}/core.cryptand';
-  final core = Fixture.build(corePath);
+  final core = await Fixture.build(corePath);
   final coreRows = core.rows();
   final coreDigest = digest(coreRows);
   core.save(corePath);
@@ -612,13 +612,13 @@ void main(List<String> args) {
   // -------------------------------------------------------------------------
   stdout.writeln('encrypted files:');
   final encPath = '${tmp.path}/enc.cryptand';
-  final enc = Fixture.build(encPath, key: corpusKey);
+  final enc = await Fixture.build(encPath, key: corpusKey);
   final encRows = enc.rows();
   final encDigest = digest(encRows);
   enc.save(encPath);
   final encImage = File(encPath).readAsBytesSync();
   // M5 holds the writer lock for the session: release it before LivePages reopens.
-  enc.db.engine.close();
+  await enc.db.engine.close();
   emit('v1.0-encrypted.cryptand', encImage, broken: false, key: corpusKey);
   entries.add(Entry('v1.0-encrypted.cryptand', 'read',
       documents: encRows.length,
@@ -719,7 +719,7 @@ void main(List<String> args) {
     // AAD the database uuid plus the slot index, so it cannot unwrap here — and
     // threat T3 is precisely someone who has a slot from another file.
     final otherPath = '${tmp.path}/other.cryptand';
-    final other = Fixture.build(otherPath, key: foreignKey, documents: 30);
+    final other = await Fixture.build(otherPath, key: foreignKey, documents: 30);
     other.save(otherPath);
     final otherImage = File(otherPath).readAsBytesSync();
     final b = Uint8List.fromList(encImage);

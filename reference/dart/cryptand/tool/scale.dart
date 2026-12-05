@@ -38,7 +38,7 @@ final List<int>? key =
 final Profile profile =
     Profile.values.byName(Platform.environment['CRYPTAND_PROFILE'] ?? 'desktop');
 
-void main(List<String> args) {
+void main(List<String> args) async {
   final path = args[1];
   final n = int.parse(args[2]);
   final out = <String, Object>{
@@ -59,22 +59,22 @@ void main(List<String> args) {
             ..createCollection('c'),
           path);
     } else {
-      DatabaseFile.create(path,
+      final created = DatabaseFile.create(path,
           credential: key!, kdf: Keyslot.kdfRaw, profile: profile)
-        ..createCollection('c')
-        ..engine.close();
+        ..createCollection('c');
+      await created.engine.close();
     }
     final db = DatabaseFile.open(path, key: key);
     final c = db.collection('c')!;
     var peak = 0;
     for (var i = 0; i < n; i++) {
-      c.put(id(i), benchDoc(i));
+      await c.put(id(i), benchDoc(i));
       if ((i + 1) % 100000 == 0 || i + 1 == n) {
-        db.engine.commit();
+        await db.engine.commit();
         peak = math.max(peak, ProcessInfo.currentRss >> 20);
       }
     }
-    db.engine.close();
+    await db.engine.close();
     final bytes = File(path).lengthSync();
     out
       ..['load_docs_per_s'] = (n * 1e6 / sw.elapsedMicroseconds).round()
@@ -87,37 +87,36 @@ void main(List<String> args) {
   }
 
   if (args[0] == 'index') {
-    indexRung(path, n, out, sw);
+    await indexRung(path, n, out, sw);
     return;
   }
   if (args[0] == 'text') {
-    textRung(path, n, out, sw);
+    await textRung(path, n, out, sw);
     return;
   }
   if (args[0] == 'spatial') {
-    spatialRung(path, n, out, sw);
+    await spatialRung(path, n, out, sw);
     return;
   }
   if (args[0] == 'vector') {
-    vectorRung(path, n, out, sw);
+    await vectorRung(path, n, out, sw);
     return;
   }
   if (args[0] == 'soak') {
-    soak(path, n, int.parse(args[3]));
+    await soak(path, n, int.parse(args[3]));
     return;
   }
   if (args[0] == 'patho') {
-    pathoRung(path, n, args.length > 3 ? args[3] : null);
+    await pathoRung(path, n, args.length > 3 ? args[3] : null);
     return;
   }
 
   if (args[0] == 'settle') {
     final db = DatabaseFile.open(path, key: key);
-    db.engine
-      ..compact()
-      ..commit()
-      ..shrink()
-      ..close();
+    await db.engine.compact();
+    await db.engine.commit();
+    db.engine.shrink();
+    await db.engine.close();
     final bytes = File(path).lengthSync();
     out
       ..['settle_ms'] = sw.elapsedMilliseconds
@@ -171,7 +170,7 @@ void main(List<String> args) {
     ..['verify_ms'] = sw.elapsedMilliseconds
     ..['verify_sound'] = sound
     ..['missing'] = missing;
-  db.engine.close();
+  await db.engine.close();
   final rss = ProcessInfo.maxRss >> 20;
   // PLAN 6.3: profile budget + memtables + 256 MB; a read rung's memtable is
   // empty. (+64 MB is M5.5's bar for a bare open, not for a rung.)
@@ -186,7 +185,7 @@ void main(List<String> args) {
 /// PLAN 6.5, Rust `rss_scale PATH N index`: a unique index on `ordReference`
 /// and a compound one on (`custCityName` over 1000 cities, `ordTotMinorU`).
 /// ponytail: plaintext only; CRYPTAND_ENC is ignored here.
-void indexRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
+Future<void> indexRung(String path, int n, Map<String, Object> out, Stopwatch sw) async {
   CStr city(int i) => CStr('city-${(i % 1000).toString().padLeft(3, '0')}');
   int rss() => ProcessInfo.currentRss >> 20;
   if (File(path).existsSync()) File(path).deleteSync();
@@ -204,9 +203,9 @@ void indexRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
   final cx = c.createIndex(['custCityName', 'ordTotMinorU']);
   var peak = 0;
   for (var i = 0; i < n; i++) {
-    c.put(id(i), CDoc({...benchDoc(i).fields, 'custCityName': city(i)}));
+    await c.put(id(i), CDoc({...benchDoc(i).fields, 'custCityName': city(i)}));
     if ((i + 1) % 100000 == 0 || i + 1 == n) {
-      db.engine.commit();
+      await db.engine.commit();
       peak = math.max(peak, rss());
     }
   }
@@ -249,7 +248,7 @@ void indexRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
         db.engine.verifyStructure(claims: db.indexClaims()).isSound
     ..['verify_ms'] = t.elapsedMilliseconds
     ..['rss_verify_mb'] = rss();
-  db.engine.close();
+  await db.engine.close();
   stdout.writeln(jsonEncode(out));
 }
 
@@ -268,7 +267,7 @@ String word(int i, int k) {
 
 /// PLAN 6.5, Java `RssScale PATH N text`: a full-text index on
 /// `ordNotesText`, 8 words per document. ponytail: plaintext only.
-void textRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
+Future<void> textRung(String path, int n, Map<String, Object> out, Stopwatch sw) async {
   int rss() => ProcessInfo.currentRss >> 20;
   if (File(path).existsSync()) File(path).deleteSync();
   DatabaseFile.save(
@@ -286,9 +285,9 @@ void textRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
   var peak = 0;
   for (var i = 0; i < n; i++) {
     final notes = [for (var k = 0; k < 8; k++) word(i, k)].join(' ');
-    c.put(id(i), CDoc({...benchDoc(i).fields, 'ordNotesText': CStr(notes)}));
+    await c.put(id(i), CDoc({...benchDoc(i).fields, 'ordNotesText': CStr(notes)}));
     if ((i + 1) % 100000 == 0 || i + 1 == n) {
-      db.engine.commit();
+      await db.engine.commit();
       peak = math.max(peak, rss());
       stderr.writeln('${i + 1} t=${sw.elapsed.inSeconds} rss_mb=${rss()}');
     }
@@ -339,7 +338,7 @@ void textRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
         db.engine.verifyStructure(claims: db.indexClaims()).isSound
     ..['verify_ms'] = v.elapsedMilliseconds
     ..['rss_verify_mb'] = rss();
-  db.engine.close();
+  await db.engine.close();
   stdout.writeln(jsonEncode(out));
 }
 
@@ -366,7 +365,7 @@ Database _freshFile(String path) {
 
 /// PLAN 6.5, as Java `spatialRung`: a spatial index on point field `loc`;
 /// near and nearestK checked against brute force. ponytail: plaintext only.
-void spatialRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
+Future<void> spatialRung(String path, int n, Map<String, Object> out, Stopwatch sw) async {
   int rss() => ProcessInfo.currentRss >> 20;
   final db = _freshFile(path);
   final c = db.createCollection('c');
@@ -374,10 +373,10 @@ void spatialRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
   var peak = 0;
   for (var i = 0; i < n; i++) {
     final (x, y) = xy(i);
-    c.put(id(i), CDoc({...benchDoc(i).fields, 'loc': CGeometry(encodeWkb(Geometry(
+    await c.put(id(i), CDoc({...benchDoc(i).fields, 'loc': CGeometry(encodeWkb(Geometry(
         type: GeometryType.point, hasZ: false, hasM: false, coords: [Coord(x, y)])))}));
     if ((i + 1) % 100000 == 0 || i + 1 == n) {
-      db.engine.commit();
+      await db.engine.commit();
       peak = math.max(peak, rss());
       stderr.writeln('${i + 1} t=${sw.elapsed.inSeconds} rss_mb=${rss()}');
     }
@@ -437,7 +436,7 @@ void spatialRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
     ..['verify_sound'] = db.engine.verifyStructure(claims: db.indexClaims()).isSound
     ..['verify_ms'] = t.elapsedMilliseconds
     ..['rss_verify_mb'] = rss();
-  db.engine.close();
+  await db.engine.close();
   stdout.writeln(jsonEncode(out));
 }
 
@@ -459,16 +458,16 @@ List<double> vec128(int i) {
 
 /// PLAN 6.5, as Java `vectorRung`: a 128-d l2 vector index; 100 searches,
 /// recall@10 against brute force. ponytail: plaintext only.
-void vectorRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
+Future<void> vectorRung(String path, int n, Map<String, Object> out, Stopwatch sw) async {
   int rss() => ProcessInfo.currentRss >> 20;
   final db = _freshFile(path);
   final c = db.createCollection('c');
   final vx = c.createVectorIndex('emb', dim: 128, initialSlots: 1024);
   var peak = 0;
   for (var i = 0; i < n; i++) {
-    c.put(id(i), CDoc({...benchDoc(i).fields, 'emb': CVector.f32(vec128(i))}));
+    await c.put(id(i), CDoc({...benchDoc(i).fields, 'emb': CVector.f32(vec128(i))}));
     if ((i + 1) % 100000 == 0 || i + 1 == n) {
-      db.engine.commit();
+      await db.engine.commit();
       peak = math.max(peak, rss());
       stderr.writeln('${i + 1} t=${sw.elapsed.inSeconds} rss_mb=${rss()}');
     } else if ((i + 1) % 10000 == 0) {
@@ -522,13 +521,13 @@ void vectorRung(String path, int n, Map<String, Object> out, Stopwatch sw) {
     ..['verify_sound'] = db.engine.verifyStructure(claims: db.indexClaims()).isSound
     ..['verify_ms'] = t.elapsedMilliseconds
     ..['rss_verify_mb'] = rss();
-  db.engine.close();
+  await db.engine.close();
   stdout.writeln(jsonEncode(out));
 }
 
 /// PLAN 6.6, Rust `rss_scale PATH N patho [WORKLOAD]`: same workloads,
 /// checks and output line.
-void pathoRung(String path, int n, String? only) {
+Future<void> pathoRung(String path, int n, String? only) async {
   const t = 16;
   CValue nid(int i) => CNitriteId(i);
   CValue pre(int i) =>
@@ -552,83 +551,82 @@ void pathoRung(String path, int n, String? only) {
     var e = db.engine;
     final sw = Stopwatch()..start();
     final extra = <String, Object>{};
-    void every(int i) {
-      if ((i + 1) % 100000 == 0) e.commit();
+    Future<void> every(int i) async {
+      if ((i + 1) % 100000 == 0) await e.commit();
     }
 
     switch (w) {
       case 'mono' || 'tombstone':
         for (var i = 0; i < n; i++) {
-          e.put(t, nid(i), val(i));
-          every(i);
+          await e.put(t, nid(i), val(i));
+          await every(i);
         }
         if (w == 'tombstone') {
           for (var i = 0; i < n; i++) {
-            e.remove(t, nid(i));
-            every(i);
+            await e.remove(t, nid(i));
+            await every(i);
           }
-          e.commit();
+          await e.commit();
           extra['bytes_deleted'] = File(p).lengthSync();
           for (var i = 0; i < n; i++) {
-            e.put(t, nid(i), val(i + 1));
-            every(i);
+            await e.put(t, nid(i), val(i + 1));
+            await every(i);
           }
         }
       case 'prefix':
         for (var i = 0; i < n; i++) {
-          e.put(t, pre(i), val(i));
-          every(i);
+          await e.put(t, pre(i), val(i));
+          await every(i);
         }
       case 'bigdoc':
         for (var i = 0; i < 64; i++) {
-          e.put(
+          await e.put(
               t, nid(i), Uint8List(16 << 20)..fillRange(0, 16 << 20, i % 251));
-          e.commit();
+          await e.commit();
         }
       case 'fields':
         final c = db.createCollection('c');
         for (var i = 0; i < 100000; i++) {
-          c.put(
+          await c.put(
               nid(i + 1),
               CDoc({
                 for (var k = 0; k < 10; k++)
                   'f${i * 10 + k}': CInt.of(NumType.i64, i)
               }));
-          if ((i + 1) % 10000 == 0) e.commit();
+          if ((i + 1) % 10000 == 0) await e.commit();
         }
       case 'colls':
         for (var i = 0; i < 100000; i++) {
-          db.createCollection('c$i').put(nid(i + 1), CDoc({}));
-          if ((i + 1) % 10000 == 0) e.commit();
+          await db.createCollection('c$i').put(nid(i + 1), CDoc({}));
+          if ((i + 1) % 10000 == 0) await e.commit();
         }
       case 'rangedel':
         for (var i = 0; i < n; i++) {
-          e.put(t, nid(i), val(i));
-          every(i);
+          await e.put(t, nid(i), val(i));
+          await every(i);
         }
-        e.commit();
+        await e.commit();
         final spans = n ~/ 100;
         for (var j = 0; j < spans; j++) {
           final s = (j * 7919) % spans;
-          e.removeRange(t, nid(s * 100), nid(s * 100 + 100));
-          if ((j + 1) % 1000 == 0) e.commit();
+          await e.removeRange(t, nid(s * 100), nid(s * 100 + 100));
+          if ((j + 1) % 1000 == 0) await e.commit();
         }
       default:
         final at = DateTime.now().millisecondsSinceEpoch + 2000;
         for (var i = 0; i < n; i++) {
-          e.put(t, nid(i), val(i), expiryMs: at);
-          every(i);
+          await e.put(t, nid(i), val(i), expiryMs: at);
+          await every(i);
         }
-        e.commit();
+        await e.commit();
         final wait = at + 100 - DateTime.now().millisecondsSinceEpoch;
         if (wait > 0) sleep(Duration(milliseconds: wait));
     }
-    e.commit();
+    await e.commit();
     final buildS = sw.elapsedMilliseconds / 1000;
-    e
-      ..drainCompaction()
-      ..commit()
-      ..close();
+    e.drainCompaction();
+    await e.commit();
+    await e.close();
     db = DatabaseFile.open(p);
     e = db.engine;
     var bad = 0;
@@ -673,14 +671,14 @@ void pathoRung(String path, int n, String? only) {
       'rss_mb': rss,
       ...extra,
     }));
-    e.close();
+    await e.close();
     File(p).deleteSync();
   }
 }
 
 /// PLAN 6.7, as Rust `rss_scale PATH N soak SEED`: open, verify, then 50% get,
 /// 30% upsert, 20% delete over keys [0, 1.1 N), a sync commit every 1000 ops.
-void soak(String path, int n, int seed) {
+Future<void> soak(String path, int n, int seed) async {
   // Sync writes: `stdout` on a pipe flushes only when the event loop runs,
   // and this loop never yields.
   final out = File('/dev/stdout').openSync(mode: FileMode.writeOnly);
@@ -696,12 +694,12 @@ void soak(String path, int n, int seed) {
     if (r < 5) {
       c.get(id(k));
     } else if (r < 8) {
-      c.put(id(k), benchDoc(rnd.nextInt(n)));
+      await c.put(id(k), benchDoc(rnd.nextInt(n)));
     } else {
-      c.remove(id(k));
+      await c.remove(id(k));
     }
     if (ops % 1000 == 0) {
-      db.engine.commit();
+      await db.engine.commit();
       out.writeStringSync('acked=$ops\n');
     }
   }

@@ -40,7 +40,7 @@ Uint8List _repaired(Uint8List data) {
   return b;
 }
 
-void _open(Uint8List data, List<int>? key, String tmp) {
+Future<void> _open(Uint8List data, List<int>? key, String tmp) async {
   File(tmp).writeAsBytesSync(_repaired(data));
   final db = DatabaseFile.openReadOnly(tmp, key: key == null ? null : Uint8List.fromList(key));
   try {
@@ -51,7 +51,7 @@ void _open(Uint8List data, List<int>? key, String tmp) {
       }
     }
   } finally {
-    db.engine.close(flushMemtable: false);
+    await db.engine.close(flushMemtable: false);
   }
 }
 
@@ -139,7 +139,7 @@ void main() {
     'analyzer': _analyzer,
   };
 
-  test('every Rust and Java corpus entry is refused or read by Dart', () {
+  test('every Rust and Java corpus entry is refused or read by Dart', () async {
     var runs = 0, refused = 0;
     final failures = <String>[];
     for (final root in roots!.split(':')) {

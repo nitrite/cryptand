@@ -83,16 +83,16 @@ void main() {
     /// profile exists for. It is recorded rather than hidden: on a JIT runtime
     /// the first write of a cold process really does stall, and an application
     /// that cares should warm the path.
-    void warmUp() {
+    Future<void> warmUp() async {
       final dict2 = benchDict();
       final w = Engine(pageSize: 4096, memtableEntries: 200, vlogMin: 1024);
       for (var i = 0; i < 3000; i++) {
-        w.put(tree, CNitriteId(i), doc(dict2, i));
+        await w.put(tree, CNitriteId(i), doc(dict2, i));
       }
       w.drainCompaction();
     }
 
-    test('a put that does not trigger a flush stays far inside the budget', () {
+    test('a put that does not trigger a flush stays far inside the budget', () async {
       // The part of the write path that IS decomposed: buffering into the
       // memtable is O(1) and nowhere near 8 ms.
       //
@@ -101,11 +101,11 @@ void main() {
       // (4 ms on an M2 Pro, over 8 on the GitHub macOS runner, F-064), while
       // every later one measures 0.4-1.1 ms. With the path compiled, every
       // sample must still be inside the budget.
-      warmUp();
+      await warmUp();
       final e = Engine(pageSize: 4096, memtableEntries: 100000, vlogMin: 1024)
         ..setProfile(Profile.mobile);
       for (var i = 0; i < 4000; i++) {
-        e.timedForeground(
+        await e.timedForeground(
             'put', () => e.put(tree, CNitriteId(i), doc(dict, i)));
       }
       // The mechanism, deterministically: no put flushed.
@@ -120,7 +120,7 @@ void main() {
       expect(p99, lessThan(e.profile.maxForegroundStallMs));
     });
 
-    test('no single foreground operation exceeds the budget on mobile', () {
+    test('no single foreground operation exceeds the budget on mobile', () async {
       // spec/11-conformance.md section 6: "under sustained write and compaction
       // load, no single foreground operation may exceed
       // max_foreground_stall_ms".
@@ -148,14 +148,14 @@ void main() {
       // handful of descheduled samples cannot flip. The worst sample is
       // printed, so a real regression is still visible in the log rather than
       // silently tolerated.
-      warmUp();
+      await warmUp();
       final e = Engine(pageSize: 4096, memtableEntries: 200, vlogMin: 1024)
         ..setProfile(Profile.mobile)
         ..compactionStepBytes = Profile.mobile.compactionStepBytes;
       expect(e.profile.maxForegroundStallMs, 8);
 
       for (var i = 0; i < 4000; i++) {
-        e.timedForeground(
+        await e.timedForeground(
             'put', () => e.put(tree, CNitriteId(i), doc(dict, i)));
       }
 
@@ -179,7 +179,7 @@ void main() {
               '${e.profile.maxForegroundStallMs} ms');
     });
 
-    test('the step budget is what bounds it — unbounded breaks it again', () {
+    test('the step budget is what bounds it — unbounded breaks it again', () async {
       // The control. Without it the test above would pass on any machine fast
       // enough and prove nothing about the decomposition.
       //
@@ -198,7 +198,7 @@ void main() {
       // budget; unbounded, the cascade runs to completion on the caller and it
       // does. No wall clock, and nothing that a faster machine or a faster
       // implementation can silently turn off.
-      warmUp();
+      await warmUp();
       const bound = 256 << 10;
 
       final bounded =
@@ -206,7 +206,7 @@ void main() {
             ..setProfile(Profile.mobile)
             ..compactionStepBytes = bound;
       for (var i = 0; i < 4000; i++) {
-        bounded.put(tree, CNitriteId(i), doc(dict, i));
+        await bounded.put(tree, CNitriteId(i), doc(dict, i));
       }
 
       final unbounded =
@@ -214,7 +214,7 @@ void main() {
             ..setProfile(Profile.mobile)
             ..compactionStepBytes = 1 << 30; // effectively unbounded
       for (var i = 0; i < 4000; i++) {
-        unbounded.put(tree, CNitriteId(i), doc(dict, i));
+        await unbounded.put(tree, CNitriteId(i), doc(dict, i));
       }
 
       // The budget is checked after an entry is merged, not before, so a step
@@ -234,15 +234,15 @@ void main() {
               '$bound), so this control proves nothing');
     });
 
-    test('a part-done compaction publishes nothing', () {
+    test('a part-done compaction publishes nothing', () async {
       // Section 5.2: "the partially built output is just a prefix -- abandoning
       // it costs the work done and nothing else, and no reader can see it."
       final e = Engine(pageSize: 4096, memtableEntries: 100, vlogMin: 1024)
         ..compactionStepBytes = 4096; // tiny, so jobs are always part-done
       for (var i = 0; i < 2000; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.flush();
+      await e.flush();
       // Reads are correct whether or not a job is in flight.
       for (var i = 0; i < 2000; i += 97) {
         expect(e.get(tree, CNitriteId(i)), doc(dict, i), reason: 'id $i');
@@ -259,7 +259,7 @@ void main() {
       expect(e.verifyStructure().isSound, isTrue);
     });
 
-    test('a full compaction is a bulk operation and is exempt', () {
+    test('a full compaction is a bulk operation and is exempt', () async {
       // Section 4 binds operations "that the application did not explicitly
       // request as a bulk operation". compact() is exactly such a request --
       // and section 5.2's stepwise decomposition, which this implementation
@@ -267,10 +267,10 @@ void main() {
       final e = Engine(pageSize: 4096, memtableEntries: 200)
         ..setProfile(Profile.mobile);
       for (var i = 0; i < 2000; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
       e.resetStallSamples();
-      e.compact(); // not wrapped in timedForeground: it is bulk by request
+      await e.compact(); // not wrapped in timedForeground: it is bulk by request
       expect(e.stallViolations, isEmpty);
     });
   });
@@ -302,14 +302,14 @@ void main() {
       expect(e.maintenancePacing, lessThan(1.0));
     });
 
-    test('backpressure overrides the hint — no deadlock waiting for one', () {
+    test('backpressure overrides the hint — no deadlock waiting for one', () async {
       // Section 5: "the engine must never deadlock waiting for a hint that
       // never arrives."
       final e = Engine(pageSize: 4096, memtableEntries: 4)
         ..setProfile(Profile.mobile);
       expect(e.shouldRunMaintenance, isFalse, reason: 'idle, and not urgent');
       for (var i = 0; i < 200; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
       // Push a bound into overshoot and the hint stops mattering.
       if (e.backpressure.isApplied) {
@@ -319,7 +319,7 @@ void main() {
   });
 
   group('MANDATORY: the profile round-trip test (section 6)', () {
-    test('mobile -> tablet -> mobile, data identical at every step', () {
+    test('mobile -> tablet -> mobile, data identical at every step', () async {
       // spec/11-conformance.md section 6, as corrected in phase 8: the two
       // profiles must share a page_size. The requirement previously named
       // mobile -> desktop -> mobile, which section 6 of 12-profiles.md forbids
@@ -339,9 +339,9 @@ void main() {
       for (var i = 0; i < 800; i++) {
         final d = doc(dict, i);
         expected[i] = d;
-        e.put(tree, CNitriteId(i), d);
+        await e.put(tree, CNitriteId(i), d);
       }
-      e.flush();
+      await e.flush();
 
       void checkAll(String stage) {
         for (final entry in expected.entries) {

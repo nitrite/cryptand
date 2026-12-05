@@ -8,7 +8,7 @@ import 'package:cryptand/cryptand.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('F-150: overwriting the same values does not grow the file', () {
+  test('F-150: overwriting the same values does not grow the file', () async {
     // 150 x (open, overwrite 256 x 4 KiB, commit, close), as Rust's
     // space_test. Before the fix: 460 MB at 100 and superlinear (1 GB at
     // 300). Then flat near 80 MB with tiered levels keeping every version;
@@ -21,10 +21,10 @@ void main() {
     for (var cycle = 0; cycle < 150; cycle++) {
       final e = DatabaseFile.open(path).engine;
       for (var i = 0; i < 256; i++) {
-        e.put(16, CNitriteId(i), Uint8List(4096)..fillRange(0, 4096, cycle));
+        await e.put(16, CNitriteId(i), Uint8List(4096)..fillRange(0, 4096, cycle));
       }
-      e.commit();
-      e.close();
+      await e.commit();
+      await e.close();
       if (cycle == 100) at100 = File(path).lengthSync();
     }
     final len = File(path).lengthSync();
@@ -33,13 +33,13 @@ void main() {
       expect(
           e.get(16, CNitriteId(i)), Uint8List(4096)..fillRange(0, 4096, 149));
     }
-    e.close();
+    await e.close();
     expect(len, lessThanOrEqualTo(at100 + at100 ~/ 20),
         reason: 'still growing: $at100 at cycle 100');
     expect(len, lessThan(32 << 20));
   });
 
-  test('F-151: a cold point read reads pages, not the segment', () {
+  test('F-151: a cold point read reads pages, not the segment', () async {
     // Before the fix a cache miss read, decrypted and decoded the whole
     // segment extent: hundreds of pages for one get.
     final path =
@@ -48,10 +48,10 @@ void main() {
     var e = DatabaseFile.open(path).engine;
     Uint8List v(int i) => Uint8List(100)..fillRange(0, 100, i % 251);
     for (var i = 0; i < 20000; i++) {
-      e.put(16, CNitriteId(i), v(i));
+      await e.put(16, CNitriteId(i), v(i));
     }
-    e.commit();
-    e.close();
+    await e.commit();
+    await e.close();
     e = DatabaseFile.open(path).engine;
     for (final i in [7, 12345, 19999]) {
       final p0 = e.store.pageReads;
@@ -60,23 +60,23 @@ void main() {
       expect(n, lessThanOrEqualTo(32),
           reason: 'a cold get of $i read $n pages');
     }
-    e.close();
+    await e.close();
   });
 
-  test('F-158: compaction keeps the page cache within its budget', () {
+  test('F-158: compaction keeps the page cache within its budget', () async {
     // Before the fix each compaction output was admitted whole: a 10^7 build
     // held a 100 MB output extent in a 64 MB cache.
     final e = Engine(memtableEntries: 500)..pageCacheBytes = 64 << 10;
     Uint8List v(int i) => Uint8List(100)..fillRange(0, 100, i % 251);
     for (var i = 0; i < 20000; i++) {
-      e.put(16, CNitriteId(i), v(i));
+      await e.put(16, CNitriteId(i), v(i));
     }
-    e.compact();
+    await e.compact();
     final resident = e.extents.values.fold(0, (n, s) => n + s.residentBytes);
     expect(resident, lessThanOrEqualTo(64 << 10));
   });
 
-  test('F-152: a bulk load keeps L0 under its hard bound', () {
+  test('F-152: a bulk load keeps L0 under its hard bound', () async {
     // 10 §6: flushes that outgrow one compaction step must not run L0 past
     // l0_trigger x 4; the step is raised while a bound is in overshoot.
     // Before the fix the 10^6 rung left 46 L0 segments.
@@ -88,21 +88,21 @@ void main() {
     var worst = 0;
     for (var c = 0; c < 30; c++) {
       for (var i = 0; i < 20000; i++) {
-        e.put(16, CNitriteId(c * 20000 + i), Uint8List(100));
+        await e.put(16, CNitriteId(c * 20000 + i), Uint8List(100));
       }
-      e.commit();
+      await e.commit();
       worst = worst > e.refsAt(0).length ? worst : e.refsAt(0).length;
       expect(e.backpressure.delayMs, lessThan(100),
           reason: '${e.backpressure.cause} at its hard bound, commit $c');
     }
-    e.close();
+    await e.close();
     expect(worst, lessThanOrEqualTo(hard));
   });
 
   for (final encrypted in [false, true]) {
     test(
         'F-154: shrink relocates live extents down and truncates the file'
-        '${encrypted ? ' (encrypted)' : ''}', () {
+        '${encrypted ? ' (encrypted)' : ''}', () async {
       // Before the fix Dart's shrink() truncated nothing: a settled 10^6 file
       // stayed 1487 MB with 800 MB of it free, its tail included.
       final path =
@@ -113,7 +113,7 @@ void main() {
               key: encrypted ? Uint8List.fromList(key) : null)
           .engine;
       if (encrypted) {
-        DatabaseFile.create(path,
+        await DatabaseFile.create(path,
                 credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw)
             .engine
             .close();
@@ -126,24 +126,23 @@ void main() {
           Uint8List(i.isEven ? 100 : 4096)..fillRange(0, 8, (i + round) % 251);
       for (var round = 0; round < 4; round++) {
         for (var i = 0; i < 4000; i++) {
-          e.put(16, CNitriteId(i), v(i, round));
+          await e.put(16, CNitriteId(i), v(i, round));
         }
-        e.commit();
+        await e.commit();
       }
-      e
-        ..compact()
-        ..commit();
+      await e.compact();
+      await e.commit();
       final before = File(path).lengthSync();
       final cut = e.shrink().bytesProcessed;
       final after = File(path).lengthSync();
-      e.close();
+      await e.close();
       expect(cut, greaterThan(0));
       e = reopen();
       for (var i = 0; i < 4000; i++) {
         expect(e.get(16, CNitriteId(i)), v(i, 3));
       }
       expect(e.verifyStructure().isSound, isTrue);
-      e.close();
+      await e.close();
       // Encrypted (8 KiB pages here) keeps holes freed too late to reuse in
       // this shrink: 69 -> 51 MB, plaintext 48 -> 21 MB.
       expect(after, lessThan(encrypted ? before * 3 ~/ 4 : before ~/ 2),
@@ -151,7 +150,7 @@ void main() {
     });
   }
 
-  test('F-182: a commit inside a compaction job leaks no pages', () {
+  test('F-182: a commit inside a compaction job leaks no pages', () async {
     // As Rust's space_test: a job places each output as it fills, the
     // manifest names them only when it publishes, and a commit between the
     // two persisted a free list without them.
@@ -163,27 +162,27 @@ void main() {
     final e = db.engine;
     var midJob = 0, leaks = 0;
     for (var i = 0; i < 100000; i++) {
-      e.put(16, CNitriteId(i), Uint8List(256)..fillRange(0, 256, 7));
+      await e.put(16, CNitriteId(i), Uint8List(256)..fillRange(0, 256, 7));
       if (e.hasUnpublishedOutputs && midJob < 20 && i % 500 == 0) {
         midJob++;
-        e.commit();
+        await e.commit();
         leaks += e.verifyStructure().of(FindingClass.leak).length;
       }
     }
-    e.close();
+    await e.close();
     final back = DatabaseFile.open(path).engine;
     leaks += back.verifyStructure().of(FindingClass.leak).length;
-    back.close();
+    await back.close();
     expect(midJob, greaterThan(0), reason: 'no commit landed inside a job');
     expect(leaks, 0, reason: 'pages neither reachable nor free');
   });
 
   test('F-225: a free is tagged with the published commit id (01 §6, as R/J)',
-      () {
+      () async {
     final e = Engine();
-    e.put(16, CNitriteId(1), Uint8List(8));
-    e.commit();
-    e.commit();
+    await e.put(16, CNitriteId(1), Uint8List(8));
+    await e.commit();
+    await e.commit();
     final published = e.commitId;
     final p = e.store.allocExtent(1);
     e.store.published(); // named by a durable superblock: not commit 0
@@ -195,17 +194,17 @@ void main() {
     expect(tags, [published]);
   });
 
-  test('F-236: one debt pass merges a bounded set of cold runs', () {
+  test('F-236: one debt pass merges a bounded set of cold runs', () async {
     // Before the fix a debt pass reclustered the whole last level, rewriting
     // every cold value: here 32 generations of 1 MiB in one pass.
     final e = Engine()..autoCollect = false;
     const gens = 32;
     for (var g = 0; g < gens; g++) {
       for (var i = 0; i < 256; i++) {
-        e.put(16, CNitriteId(i * gens + g),
+        await e.put(16, CNitriteId(i * gens + g),
             Uint8List(4096)..fillRange(0, 4096, g));
       }
-      e.compact();
+      await e.compact();
     }
     final seg = e.vlog.segmentBytes;
     final before = e.vlog.segments.keys.toSet();
@@ -230,7 +229,7 @@ void main() {
     }
   });
 
-  test('F-237: promotion reads the hot log sequentially', () {
+  test('F-237: promotion reads the hot log sequentially', () async {
     // Before the fix the last-level merge promoted each hot value with its
     // own read, in key order (F-235: a ~17 min commit at P2). Keys go in
     // scrambled so the hot log is not already key-ordered.
@@ -239,10 +238,10 @@ void main() {
     Uint8List v(int k) => Uint8List(4096)..fillRange(0, 4096, k % 251);
     for (var i = 0; i < n; i++) {
       final k = (i * 7919) % n;
-      e.put(16, CNitriteId(k), v(k));
+      await e.put(16, CNitriteId(k), v(k));
     }
     final before = e.store.readCalls;
-    e.compact();
+    await e.compact();
     final reads = e.store.readCalls - before;
     expect(reads, lessThan(n ~/ 4), reason: '$reads reads to promote $n');
     expect(
@@ -256,7 +255,7 @@ void main() {
     }
   });
 
-  test('F-239: one promotion step moves at most a step budget', () {
+  test('F-239: one promotion step moves at most a step budget', () async {
     // Before the fix one step moved a whole hot segment (64 MiB on desktop,
     // 1 MiB here): 16 step budgets in a single foreground flush.
     // Two levels: every L0 compaction is a last-level one.
@@ -271,9 +270,9 @@ void main() {
         .fold<int>(0, (a, s) => a + s.bytes);
     const n = 1000;
     var worst = 0, total = 0;
-    void measure(void Function() f) {
+    Future<void> measure(Future<Object?> Function() f) async {
       final c = cold();
-      f();
+      await f();
       final d = cold() - c;
       if (d > worst) worst = d;
       if (d > 0) total += d;
@@ -282,10 +281,10 @@ void main() {
     for (var round = 0; round < 8; round++) {
       for (var i = 0; i < n; i++) {
         final k = (i * 7919) % n;
-        measure(() => e.put(
+        await measure(() => e.put(
             16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round)));
       }
-      measure(e.commit);
+      await measure(e.commit);
     }
     final step = e.compactionStepBytes;
     expect(total, greaterThan(2 * step), reason: 'nothing promoted');
@@ -298,7 +297,7 @@ void main() {
     expect(e.verifyStructure().isSound, isTrue);
   });
 
-  test('F-241: one space-target step reads at most a step budget', () {
+  test('F-241: one space-target step reads at most a step budget', () async {
     // Before the fix a paced compaction ran the whole space pass on the
     // writer's thread: every near-dead victim read in full (580 s at P2).
     // Promotion on: it and the space pass take turns (one move job at a time).
@@ -309,9 +308,9 @@ void main() {
       ..compactionStepBytes = 64 << 10;
     const n = 1000;
     var worst = 0, total = 0;
-    void measure(void Function() f) {
+    Future<void> measure(Future<Object?> Function() f) async {
       final r = e.store.readCalls;
-      f();
+      await f();
       final d = e.store.readCalls - r;
       if (d > worst) worst = d;
       total += d;
@@ -325,10 +324,10 @@ void main() {
         final k = (i * 7919) % n;
         if (k % 3 == round % 3 && round > 0) continue;
         last[k] = round;
-        measure(() => e.put(
+        await measure(() => e.put(
             16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round)));
       }
-      measure(e.commit);
+      await measure(e.commit);
     }
     // A 64 KiB step reads at most one 256 KiB scan chunk, plus a record cut
     // by the chunk end; a promotion ending in a call lets the space pass
@@ -338,7 +337,7 @@ void main() {
         reason: 'one step issued $worst value-log reads');
     expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct * 2),
         reason: 'interleaved moves fragmented the cold tier');
-    e.compact();
+    await e.compact();
     expect(e.vlog.allocatedBytes * 100,
         lessThanOrEqualTo(e.vlog.liveBytes * e.vlogSpaceTargetPct * 2),
         reason: 'space not reclaimed');
@@ -350,7 +349,7 @@ void main() {
     expect(e.verifyStructure().isSound, isTrue);
   });
 
-  test('F-243: one debt step reads at most a step budget', () {
+  test('F-243: one debt step reads at most a step budget', () async {
     // Before the fix a paced compaction ran up to four whole debt passes
     // (each up to one vlog_segment_bytes of cold runs) on the writer's
     // thread: a 17 s commit at P2. Space target off, so only debt moves; a
@@ -364,9 +363,9 @@ void main() {
       ..compactionStepBytes = 64 << 10;
     const n = 1000;
     var worst = 0;
-    void measure(void Function() f) {
+    Future<void> measure(Future<Object?> Function() f) async {
       final r = e.store.readCalls;
-      f();
+      await f();
       final d = e.store.readCalls - r;
       if (d > worst) worst = d;
     }
@@ -377,15 +376,15 @@ void main() {
         final k = (i * 7919) % n;
         if (k % 3 == round % 3 && round > 0) continue;
         last[k] = round;
-        measure(() => e.put(
+        await measure(() => e.put(
             16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round)));
       }
-      measure(e.commit);
+      await measure(e.commit);
     }
     expect(e.coldCollections, greaterThan(0), reason: 'no debt pass ran');
     expect(worst, lessThanOrEqualTo(4),
         reason: 'one step issued $worst value-log reads');
-    e.compact();
+    await e.compact();
     expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct),
         reason: 'debt bound not restored by compact');
     for (var k = 0; k < n; k++) {
@@ -396,7 +395,7 @@ void main() {
     expect(e.verifyStructure().isSound, isTrue);
   });
 
-  test('F-242: reclaim walks each key segment once', () {
+  test('F-242: reclaim walks each key segment once', () async {
     // Before the fix every reclaim with an empty value-log segment walked the
     // whole key index, and promotion (F-237) empties one per hot segment: a
     // bulk load got slower as it grew.
@@ -409,9 +408,9 @@ void main() {
     for (var round = 0; round < 3; round++) {
       for (var i = 0; i < n; i++) {
         final k = (i * 7919) % n;
-        e.put(16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round));
+        await e.put(16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round));
       }
-      e.commit();
+      await e.commit();
     }
     // Every key segment ever made, at most once each.
     expect(e.vlogRefWalks, greaterThan(0), reason: 'no reclaim ran');

@@ -253,12 +253,12 @@ final class Transaction {
     }
   }
 
-  void put(int treeId, Uint8List cke, Uint8List value) {
+  Future<void> put(int treeId, Uint8List cke, Uint8List value) async {
     _checkWritable();
     writes.add(TxnWrite(treeId, cke, value, false));
   }
 
-  void remove(int treeId, Uint8List cke) {
+  Future<void> remove(int treeId, Uint8List cke) async {
     _checkWritable();
     writes.add(TxnWrite(treeId, cke, Uint8List(0), true));
   }
@@ -322,7 +322,7 @@ final class Transaction {
     }
   }
 
-  void commit() {
+  Future<void> commit() async {
     if (_done) throw const InvalidArgumentException('transaction is finished');
     validate();
     _onCommit(this);

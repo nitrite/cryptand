@@ -15,7 +15,7 @@ library;
 
 import 'package:cryptand/cryptand.dart';
 
-void main(List<String> args) {
+void main(List<String> args) async {
   print('# vocabulary build, section 07 full text.');
   print('# `us_per_term` is an observation; the SHAPE of the column is the '
       'result.');
@@ -33,7 +33,7 @@ void main(List<String> args) {
       // One document per term, each introducing exactly one new term, so the
       // vocabulary grows by one per insert and nothing else varies.
       for (var i = 0; i < n; i++) {
-        c.put(CNitriteId(i), CDoc({'body': CStr('zzterm$i')}));
+        await c.put(CNitriteId(i), CDoc({'body': CStr('zzterm$i')}));
       }
       sw.stop();
       final us = sw.elapsedMicroseconds / n;

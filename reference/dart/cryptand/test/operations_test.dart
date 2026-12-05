@@ -34,20 +34,20 @@ void main() {
   group('corruption containment, section 4', () {
     /// A database with several last-level segments, so quarantining one leaves
     /// most of the key space intact -- which is the property under test.
-    Engine seeded() {
+    Future<Engine> seeded() async {
       // Small segments so the last level holds several of them: containment
       // is only observable when there is something left to serve.
       final e = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
       for (var i = 0; i < 2000; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       return e;
     }
 
     test('MANDATORY: one damaged page does not make the database unreadable',
-        () {
-      final e = seeded();
+        () async {
+      final e = await seeded();
       final refs = e.refsAt(e.lastLevel);
       expect(refs.length, greaterThan(2),
           reason: 'the test needs more than one segment to contain anything');
@@ -80,12 +80,12 @@ void main() {
           reason: 'containment, not collapse: most of the database survives');
     });
 
-    test('a read inside the range fails specifically, never emptily', () {
+    test('a read inside the range fails specifically, never emptily', () async {
       // Step 4: "fail reads that land inside it with a specific corruption
       // error naming the range, never with a wrong or empty answer." Returning
       // null would be the dangerous behaviour -- indistinguishable from "the
       // key was deleted".
-      final e = seeded();
+      final e = await seeded();
       final victim = e.refsAt(e.lastLevel)[1];
       damage(e, victim, 1);
       e.verify();
@@ -105,11 +105,11 @@ void main() {
       expect(sawSpecificError, isTrue);
     });
 
-    test('the affected trees are named, for step 5', () {
+    test('the affected trees are named, for step 5', () async {
       // Step 5: "mark the affected trees so that a query planner does not
       // silently substitute an index scan that would return incomplete
       // results."
-      final e = seeded();
+      final e = await seeded();
       expect(e.affectedTrees, isEmpty);
       final victim = e.refsAt(e.lastLevel).first;
       damage(e, victim, 1);
@@ -117,17 +117,17 @@ void main() {
       expect(e.affectedTrees, contains(tree));
     });
 
-    test('a clean database quarantines nothing', () {
-      final e = seeded();
+    test('a clean database quarantines nothing', () async {
+      final e = await seeded();
       expect(e.verify(), isEmpty);
       expect(e.quarantined, isEmpty);
       expect(e.affectedTrees, isEmpty);
     });
 
-    test('the affected range is knowable without touching the extent', () {
+    test('the affected range is knowable without touching the extent', () async {
       // What makes containment cheap: min_key/max_key come from the manifest,
       // so the range can be reported even though the segment cannot be read.
-      final e = seeded();
+      final e = await seeded();
       final victim = e.refsAt(e.lastLevel).first;
       final ref = e.quarantine(victim.segmentId);
       expect(ref.minKey, victim.minKey);
@@ -136,13 +136,13 @@ void main() {
   });
 
   group('required metrics, section 6', () {
-    test('every metric the chapter names is present', () {
+    test('every metric the chapter names is present', () async {
       // Section 6 is normative: "An implementation MUST expose the following."
       final e = Engine(memtableEntries: 100, vlogMin: 128);
       for (var i = 0; i < 500; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       e.get(tree, const CNitriteId(1));
       final m = e.metrics().toMap();
       for (final key in Metrics.requiredKeys) {
@@ -151,27 +151,27 @@ void main() {
       }
     });
 
-    test('locality_debt is the run-based definition', () {
+    test('locality_debt is the run-based definition', () async {
       // Section 6: "it has to be the run-based definition: the earlier
       // flag-based one read 0 % on a database whose scans had already degraded
       // 2.1x."
       final e = Engine(memtableEntries: 100, vlogMin: 128);
       for (var i = 0; i < 400; i++) {
-        e.put(tree, CNitriteId(i % 50), doc(dict, i));
+        await e.put(tree, CNitriteId(i % 50), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       final m = e.metrics();
       expect(m.localityDebt, e.vlog.localityDebt);
       expect(m.vlogLiveRuns, greaterThan(0));
       expect(m.vlogIdealRuns, greaterThan(0));
     });
 
-    test('space amplification is derivable and sane', () {
+    test('space amplification is derivable and sane', () async {
       final e = Engine(memtableEntries: 100, vlogMin: 128);
       for (var i = 0; i < 300; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       expect(e.metrics().spaceAmplification, greaterThanOrEqualTo(1.0));
     });
 
@@ -198,12 +198,12 @@ void main() {
           reason: 'the forbidden value is the reassuring one');
     });
 
-    test('page_cache_hit_rate is measured from the segment counters', () {
+    test('page_cache_hit_rate is measured from the segment counters', () async {
       final e = Engine(memtableEntries: 100, vlogMin: 1024);
       for (var i = 0; i < 500; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       e.resetCounters();
       // A cold read misses; reading the same key again hits the page cache.
       e.get(tree, const CNitriteId(1));
@@ -217,14 +217,14 @@ void main() {
       expect(cold, greaterThanOrEqualTo(0.0));
     });
 
-    test('value_reads_per_scanned_row comes from the last scan', () {
+    test('value_reads_per_scanned_row comes from the last scan', () async {
       // Section 6 singles this out: "Measured 0.100 when clustering is working
       // and 1.038 when it is not."
       final e = Engine(memtableEntries: 200, vlogMin: 128);
       for (var i = 0; i < 400; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       final r = e.scanDocuments();
       final m = e.metrics();
       expect(
@@ -232,12 +232,12 @@ void main() {
       expect(m.valueReadsPerScannedRow, greaterThan(0));
     });
 
-    test('compaction_backlog_bytes is 0 when every bound holds', () {
+    test('compaction_backlog_bytes is 0 when every bound holds', () async {
       final e = Engine(memtableEntries: 100, vlogMin: 1024);
       for (var i = 0; i < 500; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       expect(e.metrics().compactionBacklogBytes, 0,
           reason: 'nothing is waiting to be merged after a full compaction');
     });
@@ -248,12 +248,12 @@ void main() {
       expect(e.metrics().stallEvents, 0);
     });
 
-    test('segments_probed_per_lookup is reported at p50 and p99', () {
+    test('segments_probed_per_lookup is reported at p50 and p99', () async {
       final e = Engine(memtableEntries: 100, vlogMin: 1024);
       for (var i = 0; i < 500; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.flush();
+      await e.flush();
       e.resetCounters();
       for (var i = 0; i < 200; i++) {
         e.get(tree, CNitriteId(i));
@@ -271,12 +271,12 @@ void main() {
       expect(m.backpressureCause, isNull);
     });
 
-    test('unavailable_ranges surfaces containment in the metrics', () {
+    test('unavailable_ranges surfaces containment in the metrics', () async {
       final e = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
       for (var i = 0; i < 1000; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       expect(e.metrics().unavailableRanges, 0);
       final victim = e.refsAt(e.lastLevel).first;
       damage(e, victim, 1);

@@ -280,12 +280,12 @@ void main() {
     late Database db;
     late Collection c;
 
-    setUp(() {
+    setUp(() async {
       db = Database();
       c = db.createCollection('docs');
-      c.put(const CNitriteId(1), CDoc({'body': const CStr('the quick brown fox')}));
-      c.put(const CNitriteId(2), CDoc({'body': const CStr('the lazy brown dog')}));
-      c.put(const CNitriteId(3), CDoc({'body': const CStr('Bäckerei-Straße 12')}));
+      await c.put(const CNitriteId(1), CDoc({'body': const CStr('the quick brown fox')}));
+      await c.put(const CNitriteId(2), CDoc({'body': const CStr('the lazy brown dog')}));
+      await c.put(const CNitriteId(3), CDoc({'body': const CStr('Bäckerei-Straße 12')}));
     });
 
     test('three trees are created and found by owner', () {
@@ -354,10 +354,10 @@ void main() {
           throwsA(isA<UnsupportedFeatureException>()));
     });
 
-    test('an update rewrites the block, and df follows', () {
+    test('an update rewrites the block, and df follows', () async {
       final idx = c.createFullTextIndex(['body']);
       expect(c.termEntry(idx, 'brown')!.df, 2);
-      c.put(const CNitriteId(2), CDoc({'body': const CStr('the lazy grey dog')}));
+      await c.put(const CNitriteId(2), CDoc({'body': const CStr('the lazy grey dog')}));
       c.createFullTextIndex(['body'], indexName: 'fts:rebuilt');
       final rebuilt = db.catalog.get('fts:rebuilt')!;
       expect(c.termEntry(rebuilt, 'brown')!.df, 1);
@@ -388,10 +388,10 @@ void _maintenance() {
     late Collection c;
     late TreeDescriptor idx;
 
-    setUp(() {
+    setUp(() async {
       db = Database();
       c = db.createCollection('docs');
-      c.put(const CNitriteId(1), CDoc({'body': const CStr('the quick brown fox')}));
+      await c.put(const CNitriteId(1), CDoc({'body': const CStr('the quick brown fox')}));
       idx = c.createFullTextIndex(['body']);
     });
 
@@ -411,15 +411,15 @@ void _maintenance() {
     ///
     /// The Java implementation has always maintained its text indexes in `put`
     /// and `remove`.
-    test('an insert after the build is visible to a search', () {
-      c.put(const CNitriteId(2), CDoc({'body': const CStr('a brown bear')}));
+    test('an insert after the build is visible to a search', () async {
+      await c.put(const CNitriteId(2), CDoc({'body': const CStr('a brown bear')}));
       expect(c.fullTextSearch(idx, 'brown'),
           [const CNitriteId(1), const CNitriteId(2)]);
       expect(c.termEntry(idx, 'brown')!.df, 2);
     });
 
-    test('a term an update removes stops matching', () {
-      c.put(const CNitriteId(1), CDoc({'body': const CStr('the quick grey fox')}));
+    test('a term an update removes stops matching', () async {
+      await c.put(const CNitriteId(1), CDoc({'body': const CStr('the quick grey fox')}));
       expect(c.fullTextSearch(idx, 'brown'), isEmpty,
           reason: 'document 1 no longer contains "brown"');
       expect(c.fullTextSearch(idx, 'grey'), [const CNitriteId(1)]);
@@ -427,32 +427,32 @@ void _maintenance() {
           reason: 'df MUST be accurate (section 1)');
     });
 
-    test('a removed document stops matching', () {
-      c.put(const CNitriteId(2), CDoc({'body': const CStr('a brown bear')}));
-      c.remove(const CNitriteId(2));
+    test('a removed document stops matching', () async {
+      await c.put(const CNitriteId(2), CDoc({'body': const CStr('a brown bear')}));
+      await c.remove(const CNitriteId(2));
       expect(c.fullTextSearch(idx, 'brown'), [const CNitriteId(1)]);
       expect(c.termEntry(idx, 'brown')!.df, 1);
     });
 
-    test('a term only the removed document had matches nothing', () {
-      c.put(const CNitriteId(2), CDoc({'body': const CStr('a pangolin')}));
+    test('a term only the removed document had matches nothing', () async {
+      await c.put(const CNitriteId(2), CDoc({'body': const CStr('a pangolin')}));
       expect(c.fullTextSearch(idx, 'pangolin'), [const CNitriteId(2)]);
-      c.remove(const CNitriteId(2));
+      await c.remove(const CNitriteId(2));
       expect(c.fullTextSearch(idx, 'pangolin'), isEmpty);
     });
   });
 
-  test('F-190: a write rewrites one block: splits a full one, re-keys a head', () {
+  test('F-190: a write rewrites one block: splits a full one, re-keys a head', () async {
     final db = Database();
     final c = db.createCollection('docs');
     final idx = c.createFullTextIndex(['body']);
     CDoc word() => CDoc({'body': const CStr('word')});
     for (var i = 1; i <= 300; i++) {
-      c.put(CNitriteId(i * 10), word());
+      await c.put(CNitriteId(i * 10), word());
     }
-    c.put(const CNitriteId(15), word()); // into the full first block
-    c.remove(const CNitriteId(1290)); // the second block's head
-    c.remove(const CNitriteId(10));
+    await c.put(const CNitriteId(15), word()); // into the full first block
+    await c.remove(const CNitriteId(1290)); // the second block's head
+    await c.remove(const CNitriteId(10));
     final ids = [for (final p in c.postingsFor(idx, 'word')) p.docId];
     final want = [15, for (var i = 2; i <= 300; i++) if (i != 129) i * 10]..sort();
     expect(ids, want);

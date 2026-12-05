@@ -18,30 +18,28 @@ const rows = 5000;
 
 Uint8List doc(int fill) => Uint8List(200)..fillRange(0, 200, fill);
 
-Engine populated(String path) {
+Future<Engine> populated(String path) async {
   DatabaseFile.save(Database(engine: Engine()), path);
   final e = DatabaseFile.open(path).engine;
   for (var i = 0; i < rows; i++) {
-    e.put(tree, CNitriteId(i), doc(1));
+    await e.put(tree, CNitriteId(i), doc(1));
   }
-  e.commit();
+  await e.commit();
   return e;
 }
 
 /// Overwrite every row, compact and shrink: every extent of an old snapshot is freed.
-void churn(Engine e) {
+Future<void> churn(Engine e) async {
   for (var round = 2; round < 6; round++) {
     for (var i = 0; i < rows; i++) {
-      e.put(tree, CNitriteId(i), doc(round));
+      await e.put(tree, CNitriteId(i), doc(round));
     }
-    e
-      ..commit()
-      ..compact()
-      ..commit();
+    await e.commit();
+    await e.compact();
+    await e.commit();
   }
-  e
-    ..shrink()
-    ..commit();
+  e.shrink();
+  await e.commit();
 }
 
 Future<void> main(List<String> args) async {
@@ -56,13 +54,13 @@ Future<void> main(List<String> args) async {
     return;
   }
   if (args[0] == 'writer') {
-    final e = populated(path);
+    final e = await populated(path);
     print('ready commit=${e.commitId}');
     next();
-    churn(e);
+    await churn(e);
     print('churned floor=${e.minRetainedCommit}');
     next();
-    e.close();
+    await e.close();
     return;
   }
   final e = DatabaseFile.openReadOnly(path).engine;
@@ -83,5 +81,5 @@ Future<void> main(List<String> args) async {
     print('error=$x');
   }
   next();
-  e.close(flushMemtable: false);
+  await e.close(flushMemtable: false);
 }

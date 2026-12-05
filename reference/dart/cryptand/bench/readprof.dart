@@ -29,7 +29,7 @@ CDoc doc(int i, int rev) {
 int next(int s) { s ^= (s << 13); s ^= (s >>> 7); s ^= (s << 17); return s; }
 int below(int seed, int n) => (seed >>> 32) % n;
 
-void main(List<String> args) {
+void main(List<String> args) async {
   final n = args.isNotEmpty ? int.parse(args[0]) : 20000;
   final secs = args.length > 1 ? int.parse(args[1]) : 10;
   final db = Database(engine: Engine(
@@ -38,8 +38,8 @@ void main(List<String> args) {
   final e = db.engine;
   CValue key(int i) => CNitriteId(snowflakeId(i));
   final v0 = <Uint8List>[for (var i = 0; i < n; i++) encodeValue(doc(i, 0))];
-  for (var i = 0; i < n; i++) { e.put(tree, key(i), v0[i]); }
-  e.flush(); e.compact();
+  for (var i = 0; i < n; i++) { await e.put(tree, key(i), v0[i]); }
+  await e.flush(); await e.compact();
   var seed = 0x51EDC0DE;
   final sw = Stopwatch()..start();
   var count = 0;

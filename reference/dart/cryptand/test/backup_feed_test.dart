@@ -23,19 +23,19 @@ void main() {
   late NameDict dict;
   setUp(() => dict = benchDict());
 
-  Engine seeded({int n = 600}) {
+  Future<Engine> seeded({int n = 600}) async {
     final e = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192)
       ..databaseUuid = uuid(1);
     for (var i = 0; i < n; i++) {
-      e.put(tree, CNitriteId(i), doc(dict, i));
+      await e.put(tree, CNitriteId(i), doc(dict, i));
     }
-    e.compact();
+    await e.compact();
     return e;
   }
 
   group('backup, section 2', () {
-    test('a full backup copies every segment and reads identically', () {
-      final src = seeded();
+    test('a full backup copies every segment and reads identically', () async {
+      final src = await seeded();
       final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
       final r = Backup.full(src, dst, newUuid: uuid(2));
 
@@ -47,27 +47,27 @@ void main() {
       }
     });
 
-    test('the source stays open and writable throughout', () {
+    test('the source stays open and writable throughout', () async {
       // Section 2.1: "Nothing is locked; nothing is quiesced. That falls out of
       // immutability -- every extent the backup reads is one nothing will ever
       // modify."
-      final src = seeded();
+      final src = await seeded();
       final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
       Backup.full(src, dst, newUuid: uuid(2));
-      src.put(tree, const CNitriteId(9999), doc(dict, 1));
-      src.flush();
+      await src.put(tree, const CNitriteId(9999), doc(dict, 1));
+      await src.flush();
       expect(src.get(tree, const CNitriteId(9999)), isNotNull);
       expect(dst.get(tree, const CNitriteId(9999)), isNull,
           reason: 'the backup is a snapshot, not a mirror');
     });
 
-    test('a backup MUST NOT copy the source database_uuid', () {
+    test('a backup MUST NOT copy the source database_uuid', () async {
       // Section 2.1: "two files with the same uuid break incremental backup and
       // confuse tooling -- and, on an encrypted file, they share a content key
       // (spec/14-security.md section 3.4 derives subkeys with the uuid as HKDF
       // salt), which makes a nonce that repeats across the two files a real
       // collision."
-      final src = seeded(n: 50);
+      final src = await seeded(n: 50);
       final dst = Engine(memtableEntries: 100, vlogMin: 1024);
       expect(() => Backup.full(src, dst, newUuid: src.databaseUuid),
           throwsA(isA<InvalidArgumentException>()));
@@ -75,11 +75,11 @@ void main() {
       expect(r.databaseUuid, isNot(src.databaseUuid));
     });
 
-    test('a ciphertext copy is the exception, and says why', () {
+    test('a ciphertext copy is the exception, and says why', () async {
       // Section 2.1: "The ciphertext copy is the exception to the new-uuid
       // rule, and the reason is exactly why the rule exists: the copy is the
       // SAME cryptographic object, so it must keep the same key binding."
-      final src = seeded(n: 50);
+      final src = await seeded(n: 50);
       final dst = Engine(memtableEntries: 100, vlogMin: 1024);
       final r = Backup.full(src, dst,
           mode: BackupMode.ciphertextCopy, newUuid: uuid(2));
@@ -89,11 +89,11 @@ void main() {
     });
 
     test('an unencrypted backup of an encrypted database must be asked for',
-        () {
+        () async {
       // Section 2.1: "An unencrypted backup of an encrypted database is a
       // silent downgrade. An implementation MUST refuse it unless the caller
       // asks for it by name, and MUST report it in the result."
-      final src = seeded(n: 50);
+      final src = await seeded(n: 50);
       final dst = Engine(memtableEntries: 100, vlogMin: 1024);
       expect(
           () => Backup.full(src, dst,
@@ -106,19 +106,19 @@ void main() {
       expect(r.warnings.join(' '), contains('UNENCRYPTED'));
     });
 
-    test('the writers list is carried over plus the backup tool', () {
-      final src = seeded(n: 50);
+    test('the writers list is carried over plus the backup tool', () async {
+      final src = await seeded(n: 50);
       src.writers.add('rust-1.0');
       final dst = Engine(memtableEntries: 100, vlogMin: 1024);
       final r = Backup.full(src, dst, newUuid: uuid(2), backupToolId: 'cli-backup');
       expect(r.writers, containsAll(['cryptand-dart', 'rust-1.0', 'cli-backup']));
     });
 
-    test('an incremental backup copies only what changed', () {
+    test('an incremental backup copies only what changed', () async {
       // Section 2.2: "an incremental backup's size is proportional to what
       // changed, not to what the changes touched" -- the property an LSM's
       // immutable segments give and an in-place B-tree cannot.
-      final src = seeded(n: 600);
+      final src = await seeded(n: 600);
       final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
       final first = Backup.full(src, dst, newUuid: uuid(2));
       expect(first.segmentsCopied, greaterThan(1));
@@ -130,9 +130,9 @@ void main() {
 
       // Now change a little and back up again.
       for (var i = 0; i < 20; i++) {
-        src.put(tree, CNitriteId(i), doc(dict, 900 + i));
+        await src.put(tree, CNitriteId(i), doc(dict, 900 + i));
       }
-      src.flush();
+      await src.flush();
       final delta = Backup.incremental(src, dst);
       expect(delta.segmentsCopied, greaterThan(0));
       expect(delta.segmentsCopied, lessThan(first.segmentsCopied),
@@ -140,12 +140,12 @@ void main() {
       expect(dst.get(tree, const CNitriteId(0)), doc(dict, 900));
     });
 
-    test('a segment deleted at the source is dropped at the destination', () {
-      final src = seeded(n: 600);
+    test('a segment deleted at the source is dropped at the destination', () async {
+      final src = await seeded(n: 600);
       final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
       Backup.full(src, dst, newUuid: uuid(2));
       final before = dst.refsAt(dst.lastLevel).length;
-      src.compact(); // rewrites the last level into different segment ids
+      await src.compact(); // rewrites the last level into different segment ids
       final r = Backup.incremental(src, dst);
       expect(dst.refsAt(dst.lastLevel).length, greaterThan(0));
       expect(dst.scanTree(tree).length, src.scanTree(tree).length);
@@ -153,16 +153,16 @@ void main() {
       expect(r.verified, isTrue);
     });
 
-    test('a compacting backup is smaller and still verifies', () {
+    test('a compacting backup is smaller and still verifies', () async {
       // Section 2.1: "A compacting backup is usually smaller than the source,
       // and it is the recommended way to reclaim space fully."
       final src = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192)
         ..databaseUuid = uuid(1);
       for (var round = 0; round < 4; round++) {
         for (var i = 0; i < 200; i++) {
-          src.put(tree, CNitriteId(i), doc(dict, i + round * 1000));
+          await src.put(tree, CNitriteId(i), doc(dict, i + round * 1000));
         }
-        src.flush();
+        await src.flush();
       }
       src.drainCompaction();
       final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
@@ -171,10 +171,10 @@ void main() {
       expect(dst.scanTree(tree).length, 200);
     });
 
-    test('verification runs before success is reported', () {
+    test('verification runs before success is reported', () async {
       // Section 2.3: "An implementation MUST run the verification pass over a
       // restored file before reporting success."
-      final src = seeded(n: 200);
+      final src = await seeded(n: 200);
       final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
       final r = Backup.full(src, dst, newUuid: uuid(2));
       expect(r.verified, isTrue);
@@ -183,19 +183,19 @@ void main() {
   });
 
   group('the change feed, section 7', () {
-    test('it is off by default, because it costs a write per mutation', () {
+    test('it is off by default, because it costs a write per mutation', () async {
       final e = Engine(memtableEntries: 100);
       for (var i = 0; i < 50; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
       expect(e.changeFeed.all, isEmpty);
     });
 
-    test('entries land in the same batch as the mutation', () {
+    test('entries land in the same batch as the mutation', () async {
       final e = Engine(memtableEntries: 100)..changeFeedTrees.add(tree);
-      e.put(tree, const CNitriteId(1), doc(dict, 1));
-      e.remove(tree, const CNitriteId(2));
-      e.removeRange(tree, const CNitriteId(10), const CNitriteId(20));
+      await e.put(tree, const CNitriteId(1), doc(dict, 1));
+      await e.remove(tree, const CNitriteId(2));
+      await e.removeRange(tree, const CNitriteId(10), const CNitriteId(20));
 
       final changes = e.changeFeed.read(tree).toList();
       expect(changes.map((c) => c.op), ['put', 'delete', 'range_delete']);
@@ -204,10 +204,10 @@ void main() {
       expect(changes.first.id, const CNitriteId(1));
     });
 
-    test('read_changes(tree, from_seq) is a sequential range scan', () {
+    test('read_changes(tree, from_seq) is a sequential range scan', () async {
       final e = Engine(memtableEntries: 1000)..changeFeedTrees.add(tree);
       for (var i = 0; i < 100; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
       final from50 = e.changeFeed.read(tree, fromSeq: 50).toList();
       expect(from50.first.seq, 50);
@@ -218,19 +218,19 @@ void main() {
       expect(seqs, equals([...seqs]..sort()));
     });
 
-    test('the feed is per tree', () {
+    test('the feed is per tree', () async {
       final e = Engine(memtableEntries: 1000)..changeFeedTrees.add(tree);
-      e.put(tree, const CNitriteId(1), doc(dict, 1));
-      e.put(18, const CNitriteId(1), doc(dict, 1)); // not enrolled
+      await e.put(tree, const CNitriteId(1), doc(dict, 1));
+      await e.put(18, const CNitriteId(1), doc(dict, 1)); // not enrolled
       expect(e.changeFeed.read(tree).length, 1);
       expect(e.changeFeed.read(18), isEmpty);
     });
 
-    test('retention drops entries past changefeed_retain_seq', () {
+    test('retention drops entries past changefeed_retain_seq', () async {
       final e = Engine(memtableEntries: 1000)..changeFeedTrees.add(tree);
       e.changeFeed.retainSeq = 20;
       for (var i = 0; i < 100; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
       final dropped = e.changeFeed.prune(newestSeq: 100);
       expect(dropped, greaterThan(0));
@@ -239,13 +239,13 @@ void main() {
   });
 
   group('the space-management API, section 5', () {
-    test('compactStep is incremental and reports when more remains', () {
+    test('compactStep is incremental and reports when more remains', () async {
       // Section 5: "all MUST be incremental and resumable... None may block
       // longer than max_foreground_stall_ms per step."
       final e = Engine(memtableEntries: 100, vlogMin: 1024)
         ..compactionStepBytes = 4096;
       for (var i = 0; i < 2000; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
       var steps = 0;
       while (!e.compactStep().done && steps < 1000) {
@@ -256,12 +256,12 @@ void main() {
       expect(e.verifyStructure().isSound, isTrue);
     });
 
-    test('collect and cluster report what they did', () {
+    test('collect and cluster report what they did', () async {
       final e = Engine(memtableEntries: 100, vlogMin: 128);
       for (var i = 0; i < 400; i++) {
-        e.put(tree, CNitriteId(i % 40), doc(dict, i));
+        await e.put(tree, CNitriteId(i % 40), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       expect(e.collect().done, isTrue);
       final c = e.cluster();
       expect(c.done, isTrue,

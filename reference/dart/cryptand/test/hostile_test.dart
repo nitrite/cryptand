@@ -39,7 +39,7 @@ String get corpusFile {
 /// Opens, verifies, scans and point-reads — the four decoders a hostile file
 /// reaches. Throws a [CryptandException] for any typed refusal, which is a
 /// pass; anything else escaping is the failure this test exists to find.
-void exercise(String path) {
+Future<void> exercise(String path) async {
   final db = DatabaseFile.open(path);
   try {
     db.engine.verifyStructure();
@@ -51,7 +51,7 @@ void exercise(String path) {
     }
   } finally {
     // Windows cannot delete or replace a file that is still open.
-    db.engine.close(flushMemtable: false);
+    await db.engine.close(flushMemtable: false);
   }
 }
 
@@ -70,7 +70,7 @@ void main() {
 
   test(
       'every u32 field at every boundary yields a typed error and never a crash',
-      () {
+      () async {
     final sb = Superblock.tryDecode(Uint8List.sublistView(original, 0, 4096));
     if (sb == null) fail('slot 0 of the corpus does not decode');
     final pageSize = sb.pageSize;
@@ -124,7 +124,7 @@ void main() {
           tmp.writeAsBytesSync(b, flush: true);
           cases++;
           try {
-            exercise(tmp.path);
+            await exercise(tmp.path);
             accepted++;
           } on CryptandException {
             // A named, typed refusal. This is the contract.
@@ -150,7 +150,7 @@ void main() {
   // PLAN M3.5: every minimized fuzz file (page CRCs already repaired) is a
   // typed refusal or a clean read in Dart too. F-107: a segment ref asked for
   // a 66 GB extent.
-  test('every fuzz-regress file is refused or read', () {
+  test('every fuzz-regress file is refused or read', () async {
     final dir = Directory('${Directory.current.path}/../../conformance/files/fuzz-regress');
     final files = dir.listSync().whereType<File>().toList();
     expect(files, isNotEmpty);
@@ -159,7 +159,7 @@ void main() {
     for (final f in files) {
       f.copySync(scratch);
       try {
-        exercise(scratch);
+        await exercise(scratch);
       } on CryptandException {
         // A named, typed refusal.
       }
@@ -180,7 +180,7 @@ void main() {
             }
           }
         } finally {
-          db.engine.close(flushMemtable: false);
+          await db.engine.close(flushMemtable: false);
         }
       } on CryptandException {
         // A named, typed refusal.

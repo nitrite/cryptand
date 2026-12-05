@@ -14,12 +14,12 @@ Uint8List b(List<int> v) => Uint8List.fromList(v);
 Uint8List big(int fill, [int n = 6000]) => Uint8List(n)..fillRange(0, n, fill);
 
 void main() {
-  test('F-007: the point index is charged to the page cache', () {
+  test('F-007: the point index is charged to the page cache', () async {
     final e = Engine();
     for (var i = 0; i < 1000; i++) {
-      e.put(t, CNitriteId(i), b([1]));
+      await e.put(t, CNitriteId(i), b([1]));
     }
-    e.flush();
+    await e.flush();
     final s = e.extents.values.single;
     final before = s.residentBytes;
     for (var pass = 0; pass < 2; pass++) {
@@ -41,21 +41,21 @@ void main() {
     expect(PostingsBlock.decodeRaw(want).postings.map((p) => p.docId), [5, 9]);
   });
 
-  test('F-221: a copy-on-write page carries the commit that wrote it (01 §3)', () {
+  test('F-221: a copy-on-write page carries the commit that wrote it (01 §3)', () async {
     final dir = Directory.systemTemp.createTempSync('f221');
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/a.cryptand';
     DatabaseFile.save(Database(engine: Engine()), path);
     final db = DatabaseFile.open(path);
     for (var c = 0; c < 3; c++) {
-      db.createCollection('c$c').put(CNitriteId(c + 1), CDoc({}));
-      db.engine.commit();
+      await db.createCollection('c$c').put(CNitriteId(c + 1), CDoc({}));
+      await db.engine.commit();
     }
     final size = db.engine.pageSize;
-    db.engine.close();
+    await db.engine.close();
     final r = DatabaseFile.openReadOnly(path).engine;
     final last = r.commitId;
-    r.close(flushMemtable: false);
+    await r.close(flushMemtable: false);
     final raw = File(path).readAsBytesSync();
     final seen = <int>{};
     for (var id = 2; (id + 1) * size <= raw.length; id++) {
@@ -89,46 +89,46 @@ void main() {
       expect(() => e.readBlob(ptr), throwsA(isA<CannotUnlockException>()));
     });
 
-    test('a plaintext blob in a converting file reads and is sized as plaintext', () {
+    test('a plaintext blob in a converting file reads and is sized as plaintext', () async {
       final dir = Directory.systemTemp.createTempSync('f215');
       addTearDown(() => dir.deleteSync(recursive: true));
       final path = '${dir.path}/a.cryptand';
       DatabaseFile.save(Database(engine: Engine()), path);
       final db = DatabaseFile.open(path);
       final ptr = blobAt(db.engine, [7, 8, 9]);
-      db.engine.commit();
+      await db.engine.commit();
       db.encrypt(List<int>.filled(32, 3), kdf: Keyslot.kdfRaw);
       expect(db.engine.readBlob(ptr), [7, 8, 9]);
       final room = db.engine.pageSize - PageHeader.size;
       expect(db.engine.blobPages(ByteReader(ptr).u64(), room), 1);
-      db.engine.close();
+      await db.engine.close();
     });
   });
 
-  test('F-171: an unbounded scan opens only its own tree\'s segments', () {
+  test('F-171: an unbounded scan opens only its own tree\'s segments', () async {
     final e = Engine(segmentTargetBytes: 4096);
     for (var i = 0; i < 5; i++) {
-      e.put(16, CNitriteId(i), b([1]));
+      await e.put(16, CNitriteId(i), b([1]));
     }
-    e.flush();
+    await e.flush();
     for (var s = 0; s < 10; s++) {
       for (var i = 0; i < 200; i++) {
-        e.put(17, CNitriteId(s * 1000 + i), big(s, 100));
+        await e.put(17, CNitriteId(s * 1000 + i), big(s, 100));
       }
-      e.flush();
+      await e.flush();
     }
     final before = e.cacheHits + e.cacheMisses;
     expect(e.scanTree(16).length, 5);
     expect(e.cacheHits + e.cacheMisses - before, lessThan(3));
   });
 
-  test('F-169: a bounded scan opens only segments that overlap its range', () {
+  test('F-169: a bounded scan opens only segments that overlap its range', () async {
     final e = Engine(segmentTargetBytes: 4096);
     for (var s = 0; s < 20; s++) {
       for (var i = 0; i < 200; i++) {
-        e.put(t, CNitriteId(s * 1000 + i), big(s, 100));
+        await e.put(t, CNitriteId(s * 1000 + i), big(s, 100));
       }
-      e.flush();
+      await e.flush();
     }
     final live = e.liveSegments.length;
     final before = e.cacheHits + e.cacheMisses;
@@ -142,33 +142,33 @@ void main() {
     expect(e.cacheHits + e.cacheMisses - before, lessThan(3));
   });
 
-  test('F-018: compaction does not resurrect rows hidden by a range delete', () {
+  test('F-018: compaction does not resurrect rows hidden by a range delete', () async {
     final e = Engine();
     for (var i = 0; i < 100; i++) {
-      e.put(t, CNitriteId(i), b([1]));
+      await e.put(t, CNitriteId(i), b([1]));
     }
-    e.flush();
-    e.removeRange(t, const CNitriteId(20), const CNitriteId(40));
-    e.flush();
-    e.compact();
+    await e.flush();
+    await e.removeRange(t, const CNitriteId(20), const CNitriteId(40));
+    await e.flush();
+    await e.compact();
     expect(e.get(t, const CNitriteId(25)), isNull);
     expect(e.scanTree(t).length, 80);
-    e.put(t, const CNitriteId(1000), b([2]));
-    e.flush();
-    e.compact();
+    await e.put(t, const CNitriteId(1000), b([2]));
+    await e.flush();
+    await e.compact();
     expect(e.scanTree(t).length, 81);
   });
 
-  test('F-018: a range delete reaching past its inputs still hides its rows', () {
+  test('F-018: a range delete reaching past its inputs still hides its rows', () async {
     final e = Engine();
     for (var i = 500; i < 600; i++) {
-      e.put(t, CNitriteId(i), b([1]));
+      await e.put(t, CNitriteId(i), b([1]));
     }
-    e.flush();
-    e.compact();
-    e.put(t, const CNitriteId(1), b([2]));
-    e.removeRange(t, const CNitriteId(2), const CNitriteId(10000));
-    e.flush();
+    await e.flush();
+    await e.compact();
+    await e.put(t, const CNitriteId(1), b([2]));
+    await e.removeRange(t, const CNitriteId(2), const CNitriteId(10000));
+    await e.flush();
     final l0 = e.refsAt(0);
     expect(l0.length, 1);
     final job = e.beginCompaction(l0, e.lastLevel)!;
@@ -178,63 +178,63 @@ void main() {
     expect(e.scanTree(t).length, 1);
   });
 
-  test('F-019: value-log collection does not resurrect a range-deleted row', () {
+  test('F-019: value-log collection does not resurrect a range-deleted row', () async {
     final e = Engine();
-    e.put(t + 1, const CNitriteId(1), big(7));
-    e.compact();
-    e.put(t, const CNitriteId(5), big(7));
+    await e.put(t + 1, const CNitriteId(1), big(7));
+    await e.compact();
+    await e.put(t, const CNitriteId(5), big(7));
     final s = e.snapshot();
-    e.removeRange(t, const CNitriteId(0), const CNitriteId(10));
-    e.compact();
+    await e.removeRange(t, const CNitriteId(0), const CNitriteId(10));
+    await e.compact();
     e.collectWhileOverDebt();
     expect(e.get(t, const CNitriteId(5)), isNull);
     expect(e.get(t, const CNitriteId(5), at: s), isNull);
     expect(e.scanTree(t), isEmpty);
   });
 
-  test('F-020: value-log collection keeps a value\'s expiry', () {
+  test('F-020: value-log collection keeps a value\'s expiry', () async {
     final e = Engine();
-    e.put(t + 1, const CNitriteId(1), big(7));
-    e.compact();
-    e.put(t, const CNitriteId(5), big(7), expiryMs: 1000);
+    await e.put(t + 1, const CNitriteId(1), big(7));
+    await e.compact();
+    await e.put(t, const CNitriteId(5), big(7), expiryMs: 1000);
     e.snapshot();
-    e.put(t + 1, const CNitriteId(2), big(7));
-    e.compact();
+    await e.put(t + 1, const CNitriteId(2), big(7));
+    await e.compact();
     e.collectWhileOverDebt();
     e.nowMs = 2000;
     expect(e.get(t, const CNitriteId(5)), isNull);
   });
 
   test('F-021: compaction does not resurrect a deleted version under a snapshot',
-      () {
+      () async {
     final e = Engine();
-    e.put(t, const CNitriteId(1), b([1]));
-    e.remove(t, const CNitriteId(1));
-    e.flush();
+    await e.put(t, const CNitriteId(1), b([1]));
+    await e.remove(t, const CNitriteId(1));
+    await e.flush();
     final s = e.snapshot();
-    e.put(t, const CNitriteId(1), b([2]));
-    e.flush();
-    e.compact();
+    await e.put(t, const CNitriteId(1), b([2]));
+    await e.flush();
+    await e.compact();
     expect(e.get(t, const CNitriteId(1), at: s), isNull);
     expect(e.scanTree(t, at: s), isEmpty);
     expect(e.get(t, const CNitriteId(1)), [2]);
   });
 
-  test('F-176: an encrypted page read verifies its checksum once', () {
+  test('F-176: an encrypted page read verifies its checksum once', () async {
     final dir = Directory.systemTemp.createTempSync('f176');
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/e.cryptand';
     final key = List.filled(32, 7);
-    DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw)
-      ..createCollection('c')
-      ..engine.close();
+    final created = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw)
+      ..createCollection('c');
+    await created.engine.close();
     var db = DatabaseFile.open(path, key: key);
     for (var i = 0; i < 2000; i++) {
-      db.collection('c')!.put(CInt.of(NumType.i64, i), CDoc({'a': CStr('v' * 40)}));
+      await db.collection('c')!.put(CInt.of(NumType.i64, i), CDoc({'a': CStr('v' * 40)}));
     }
-    db.engine.commit();
-    db.engine.flush();
-    db.engine.close();
+    await db.engine.commit();
+    await db.engine.flush();
+    await db.engine.close();
     db = DatabaseFile.open(path, key: key);
     final c = db.collection('c')!;
     final pages0 = db.engine.store.encryptedPages;
@@ -247,33 +247,33 @@ void main() {
     print('F-176: $pages pages, ${perPage.toStringAsFixed(2)} verifications each');
     expect(pages, greaterThan(0));
     expect(perPage, lessThan(1.5));
-    db.engine.close();
+    await db.engine.close();
   });
 
-  test('F-175: an encrypted put does not re-read the catalog, and a new index is seen', () {
+  test('F-175: an encrypted put does not re-read the catalog, and a new index is seen', () async {
     final dir = Directory.systemTemp.createTempSync('f175');
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/e.cryptand';
     final key = List.filled(32, 7);
-    DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw)
-      ..createCollection('c')
-      ..engine.close();
+    final created = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw)
+      ..createCollection('c');
+    await created.engine.close();
     final db = DatabaseFile.open(path, key: key);
     final c = db.collection('c')!;
-    c.put(CInt.of(NumType.i64, 0), CDoc({'a': CInt.of(NumType.i64, 0)}));
+    await c.put(CInt.of(NumType.i64, 0), CDoc({'a': CInt.of(NumType.i64, 0)}));
     final before = db.engine.store.encryptedPages;
     for (var i = 1; i <= 200; i++) {
-      c.put(CInt.of(NumType.i64, i), CDoc({'a': CInt.of(NumType.i64, i)}));
+      await c.put(CInt.of(NumType.i64, i), CDoc({'a': CInt.of(NumType.i64, i)}));
     }
     // Was two catalog walks per put: >= 400 page opens.
     expect(db.engine.store.encryptedPages - before, lessThan(20));
     expect(c.indexes, isEmpty);
     c.createIndex(['a']);
     expect(c.indexes, hasLength(1));
-    db.engine.close();
+    await db.engine.close();
   });
 
-  test('F-084: collected values survive commits without flush and a reopen', () {
+  test('F-084: collected values survive commits without flush and a reopen', () async {
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f084-').path}/db.cryptand';
     DatabaseFile.save(Database(engine: Engine()), path);
@@ -281,29 +281,29 @@ void main() {
     Uint8List v(int k) => big((k ~/ 40 + k) & 0xff, 5000);
     for (var g = 0; g < 3; g++) {
       for (var i = 0; i < 40; i++) {
-        e.put(t, CNitriteId(g * 40 + i), v(g * 40 + i));
+        await e.put(t, CNitriteId(g * 40 + i), v(g * 40 + i));
       }
-      e.flush();
-      e.compact();
+      await e.flush();
+      await e.compact();
     }
     // Overwrite half so collection has dead records to drop.
     final before = e.coldCollections;
     for (var k = 0; k < 120; k += 2) {
-      e.put(t, CNitriteId(k), v(k));
+      await e.put(t, CNitriteId(k), v(k));
     }
-    e.flush();
-    e.compact();
+    await e.flush();
+    await e.compact();
     expect(e.coldCollections, greaterThan(before), reason: 'nothing collected');
     for (var i = 0; i < 4; i++) {
-      e.commit();
+      await e.commit();
     }
-    e.close(flushMemtable: false);
+    await e.close(flushMemtable: false);
     e = DatabaseFile.open(path).engine;
     for (var k = 0; k < 120; k++) {
       expect(e.get(t, CNitriteId(k)), v(k), reason: 'key $k');
     }
     expect(e.verifyStructure().findings, isEmpty);
-    e.close();
+    await e.close();
   });
 
   group('conversion', () {
@@ -329,18 +329,18 @@ void main() {
       expect(db.engine.verifyStructure().findings, isEmpty, reason: phase);
     }
 
-    test('F-081: memtable-held values survive encrypt, rotate, decrypt', () {
+    test('F-081: memtable-held values survive encrypt, rotate, decrypt', () async {
       var db = fresh('f081');
       for (var i = 0; i < 100; i++) {
-        db.engine.put(t, CNitriteId(i), val(i));
+        await db.engine.put(t, CNitriteId(i), val(i));
       }
-      db.engine.commit();
+      await db.engine.commit();
       db.encrypt(key, kdf: Keyslot.kdfRaw);
       convert(db);
       for (var i = 100; i < 200; i++) {
-        db.engine.put(t, CNitriteId(i), val(i));
+        await db.engine.put(t, CNitriteId(i), val(i));
       }
-      db.engine.flush();
+      await db.engine.flush();
       check(db, 200, 'encrypted');
       db = DatabaseFile.rotateMasterKey(db, List<int>.filled(32, 5),
           kdf: Keyslot.kdfRaw);
@@ -348,21 +348,21 @@ void main() {
       db.decrypt(confirmRemoveEncryption: true);
       convert(db);
       check(db, 200, 'decrypted');
-      db.engine.close();
+      await db.engine.close();
     });
 
-    test('F-087: converts under a live snapshot', () {
+    test('F-087: converts under a live snapshot', () async {
       final db = fresh('f087');
       final e = db.engine;
       for (var i = 0; i < 300; i++) {
-        e.put(t, CNitriteId(i), val(i));
+        await e.put(t, CNitriteId(i), val(i));
       }
-      e.flush();
+      await e.flush();
       final snap = e.snapshot();
       for (var i = 0; i < 300; i += 2) {
-        e.put(t, CNitriteId(i), val(i + 300));
+        await e.put(t, CNitriteId(i), val(i + 300));
       }
-      e.commit();
+      await e.commit();
       void snapOk(String phase) {
         for (var i = 0; i < 300; i++) {
           expect(e.get(t, CNitriteId(i), at: snap), val(i), reason: '$phase: $i');
@@ -383,46 +383,46 @@ void main() {
         expect(e.get(t, CNitriteId(i)), val(i.isEven ? i + 300 : i));
       }
       e.release(snap);
-      e.close();
+      await e.close();
     });
   });
 
-  test('F-025: a scan range is half-open', () {
+  test('F-025: a scan range is half-open', () async {
     final e = Engine();
     for (var i = 0; i < 10; i++) {
-      e.put(t, CNitriteId(i), b([i]));
+      await e.put(t, CNitriteId(i), b([i]));
     }
     final r = KeyRange(encodeKey(const CNitriteId(2)), encodeKey(const CNitriteId(5)));
     expect(e.scanTree(t, range: r).length, 3);
-    e.flush();
+    await e.flush();
     expect(e.scanTree(t, range: r).length, 3);
   });
 
-  test('F-026: a scan reads the newest value-log values of the open segment', () {
+  test('F-026: a scan reads the newest value-log values of the open segment', () async {
     final e = Engine();
     for (var i = 0; i < 50; i++) {
-      e.put(t, CNitriteId(i), big(i, 5000 + i));
+      await e.put(t, CNitriteId(i), big(i, 5000 + i));
     }
     expect([for (final r in e.scanTree(t)) r.value.length],
         [for (var i = 0; i < 50; i++) 5000 + i]);
-    e.flush();
+    await e.flush();
     expect(e.scanTree(t).length, 50);
   });
 
   test('F-027/F-037: a snapshot reads its versions after collection retires their segment',
-      () {
+      () async {
     final e = Engine();
     for (var i = 0; i < 60; i++) {
-      e.put(t, CNitriteId(i), big(1));
+      await e.put(t, CNitriteId(i), big(1));
     }
-    e.compact();
+    await e.compact();
     final s = e.snapshot();
     final before = e.coldCollections;
     for (var round = 2; round < 6; round++) {
       for (var i = 0; i < 60; i++) {
-        e.put(t, CNitriteId(i), big(round));
+        await e.put(t, CNitriteId(i), big(round));
       }
-      e.compact();
+      await e.compact();
     }
     expect(e.coldCollections, greaterThan(before), reason: 'nothing collected');
     for (var i = 0; i < 60; i++) {
@@ -430,14 +430,14 @@ void main() {
       expect(e.get(t, CNitriteId(i)), big(5), reason: 'current $i');
     }
     e.release(s);
-    e.compact();
+    await e.compact();
     for (var i = 0; i < 60; i++) {
       expect(e.get(t, CNitriteId(i)), big(5));
     }
   });
 
   test('F-089/F-091/F-092: a write failing anywhere in compact+commit+close '
-      'loses no acked data and leaves the file reopenable', () {
+      'loses no acked data and leaves the file reopenable', () async {
     final dir = Directory.systemTemp.createTempSync('cryptand-f091-');
     var faults = 0;
     for (var k = 1; k < 80; k++) {
@@ -446,24 +446,24 @@ void main() {
       var e = DatabaseFile.open(path).engine;
       for (var g = 0; g < 3; g++) {
         for (var i = 0; i < 50; i++) {
-          e.put(t, CNitriteId(g * 50 + i), big(g, 300 + 200 * (i % 3)));
+          await e.put(t, CNitriteId(g * 50 + i), big(g, 300 + 200 * (i % 3)));
         }
-        e.commit();
+        await e.commit();
       }
       final hook = _FailNth(k);
       fileHook = hook;
       try {
         for (var i = 0; i < 150; i += 3) {
-          e.remove(t, CNitriteId(i));
+          await e.remove(t, CNitriteId(i));
         }
-        e.compact();
-        e.commit();
-        e.close();
+        await e.compact();
+        await e.commit();
+        await e.close();
       } on Object {
         faults++;
         fileHook = null;
         try {
-          e.close(flushMemtable: false);
+          await e.close(flushMemtable: false);
         } on Object {/* the handle goes in `finally` regardless */}
       } finally {
         fileHook = null;
@@ -480,33 +480,32 @@ void main() {
         }
       }
       expect(e.verifyStructure().findings, isEmpty, reason: 'k=$k');
-      e.close();
+      await e.close();
     }
     expect(faults, greaterThan(30), reason: 'the hook never fired');
   });
 
-  test('F-207: a flush over more trees than a head page lists splits', () {
+  test('F-207: a flush over more trees than a head page lists splits', () async {
     // 2000 trees x 12 B of tree_span[] is 24 KB of header: 04 §2.1 says split.
     final e = Engine();
     for (var t = 16; t < 2016; t++) {
-      e.put(t, CNitriteId(1), Uint8List.fromList([t & 0xFF]));
+      await e.put(t, CNitriteId(1), Uint8List.fromList([t & 0xFF]));
     }
-    e
-      ..flush()
-      ..compact();
+    await e.flush();
+    await e.compact();
     for (var t = 16; t < 2016; t++) {
       expect(e.get(t, CNitriteId(1)), [t & 0xFF], reason: 'tree $t');
     }
     expect(e.verifyStructure().findings, isEmpty);
   });
 
-  test('F-208: an expired entry is invisible on the wall clock', () {
+  test('F-208: an expired entry is invisible on the wall clock', () async {
     // `nowMs` was a test clock left at 0, so nothing ever expired.
-    final e = Engine()
-      ..put(16, CNitriteId(1), Uint8List.fromList([1]), expiryMs: 1)
-      ..put(16, CNitriteId(2), Uint8List.fromList([2]));
+    final e = Engine();
+    await e.put(16, CNitriteId(1), Uint8List.fromList([1]), expiryMs: 1);
+    await e.put(16, CNitriteId(2), Uint8List.fromList([2]));
     expect(e.get(16, CNitriteId(1)), isNull);
-    e.flush();
+    await e.flush();
     expect(e.get(16, CNitriteId(1)), isNull);
     expect(e.get(16, CNitriteId(2)), [2]);
   });
@@ -514,40 +513,39 @@ void main() {
   // F-223: `flush` dropped the catalog's held edits before writing them, so a
   // commit retried after a failed write published a catalog without the new
   // collections while this handle still served them from memory.
-  test('F-223: a failed commit keeps the catalog edits for the retry', () {
+  test('F-223: a failed commit keeps the catalog edits for the retry', () async {
     final dir = Directory.systemTemp.createTempSync('f223');
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/a.cryptand';
     DatabaseFile.save(Database(engine: Engine()), path);
     var db = DatabaseFile.open(path);
     var made = 0;
-    void make(int n) {
+    Future<void> make(int n) async {
       for (var i = 0; i < n; i++) {
         made++;
-        db.createCollection('c$made').put(CNitriteId(made), CDoc({}));
+        await db.createCollection('c$made').put(CNitriteId(made), CDoc({}));
       }
     }
 
-    make(300);
-    db.engine.commit();
+    await make(300);
+    await db.engine.commit();
     for (var at = 1; at <= 8; at++) {
-      make(2);
+      await make(2);
       fileHook = _FailNth(at);
       try {
         expect(db.engine.commit, throwsA(anything), reason: 'write $at');
       } finally {
         fileHook = null;
       }
-      db.engine
-        ..commit()
-        ..close();
+      await db.engine.commit();
+      await db.engine.close();
       db = DatabaseFile.open(path);
       expect(db.catalog.collections.length, made, reason: 'ENOSPC at write $at');
     }
-    db.engine.close();
+    await db.engine.close();
   });
 
-  test('F-211: collection creates do not re-read the pages they wrote', () {
+  test('F-211: collection creates do not re-read the pages they wrote', () async {
     final dir = Directory.systemTemp.createTempSync('f211');
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/a.cryptand';
@@ -556,30 +554,30 @@ void main() {
     int reads() => db.catalog.tree.nodeReads + db.catalog.byId.nodeReads + db.attributes.tree.nodeReads;
     final before = reads();
     for (var i = 0; i < 2000; i++) {
-      db.createCollection('c$i').put(CNitriteId(i + 1), CDoc({}));
+      await db.createCollection('c$i').put(CNitriteId(i + 1), CDoc({}));
     }
     // 23 465 before the node cache.
     expect(reads() - before, lessThan(2000));
-    db.engine.close();
+    await db.engine.close();
   });
 
-  test('F-210: creating collections does not re-decode the catalog per put', () {
+  test('F-210: creating collections does not re-decode the catalog per put', () async {
     final db = Database(engine: Engine());
     for (var i = 0; i < 200; i++) {
-      db.createCollection('c$i').put(CNitriteId(i + 1), CDoc({}));
+      await db.createCollection('c$i').put(CNitriteId(i + 1), CDoc({}));
     }
     expect(db.catalog.allBuilds, lessThan(10));
   });
 
-  test('F-209: values that pack three to a run read inside the debt bound', () {
+  test('F-209: values that pack three to a run read inside the debt bound', () async {
     // Scaled bigdoc: 256 KiB values frame to just over a quarter of a 1 MiB
     // run, so the fewest runs hold three each.
     final e = Engine(vlogSegmentBytes: 1 << 20);
     for (var i = 0; i < 64; i++) {
-      e.put(16, CNitriteId(i), Uint8List(256 << 10)..fillRange(0, 256 << 10, i));
-      e.commit();
+      await e.put(16, CNitriteId(i), Uint8List(256 << 10)..fillRange(0, 256 << 10, i));
+      await e.commit();
     }
-    e.compact();
+    await e.compact();
     // 20.3 % when ideal_runs divided by vlog_segment_bytes.
     expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct));
   });

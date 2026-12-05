@@ -40,40 +40,40 @@ void main() {
     }
   });
 
-  test('F-053: a lookup does not stop at an older version in a newer run', () {
+  test('F-053: a lookup does not stop at an older version in a newer run', () async {
     // L1 is tiered: its groups hold runs of any age, so the run with the
     // higher segment id can carry the *older* version of a key. Three groups,
     // so two runs do not yet make L1 due (§3.1, F-161).
     final e = Engine(levels: const LevelPolicy(tierWidth: 6, overlapBound: 3));
-    void l0ToL1([List<SegmentRef> extra = const []]) {
-      e.flush();
+    Future<void> l0ToL1([List<SegmentRef> extra = const []]) async {
+      await e.flush();
       final job = e.beginCompaction([...e.refsAt(0), ...extra], 1)!;
       while (!e.stepCompaction(job)) {}
       e.finishCompaction(job);
     }
 
     final k = CBytes(Uint8List.fromList([1]));
-    e.put(1, k, Uint8List.fromList([1]));
-    l0ToL1(); // K=v1 in a group of L1
+    await e.put(1, k, Uint8List.fromList([1]));
+    await l0ToL1(); // K=v1 in a group of L1
     final old = e.refsAt(1).single;
-    e.put(1, k, Uint8List.fromList([2]));
-    l0ToL1(); // K=v2 in a second group
-    e.put(1, CBytes(Uint8List.fromList([9])), Uint8List.fromList([9]));
-    l0ToL1([old]); // a newer run built from the old one: K=v1 again
+    await e.put(1, k, Uint8List.fromList([2]));
+    await l0ToL1(); // K=v2 in a second group
+    await e.put(1, CBytes(Uint8List.fromList([9])), Uint8List.fromList([9]));
+    await l0ToL1([old]); // a newer run built from the old one: K=v1 again
     expect(e.refsAt(1).length, 2);
     expect(e.get(1, k), [2]);
   });
 
-  test('F-193: flush writes one version per key above visibleSeq', () {
+  test('F-193: flush writes one version per key above visibleSeq', () async {
     final e = Engine();
     final k = CBytes(Uint8List.fromList([1]));
-    e.put(1, k, Uint8List.fromList([1]));
-    e.flush();
+    await e.put(1, k, Uint8List.fromList([1]));
+    await e.flush();
     final s = e.snapshot(); // sees v1 only
     for (var v = 2; v <= 5; v++) {
-      e.put(1, k, Uint8List.fromList([v]));
+      await e.put(1, k, Uint8List.fromList([v]));
     }
-    e.flush();
+    await e.flush();
     expect(e.refsAt(0).map((r) => r.entries), [1, 1]);
     expect(e.get(1, k), [5]);
     expect(e.get(1, k, at: s), [1]);
@@ -156,12 +156,12 @@ void main() {
     late NameDict dict;
     setUp(() => dict = benchDict());
 
-    test('put then get round-trips through the value log', () {
+    test('put then get round-trips through the value log', () async {
       final e = Engine(memtableEntries: 100);
       for (var i = 0; i < 500; i++) {
-        e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
+        await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
       }
-      e.compact();
+      await e.compact();
       for (final i in [0, 1, 250, 499]) {
         final got = e.get(17, CNitriteId(snowflakeId(i)));
         expect(got, docBytes(dict, i), reason: 'doc $i');
@@ -169,38 +169,38 @@ void main() {
       expect(e.get(17, const CNitriteId(-1)), isNull);
     });
 
-    test('a later write wins, whichever segment it landed in', () {
+    test('a later write wins, whichever segment it landed in', () async {
       // spec/04-segments.md section 4: resolve by the winning entry's own seq,
       // never by segment order.
       final e = Engine(memtableEntries: 10);
       final k = CNitriteId(snowflakeId(1));
-      e.put(17, k, docBytes(dict, 1));
-      e.flush();
-      e.put(17, k, docBytes(dict, 2));
-      e.flush();
+      await e.put(17, k, docBytes(dict, 1));
+      await e.flush();
+      await e.put(17, k, docBytes(dict, 2));
+      await e.flush();
       expect(e.get(17, k), docBytes(dict, 2));
-      e.compact();
+      await e.compact();
       expect(e.get(17, k), docBytes(dict, 2));
     });
 
-    test('a scan returns each key once, at its newest version', () {
+    test('a scan returns each key once, at its newest version', () async {
       final e = Engine(memtableEntries: 200);
       for (var round = 0; round < 3; round++) {
         for (var i = 0; i < 300; i++) {
-          e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i + round));
+          await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i + round));
         }
       }
-      e.compact();
+      await e.compact();
       final r = e.scanDocuments();
       expect(r.rows, 300);
     });
 
-    test('values below vlog_min stay inline', () {
+    test('values below vlog_min stay inline', () async {
       final e = Engine(vlogMin: 1024, memtableEntries: 100);
       for (var i = 0; i < 200; i++) {
-        e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
+        await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
       }
-      e.compact();
+      await e.compact();
       expect(e.vlog.segments, isEmpty,
           reason: 'a 388 B document is below a 1024 B threshold');
       final r = e.scanDocuments();
@@ -219,8 +219,8 @@ void main() {
     const docs = 4000;
     const rounds = 10;
 
-    ({ScanResult fresh, ScanResult aged, Engine engine}) age(
-        LocalityPolicy policy) {
+    Future<({ScanResult fresh, ScanResult aged, Engine engine})> age(
+        LocalityPolicy policy) async {
       final dict = benchDict();
       // `vlogMin` below the 388-byte document **on purpose**. This test is
       // about value-log locality — promotion, readahead, `locality_debt` — and
@@ -234,45 +234,45 @@ void main() {
       final e = Engine(
           memtableEntries: 1000, policy: policy, cachePages: 64, vlogMin: 256);
       for (var i = 0; i < docs; i++) {
-        e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
+        await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
       }
-      e.compact();
+      await e.compact();
       final fresh = e.scanDocuments();
       final rng = Lcg(0x5EED);
       for (var r = 0; r < rounds; r++) {
         for (var i = 0; i < docs; i++) {
           final t = rng.below(docs);
-          e.put(17, CNitriteId(snowflakeId(t)), docBytes(dict, t));
+          await e.put(17, CNitriteId(snowflakeId(t)), docBytes(dict, t));
         }
-        e.compact();
+        await e.compact();
       }
       return (fresh: fresh, aged: e.scanDocuments(), engine: e);
     }
 
-    test('an aged scan costs no more than 1.5x a fresh one', () {
-      final r = age(const LocalityPolicy());
+    test('an aged scan costs no more than 1.5x a fresh one', () async {
+      final r = await age(const LocalityPolicy());
       final ratio = r.aged.totalPageReads / r.fresh.totalPageReads;
       printOnFailure('fresh ${r.fresh}\naged  ${r.aged}\nratio $ratio');
       expect(r.aged.rows, docs);
       expect(ratio, lessThanOrEqualTo(1.5));
     });
 
-    test('value_reads_per_scanned_row stays below 0.3', () {
-      final r = age(const LocalityPolicy());
+    test('value_reads_per_scanned_row stays below 0.3', () async {
+      final r = await age(const LocalityPolicy());
       printOnFailure('${r.aged}');
       expect(r.aged.valueReadsPerScannedRow, lessThan(0.3));
     });
 
-    test('locality_debt ends inside its bound', () {
+    test('locality_debt ends inside its bound', () async {
       // The bound the other two numbers follow from, section 6.9.
-      final r = age(const LocalityPolicy());
+      final r = await age(const LocalityPolicy());
       expect(r.engine.vlog.localityDebt * 100,
           lessThanOrEqualTo(r.engine.localityDebtPct.toDouble()),
           reason: 'debt ${r.engine.vlog.localityDebt}');
     });
 
     test('with the mechanisms off it degrades, which is what makes the test '
-        'meaningful', () {
+        'meaningful', () async {
       // The two bounds have two different mechanisms under them, and the
       // control for each has to be the one it depends on.
       //
@@ -287,7 +287,7 @@ void main() {
       // dereference is its own I/O — informative about v/row, useless as a
       // control for the ratio. Measuring both against `none` used to hide
       // that behind one number.
-      final noPromotion = age(const LocalityPolicy(clusteredPromotion: false));
+      final noPromotion = await age(const LocalityPolicy(clusteredPromotion: false));
       final ratio =
           noPromotion.aged.totalPageReads / noPromotion.fresh.totalPageReads;
       printOnFailure('${noPromotion.aged}  ratio $ratio');
@@ -295,13 +295,13 @@ void main() {
           reason: 'a test that passes with promotion disabled is not testing '
               'promotion');
 
-      final off = age(LocalityPolicy.none);
+      final off = await age(LocalityPolicy.none);
       printOnFailure('${off.aged}');
       expect(off.aged.valueReadsPerScannedRow, greaterThan(0.5),
           reason: 'without readahead every dereference is its own I/O');
     });
 
-    test('collection is what merges the generations, not promotion alone', () {
+    test('collection is what merges the generations, not promotion alone', () async {
       // The finding this test exists to pin: promotion clusters each
       // generation into its own run; without collection they accumulate.
       final dict = benchDict();
@@ -313,17 +313,17 @@ void main() {
         vlogMin: 256, // separated on purpose — see the note in `age`
       );
       for (var i = 0; i < docs; i++) {
-        e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
+        await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
       }
-      e.compact();
+      await e.compact();
       final fresh = e.scanDocuments();
       final rng = Lcg(0x5EED);
       for (var r = 0; r < rounds; r++) {
         for (var i = 0; i < docs; i++) {
           final t = rng.below(docs);
-          e.put(17, CNitriteId(snowflakeId(t)), docBytes(dict, t));
+          await e.put(17, CNitriteId(snowflakeId(t)), docBytes(dict, t));
         }
-        e.compact();
+        await e.compact();
       }
       final aged = e.scanDocuments();
       printOnFailure('$aged');
@@ -346,7 +346,7 @@ void main() {
     /// Ascending inserts would not: each memtable flush would cover a disjoint
     /// key range, manifest pruning alone would leave one candidate, and the
     /// bound would hold for a reason that has nothing to do with the design.
-    Engine aged({LevelPolicy levels = LevelPolicy.desktop, bool early = true}) {
+    Future<Engine> aged({LevelPolicy levels = LevelPolicy.desktop, bool early = true}) async {
       final dict = benchDict();
       final e = Engine(
           memtableEntries: 1000,
@@ -355,14 +355,14 @@ void main() {
           earlyExit: early);
       final order = [for (var i = 0; i < 20000; i++) i]..shuffle(Random(7));
       for (final i in order) {
-        e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
+        await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
       }
       final rw = Random(11);
       for (var i = 0; i < 10000; i++) {
         final k = rw.nextInt(20000);
-        e.put(17, CNitriteId(snowflakeId(k)), docBytes(dict, k));
+        await e.put(17, CNitriteId(snowflakeId(k)), docBytes(dict, k));
       }
-      e.flush();
+      await e.flush();
       // Settle the level policy: since stepwise compaction (section 5.2) a
       // flush only does a bounded amount of it, so the shape this test is
       // about has to be asked for explicitly.
@@ -397,25 +397,25 @@ void main() {
       expect(SmallHistogram().percentile(0.5), 0);
     });
 
-    test('segments_probed_per_lookup p99 <= 2 and p99.9 <= 3', () {
-      final s = probe(aged());
+    test('segments_probed_per_lookup p99 <= 2 and p99.9 <= 3', () async {
+      final s = probe(await aged());
       expect(s.percentile(0.99), lessThanOrEqualTo(2));
       expect(s.percentile(0.999), lessThanOrEqualTo(3));
     });
 
-    test('every candidate stays inside the section 4.1 bound', () {
-      final e = aged();
+    test('every candidate stays inside the section 4.1 bound', () async {
+      final e = await aged();
       final s = probe(e);
       expect(s.max, lessThanOrEqualTo(e.levels.candidateBound));
     });
 
-    test('the reads are still correct without the early exit', () {
+    test('the reads are still correct without the early exit', () async {
       // The early exit is an optimization resting on level discipline; if it
       // ever disagreed with the conservative rule of section 4, it would be
       // returning stale versions and no bound would matter.
       final dict = benchDict();
-      final fast = aged();
-      final slow = aged(early: false);
+      final fast = await aged();
+      final slow = await aged(early: false);
       final rnd = Random(99);
       for (var i = 0; i < 500; i++) {
         final k = CNitriteId(snowflakeId(rnd.nextInt(20000)));
@@ -425,8 +425,8 @@ void main() {
           docBytes(dict, 7));
     });
 
-    test('F-166: a block probe answers as the decoded filter does', () {
-      final e = aged();
+    test('F-166: a block probe answers as the decoded filter does', () async {
+      final e = await aged();
       e.get(17, CNitriteId(snowflakeId(7)));
       var multiPage = false;
       for (final seg in e.extents.values) {
@@ -442,8 +442,8 @@ void main() {
           reason: 'no filter spans pages, so the straddle path went untested');
     });
 
-    test('a segment holds a filter, and it prunes', () {
-      final e = aged();
+    test('a segment holds a filter, and it prunes', () async {
+      final e = await aged();
       // F-158: compaction outputs are not cached; a read loads one.
       e.get(17, CNitriteId(snowflakeId(7)));
       final seg = e.extents.values.first;
@@ -457,17 +457,17 @@ void main() {
       expect(e.segmentsProbed.max, 0);
     });
 
-    test('an unflushed write is visible to get', () {
+    test('an unflushed write is visible to get', () async {
       // The memtable is part of the read path: spec/10-transactions.md
       // section 2 step 5 publishes into it, and a reader at visible_seq sees
       // it. Phase 2's get consulted only segments.
       final dict = benchDict();
       final e = Engine(memtableEntries: 1000);
-      e.put(17, CNitriteId(snowflakeId(1)), docBytes(dict, 1));
+      await e.put(17, CNitriteId(snowflakeId(1)), docBytes(dict, 1));
       expect(e.get(17, CNitriteId(snowflakeId(1))), docBytes(dict, 1));
     });
 
-    test('the point index answers exactly what the descent does', () {
+    test('the point index answers exactly what the descent does', () async {
       // `Segment.pointLookup` is only built after a segment has served one
       // lookup per 32 entries, so no small test ever reaches it. This one
       // reads every key several times over segments holding superseded
@@ -480,25 +480,25 @@ void main() {
       Uint8List val(String s) => Uint8List.fromList(s.codeUnits);
       CValue key(int i) => CNitriteId(i);
       for (var i = 0; i < n; i++) {
-        e.put(17, key(i), val('a$i'));
+        await e.put(17, key(i), val('a$i'));
       }
       // A flush is what advances `visible_seq`, so it has to precede the
       // snapshot that pins these versions.
-      e.flush();
+      await e.flush();
       final snap = e.snapshot();
       for (var i = 0; i < n; i += 2) {
-        e.put(17, key(i), val('b$i'));
+        await e.put(17, key(i), val('b$i'));
       }
       for (var i = 0; i < n; i += 7) {
-        e.remove(17, key(i));
+        await e.remove(17, key(i));
       }
-      e.removeRange(17, key(100), key(120));
-      e.flush();
+      await e.removeRange(17, key(100), key(120));
+      await e.flush();
       for (var i = 500; i < 600; i++) {
-        e.put(17, key(i), val('c$i'));
+        await e.put(17, key(i), val('c$i'));
       }
-      e.flush();
-      e.compact();
+      await e.flush();
+      await e.compact();
 
       String? now(int i) {
         if (i >= 500 && i < 600) return 'c$i';
@@ -524,15 +524,15 @@ void main() {
       expect(() => e.getView(17, key(1))![0] = 0, throwsUnsupportedError);
     });
 
-    test('remove writes a tombstone that hides the value', () {
+    test('remove writes a tombstone that hides the value', () async {
       final dict = benchDict();
       final e = Engine(memtableEntries: 10);
-      e.put(17, CNitriteId(snowflakeId(1)), docBytes(dict, 1));
-      e.flush();
-      e.remove(17, CNitriteId(snowflakeId(1)));
-      e.flush();
+      await e.put(17, CNitriteId(snowflakeId(1)), docBytes(dict, 1));
+      await e.flush();
+      await e.remove(17, CNitriteId(snowflakeId(1)));
+      await e.flush();
       expect(e.get(17, CNitriteId(snowflakeId(1))), isNull);
-      e.compact();
+      await e.compact();
       expect(e.get(17, CNitriteId(snowflakeId(1))), isNull);
       expect(e.scanDocuments().rows, 0);
     });

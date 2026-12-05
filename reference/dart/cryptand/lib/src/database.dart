@@ -267,7 +267,7 @@ final class Collection {
       ix.put((id as CNitriteId).id, doc, null);
     }
     db._register(db.spatialIndexes[indexName] = ix);
-    _e.commit();
+    _e.commitSync();
     return ix;
   }
 
@@ -318,7 +318,7 @@ final class Collection {
       ix.put((id as CNitriteId).id, doc);
     }
     db._register(db.vectorIndexes[indexName] = ix);
-    _e.commit();
+    _e.commitSync();
     return ix;
   }
 
@@ -335,7 +335,7 @@ final class Collection {
 
   /// Inserts or replaces one document, maintaining every index in the same
   /// batch (§8).
-  void put(CValue id, CDoc doc) {
+  Future<void> put(CValue id, CDoc doc) async {
     final existing = get(id);
     if (id is CNitriteId) _maintain(id, doc, existing);
     for (final (tree, idx) in indexes) {
@@ -357,11 +357,11 @@ final class Collection {
       final positions = optionalField<CBool>(post.params, 'positions', 'text index params')?.value ?? true;
       _indexDocumentText(post, a, fields, doc, id, positions);
     }
-    _e.put(treeId, id, encodeValue(doc));
+    _e.putSync(treeId, id, encodeValue(doc));
     _e.publishIfDue();
   }
 
-  void remove(CValue id) {
+  Future<void> remove(CValue id) async {
     final existing = get(id);
     if (existing == null) return;
     if (id is CNitriteId) _maintain(id, null, existing);
@@ -371,7 +371,7 @@ final class Collection {
     for (final (post, fields) in _textIndexes) {
       _unindexDocumentText(post, _analyzerOf(post), fields, existing, id);
     }
-    _e.remove(treeId, id);
+    _e.removeSync(treeId, id);
     _e.publishIfDue();
   }
 
@@ -661,11 +661,11 @@ final class Collection {
   void _rewriteBlock(TreeDescriptor postings, int termId, int? oldFirst,
       List<Posting> block, bool positions) {
     if (oldFirst != null) {
-      _e.remove(postings.treeId,
+      _e.removeSync(postings.treeId,
           decodeKey(PostingsBlock.keyFor(termId, oldFirst)));
     }
     for (final b in PostingsBlock.split(block, hasPositions: positions)) {
-      _e.put(postings.treeId,
+      _e.putSync(postings.treeId,
           decodeKey(PostingsBlock.keyFor(termId, b.firstDoc)), b.encode());
     }
   }
@@ -701,14 +701,14 @@ final class Collection {
       return max + 1;
     });
     _nextTermId[revId] = next + 1;
-    _e.put(revId, CInt.of(NumType.u32, next), encodeValue(CStr(term)));
-    _e.put(dictId, CStr(term), TermEntry(next, 0, 0).encode());
+    _e.putSync(revId, CInt.of(NumType.u32, next), encodeValue(CStr(term)));
+    _e.putSync(dictId, CStr(term), TermEntry(next, 0, 0).encode());
     return next;
   }
 
   void _adjustTermStats(int dictId, String term, int dDf, int dTtf) {
     final e = TermEntry.decode(_e.get(dictId, CStr(term))!);
-    _e.put(dictId, CStr(term),
+    _e.putSync(dictId, CStr(term),
         TermEntry(e.id, e.df + dDf, e.ttf + dTtf).encode());
   }
 
@@ -812,9 +812,9 @@ final class Collection {
     for (final key in indexKeysFor(idx, doc, id)) {
       final k = decodeKey(key);
       if (remove) {
-        _e.remove(indexTree, k);
+        _e.removeSync(indexTree, k);
       } else {
-        _e.putEmpty(indexTree, k);
+        _e.putEmptySync(indexTree, k);
       }
     }
   }

@@ -367,13 +367,13 @@ void main() {
 /// F-076: the value-log head says whether its records are encrypted (byte 39
 /// of the head, 04 §6.2); Rust trusts it (F-073).
 void _f076() {
-  test('value-log head byte 39 says whether the segment is encrypted', () {
+  test('value-log head byte 39 says whether the segment is encrypted', () async {
     for (final enc in [false, true]) {
       final dir = Directory.systemTemp.createTempSync('f076-');
       final path = '${dir.path}/db.cryptand';
       final key = Uint8List(32)..fillRange(0, 32, 9);
       if (enc) {
-        DatabaseFile.create(path, credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw)
+        await DatabaseFile.create(path, credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw)
             .engine
             .close();
       } else {
@@ -381,12 +381,12 @@ void _f076() {
       }
       final db = DatabaseFile.open(path, key: enc ? key : null);
       final e = db.engine;
-      e.put(TreeId.firstUserTree, CBytes(Uint8List(4)), Uint8List(8192));
-      e.commit();
+      await e.put(TreeId.firstUserTree, CBytes(Uint8List(4)), Uint8List(8192));
+      await e.commit();
       final seg = e.vlog.segments.values.single;
       final head = e.store.readClear(seg.startPage);
       expect(head[PageHeader.size + 39], enc ? 1 : 0, reason: 'encrypted=$enc');
-      e.close();
+      await e.close();
       dir.deleteSync(recursive: true);
     }
   });
@@ -396,18 +396,18 @@ void _f076() {
 /// (04 §2.1, 14 §5.5); Dart wrote 0 on all of them, so the replay check
 /// compared 0 with 0.
 void _f188() {
-  test('every page of an encrypted segment carries its head commit', () {
+  test('every page of an encrypted segment carries its head commit', () async {
     final dir = Directory.systemTemp.createTempSync('f188-');
     final path = '${dir.path}/db.cryptand';
     final key = Uint8List(32)..fillRange(0, 32, 7);
-    DatabaseFile.create(path, credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw).engine.close();
+    await DatabaseFile.create(path, credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw).engine.close();
     final e = DatabaseFile.open(path, key: key).engine;
     for (var i = 0; i < 2000; i++) {
-      e.put(TreeId.firstUserTree, CInt.of(NumType.i64, i), Uint8List.fromList('v-$i'.codeUnits));
+      await e.put(TreeId.firstUserTree, CInt.of(NumType.i64, i), Uint8List.fromList('v-$i'.codeUnits));
     }
-    e.commit();
+    await e.commit();
     final refs = [for (var l = 0; l <= e.lastLevel; l++) ...e.refsAt(l)];
-    e.close();
+    await e.close();
     final f = File(path).readAsBytesSync();
     final ps = 1 << f[14];
     int commit(int p) => ByteData.sublistView(f, p * ps + 16, p * ps + 24).getUint64(0, Endian.little);

@@ -27,6 +27,7 @@ import 'container.dart';
 import 'cow.dart';
 import 'cve.dart';
 import 'database.dart';
+import 'engine.dart' show EngineSync;
 import 'errors.dart';
 import 'index.dart';
 import 'rtree.dart' show MinHeap;
@@ -586,8 +587,8 @@ final class VectorIndex {
     _map(slot, docId);
     _link(slot, v);
     db.engine
-      ..put(slotToDocTree, CInt.of(NumType.u64, slot), encodeValue(CNitriteId(docId)))
-      ..put(docToSlotTree, CNitriteId(docId), encodeValue(CInt.of(NumType.u64, slot)));
+      ..putSync(slotToDocTree, CInt.of(NumType.u64, slot), encodeValue(CNitriteId(docId)))
+      ..putSync(docToSlotTree, CNitriteId(docId), encodeValue(CInt.of(NumType.u64, slot)));
   }
 
   /// §6: both mappings go; the slot stays in the graph and a search skips
@@ -600,8 +601,8 @@ final class VectorIndex {
       size--;
     }
     db.engine
-      ..remove(slotToDocTree, CInt.of(NumType.u64, slot))
-      ..remove(docToSlotTree, CNitriteId(docId));
+      ..removeSync(slotToDocTree, CInt.of(NumType.u64, slot))
+      ..removeSync(docToSlotTree, CNitriteId(docId));
   }
 
   void _growTo(int slot) {

@@ -22,7 +22,7 @@ final class Reader {
   static Future<Reader> spawn(String db) async {
     final p = await Process.start(Platform.resolvedExecutable,
         ['run', 'tool/multiproc_child.dart', 'reader', db]);
-    p.stderr.drain<void>();
+    unawaited(p.stderr.drain<void>());
     return Reader._(p);
   }
 
@@ -62,48 +62,46 @@ void main() {
 
   test('a pinned reader process scans its snapshot while the writer reclaims', () async {
     final path = db('pin');
-    final e = child.populated(path);
+    final e = await child.populated(path);
     final pinned = e.commitId;
     final r = await Reader.spawn(path);
     try {
       final mode = await r.line('mode=');
       expect(mode, startsWith('mode=slotted'));
       expect(mode, endsWith('commit=$pinned'));
-      child.churn(e);
+      await child.churn(e);
       expect(e.minRetainedCommit, lessThan(pinned), reason: 'the live slot must hold the floor');
       r.go();
       expect(await r.line('rows='), 'rows=${child.rows} bad=0');
     } finally {
       r.kill();
-      e.close();
+      await e.close();
     }
   }, timeout: const Timeout(Duration(minutes: 3)));
 
   test("a killed reader's slot is reclaimed after three heartbeats", () async {
     final path = db('kill');
-    final e = child.populated(path);
+    final e = await child.populated(path);
     final pinned = e.commitId;
     final r = await Reader.spawn(path);
     expect(await r.line('mode='), startsWith('mode=slotted'));
     r.kill();
     await r.p.exitCode;
-    e
-      ..put(child.tree, CNitriteId(0), child.doc(9))
-      ..commit();
+    await e.put(child.tree, CNitriteId(0), child.doc(9));
+    await e.commit();
     expect(e.minRetainedCommit, lessThan(pinned), reason: 'a fresh dead slot still pins');
     await Future<void>.delayed(
         const Duration(milliseconds: staleMultiplier * defaultReaderHeartbeatMs + 500));
-    e
-      ..put(child.tree, CNitriteId(0), child.doc(8))
-      ..commit();
+    await e.put(child.tree, CNitriteId(0), child.doc(8));
+    await e.commit();
     expect(e.minRetainedCommit, greaterThanOrEqualTo(pinned));
     expect(live(path), 0);
-    e.close();
+    await e.close();
   }, timeout: const Timeout(Duration(minutes: 2)));
 
   test('racing reader processes claim distinct slots', () async {
     final path = db('race');
-    final e = child.populated(path);
+    final e = await child.populated(path);
     final readers = await Future.wait([for (var i = 0; i < 8; i++) Reader.spawn(path)]);
     try {
       final idx = <String>{
@@ -114,25 +112,24 @@ void main() {
       for (final r in readers) {
         r.kill();
       }
-      e.close();
+      await e.close();
     }
   }, timeout: const Timeout(Duration(minutes: 2)));
 
-  test('two readers in one process keep their own slots', () {
+  test('two readers in one process keep their own slots', () async {
     final path = db('same');
-    final e = child.populated(path);
+    final e = await child.populated(path);
     final a = DatabaseFile.openReadOnly(path).engine;
-    e
-      ..put(child.tree, CNitriteId(0), child.doc(9))
-      ..commit();
+    await e.put(child.tree, CNitriteId(0), child.doc(9));
+    await e.commit();
     final b = DatabaseFile.openReadOnly(path).engine;
     expect(live(path), 2);
-    a.close(flushMemtable: false);
+    await a.close(flushMemtable: false);
     expect(live(path), 1);
     expect(b.multiproc!.slot!.commitId, e.commitId);
-    b.close(flushMemtable: false);
+    await b.close(flushMemtable: false);
     expect(live(path), 0);
-    e.close();
+    await e.close();
     final s = Sidecar.openReader(path, defaultReaderHeartbeatMs, (_) {})!;
     expect(s.writerPid, 0, reason: 'closed: no live writer');
     s.close();
@@ -141,15 +138,15 @@ void main() {
   // F-220: pages reused under a reader fail its read, not hang it or end it
   // short. The slot is released behind the reader's back while the writer
   // churns, then restored, so neither rule 3 nor rule 4 sees anything.
-  test('F-220: a read of reused pages fails loudly', () {
+  test('F-220: a read of reused pages fails loudly', () async {
     final path = db('f220');
-    final e = child.populated(path);
+    final e = await child.populated(path);
     final pinned = e.commitId;
     final v = DatabaseFile.openReadOnly(path).engine;
     final slot = v.multiproc!.slot!;
     final sc = Sidecar.openReader(path, defaultReaderHeartbeatMs, (_) {})!;
     sc.release(slot);
-    child.churn(e);
+    await child.churn(e);
     expect(e.minRetainedCommit, greaterThan(pinned));
     expect(sc.claim(pinned, DateTime.now().millisecondsSinceEpoch)!.index, slot.index);
     expect(
@@ -157,8 +154,8 @@ void main() {
         throwsA(isA<CorruptionException>().having(
             (x) => x.toString(), 'message', contains('reclaimed under'))));
     sc.close();
-    v.close(flushMemtable: false);
-    e.close();
+    await v.close(flushMemtable: false);
+    await e.close();
   });
 
   // F-222: the writer keeps the claim lock from its read of the slots until
@@ -167,7 +164,7 @@ void main() {
   // reused the reader's pages.
   test('F-222: no claim lands while the writer holds its floor', () async {
     final path = db('f222');
-    final e = child.populated(path);
+    final e = await child.populated(path);
     final sw = Stopwatch()..start();
     final warm = await Reader.spawn(path);
     await warm.line('mode=slotted');
@@ -192,7 +189,7 @@ void main() {
         ..close();
       warm.kill();
       r.kill();
-      e.close();
+      await e.close();
     }
   }, timeout: const Timeout(Duration(minutes: 2)));
 
@@ -201,71 +198,70 @@ void main() {
   // the writer's next commit and the writer read as "no live writer".
   test('idle handles keep beating', () async {
     final path = db('idle');
-    final e = child.populated(path);
+    final e = await child.populated(path);
     final r = DatabaseFile.openReadOnly(path).engine;
     await Future<void>.delayed(
         const Duration(milliseconds: staleMultiplier * defaultReaderHeartbeatMs + 500));
     expect(r.multiproc!.writerAlive, isTrue, reason: 'rule 5: an idle writer is still live');
-    e
-      ..put(child.tree, CNitriteId(0), child.doc(9))
-      ..commit();
+    await e.put(child.tree, CNitriteId(0), child.doc(9));
+    await e.commit();
     expect(live(path), 1, reason: 'rule 1: an idle reader still holds its slot');
     expect(r.get(child.tree, CNitriteId(1)), isNotNull);
-    r.close(flushMemtable: false);
-    e.close();
+    await r.close(flushMemtable: false);
+    await e.close();
   }, timeout: const Timeout(Duration(minutes: 1)));
 
   // The beat must not keep a process alive: a handle never closed would hang it.
   test('a reader never closed does not hold its process open', () async {
     final path = db('leak');
-    child.populated(path).close();
+    await (await child.populated(path)).close();
     final p = await Process.start(Platform.resolvedExecutable,
         ['run', 'tool/multiproc_child.dart', 'leak', path]);
-    p.stderr.drain<void>();
+    unawaited(p.stderr.drain<void>());
     final out = await p.stdout.transform(utf8.decoder).join();
     expect(await p.exitCode.timeout(const Duration(seconds: 60)), 0);
     expect(out, contains('beats=true'));
   }, timeout: const Timeout(Duration(minutes: 2)));
 
-  test('a full sidecar opens volatile, says why, and revalidates', () {
+  test('a full sidecar opens volatile, says why, and revalidates', () async {
     final path = db('full');
-    final e = child.populated(path);
+    final e = await child.populated(path);
     final held = [for (var i = 0; i < 64; i++) DatabaseFile.openReadOnly(path).engine];
     final v = DatabaseFile.openReadOnly(path).engine;
     expect(v.multiproc!.volatileReason, VolatileReason.sidecarFull);
     expect(v.get(child.tree, CNitriteId(1)), isNotNull);
     for (final h in held) {
-      h.close(flushMemtable: false);
+      await h.close(flushMemtable: false);
     }
-    child.churn(e);
+    await child.churn(e);
     expect(() => v.get(child.tree, CNitriteId(1)), throwsA(isA<LockedException>()));
-    v.close(flushMemtable: false);
-    e.close();
+    await v.close(flushMemtable: false);
+    await e.close();
   });
 
-  test('a read-only sidecar opens volatile and says why', () {
+  test('a read-only sidecar opens volatile and says why', () async {
     final path = db('ro');
-    child.populated(path).close();
+    await (await child.populated(path)).close();
     Process.runSync('chmod', ['0400', sidecarPath(path)]);
     final r = DatabaseFile.openReadOnly(path).engine;
     expect(r.multiproc!.volatileReason, VolatileReason.sidecarReadOnly);
     expect(r.multiproc!.writerAlive, isFalse);
-    r.close(flushMemtable: false);
+    await r.close(flushMemtable: false);
   }, testOn: '!windows');
 
-  test('a reader with no sidecar creates one with no writer', () {
+  test('a reader with no sidecar creates one with no writer', () async {
     final path = db('none');
-    child.populated(path).close();
+    await (await child.populated(path)).close();
     File(sidecarPath(path)).deleteSync();
     final r = DatabaseFile.openReadOnly(path).engine;
     expect(r.multiproc!.slot, isNotNull);
     expect(r.multiproc!.writerAlive, isFalse);
-    r.close(flushMemtable: false);
+    await r.close(flushMemtable: false);
   });
 
-  test('the sidecar file is owner-only and refuses a symlink', () {
+  test('the sidecar file is owner-only and refuses a symlink', () async {
     final path = db('perm');
-    child.populated(path).close();
+    await (await child.populated(path)).close();
     if (!Platform.isWindows) {
       expect(File(sidecarPath(path)).statSync().modeString(), 'rw-------');
       final victim = File('${dir.path}/victim')..writeAsBytesSync([7]);

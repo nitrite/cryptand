@@ -36,33 +36,33 @@ void main() {
   late NameDict dict;
   setUp(() => dict = benchDict());
 
-  Engine seeded({int n = 600}) {
+  Future<Engine> seeded({int n = 600}) async {
     final e = Engine(
         memtableEntries: 100,
         vlogMin: 128,
         segmentTargetBytes: 8192);
     for (var i = 0; i < n; i++) {
-      e.put(tree, CNitriteId(i), doc(dict, i));
+      await e.put(tree, CNitriteId(i), doc(dict, i));
     }
-    e.compact();
+    await e.compact();
     return e;
   }
 
   group('the verifier, spec/04-segments.md section 11', () {
-    test('a healthy database verifies clean', () {
-      final e = seeded();
+    test('a healthy database verifies clean', () async {
+      final e = await seeded();
       final r = e.verifyStructure();
       expect(r.isSound, isTrue, reason: r.toString());
       expect(r.segmentsChecked, greaterThan(1));
       expect(r.entriesChecked, greaterThan(0));
     });
 
-    test('11.6 catches a levelled level that is not disjoint', () {
+    test('11.6 catches a levelled level that is not disjoint', () async {
       // This is the check that would have caught phase 5's defect 33. It is
       // constructed here by hand because the engine no longer produces the
       // shape -- which is the point: the verifier must catch a file another
       // implementation wrote, not only one this engine could write.
-      final e = seeded();
+      final e = await seeded();
       final refs = e.refsAt(e.lastLevel);
       expect(refs.length, greaterThan(1));
 
@@ -97,11 +97,11 @@ void main() {
           contains('levelled level MUST be disjoint'));
     });
 
-    test('11.5 catches a manifest that disagrees with a header', () {
+    test('11.5 catches a manifest that disagrees with a header', () async {
       // spec/13-operations.md section 3: "A verifier MUST check
       // header-against-manifest agreement on every duplicated field, or the
       // redundancy rots unnoticed until the day it is needed."
-      final e = seeded();
+      final e = await seeded();
       final victim = e.refsAt(e.lastLevel).first;
       e.manifest.remove(victim);
       e.manifest.add(SegmentRef(
@@ -124,10 +124,10 @@ void main() {
       expect(r.findings.first.message, contains('entries'));
     });
 
-    test('11.7 would catch a filter false negative — a lost key', () {
+    test('11.7 would catch a filter false negative — a lost key', () async {
       // A false negative in a filter is a LOST KEY, not a slow lookup, which
       // is why section 2.4 is specified to the bit.
-      final e = seeded();
+      final e = await seeded();
       final ref = e.refsAt(e.lastLevel).first;
       final seg = e.segment(ref);
       expect(seg.filter, isNotNull);
@@ -136,9 +136,9 @@ void main() {
       expect(r.findings.where((f) => f.invariant == '11.7'), isEmpty);
     });
 
-    test('checksum damage is reported, not thrown', () {
+    test('checksum damage is reported, not thrown', () async {
       // spec/01-container.md section 9: verification REPORTS.
-      final e = seeded();
+      final e = await seeded();
       final victim = e.refsAt(e.lastLevel).first;
       damage(e, victim, 1);
       final r = e.verifyStructure();
@@ -147,12 +147,12 @@ void main() {
       expect(r.findings.first.segmentId, victim.segmentId);
     });
 
-    test('11.11 reports locality debt over its bound', () {
+    test('11.11 reports locality debt over its bound', () async {
       final e = Engine(memtableEntries: 50, vlogMin: 128, localityDebtPct: 0);
       for (var i = 0; i < 300; i++) {
-        e.put(tree, CNitriteId(i % 30), doc(dict, i));
+        await e.put(tree, CNitriteId(i % 30), doc(dict, i));
       }
-      e.flush();
+      await e.flush();
       final r = e.verifyStructure(deep: false);
       // With the bound at 0 any debt at all is a finding.
       if (e.vlog.localityDebt > 0) {
@@ -163,10 +163,10 @@ void main() {
   });
 
   group('repair, spec/13-operations.md section 3', () {
-    test('the manifest rebuilds from segment headers alone', () {
+    test('the manifest rebuilds from segment headers alone', () async {
       // Section 3's central bet: "a damaged manifest root [becomes] a
       // scan-and-rebuild rather than a total loss."
-      final e = seeded(n: 800);
+      final e = await seeded(n: 800);
       final before = e.scanTree(tree).length;
       final levelsBefore = [
         for (var l = 0; l <= e.lastLevel; l++) e.refsAt(l).length
@@ -192,12 +192,12 @@ void main() {
       expect(e.verifyStructure().isSound, isTrue);
     });
 
-    test('every field the manifest key needs survives in the header', () {
+    test('every field the manifest key needs survives in the header', () async {
       // If any of level, group or min_internal_key were absent from the
       // header, the rebuild would silently re-file segments and the levelled
       // level could stop being disjoint -- the redundancy has to be COMPLETE
       // for section 3's claim to hold.
-      final e = seeded(n: 800);
+      final e = await seeded(n: 800);
       final expected = <int, ({int level, int group})>{
         for (var l = 0; l <= e.lastLevel; l++)
           for (final r in e.refsAt(l)) r.segmentId: (level: l, group: r.group)
@@ -215,9 +215,9 @@ void main() {
       }
     });
 
-    test('a dry run changes nothing', () {
+    test('a dry run changes nothing', () async {
       // Section 3: "Repair MUST be non-destructive by default."
-      final e = seeded();
+      final e = await seeded();
       final root = e.manifest.tree.root;
       final rep = e.rebuildManifest(dryRun: true);
       expect(rep.action, contains('dry run'));
@@ -225,8 +225,8 @@ void main() {
       expect(e.manifest.tree.root, root);
     });
 
-    test('a corrupt segment is left out and reported', () {
-      final e = seeded(n: 800);
+    test('a corrupt segment is left out and reported', () async {
+      final e = await seeded(n: 800);
       final victim = e.refsAt(e.lastLevel).first;
       e.store.readClear(victim.startPage + 1)[100] ^= 0xFF;
       e.extents.clear();
@@ -239,10 +239,10 @@ void main() {
       expect(e.scanTree(tree).length, greaterThan(0));
     });
 
-    test('dropping a segment says what was lost, never silently', () {
+    test('dropping a segment says what was lost, never silently', () async {
       // Section 4: an implementation SHOULD offer that "as an explicit,
       // reported choice -- never as a silent one".
-      final e = seeded(n: 800);
+      final e = await seeded(n: 800);
       final victim = e.refsAt(e.lastLevel).first;
       final rep = e.dropCorruptSegment(victim.segmentId);
       expect(rep.segmentsRecovered, 1);

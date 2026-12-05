@@ -31,13 +31,13 @@ void main() {
   setUp(() => dict = benchDict());
 
   group('snapshots, section 1', () {
-    test('a snapshot carries all nine roots, not a subset', () {
+    test('a snapshot carries all nine roots, not a subset', () async {
       // Section 1: "A snapshot that omits one is not a consistent view of the
       // database: a reader restored to it would see the current change feed
       // against an older manifest."
       final e = Engine(memtableEntries: 100);
-      e.put(tree, const CNitriteId(1), doc(dict, 1));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), doc(dict, 1));
+      await e.flush();
       final s = e.snapshot();
       expect(s.seq, e.visibleSeq);
       expect(s.commitId, e.commitId);
@@ -52,14 +52,14 @@ void main() {
           7);
     });
 
-    test('a read at a snapshot does not see later writes', () {
+    test('a read at a snapshot does not see later writes', () async {
       final e = Engine(memtableEntries: 10);
-      e.put(tree, const CNitriteId(1), doc(dict, 1));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), doc(dict, 1));
+      await e.flush();
       final s = e.snapshot();
 
-      e.put(tree, const CNitriteId(1), doc(dict, 2));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), doc(dict, 2));
+      await e.flush();
 
       expect(e.get(tree, const CNitriteId(1)), doc(dict, 2),
           reason: 'a reader with no snapshot sees the latest');
@@ -68,41 +68,41 @@ void main() {
       e.release(s);
     });
 
-    test('a key created after the snapshot is invisible to it', () {
+    test('a key created after the snapshot is invisible to it', () async {
       final e = Engine(memtableEntries: 10);
-      e.put(tree, const CNitriteId(1), doc(dict, 1));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), doc(dict, 1));
+      await e.flush();
       final s = e.snapshot();
-      e.put(tree, const CNitriteId(2), doc(dict, 2));
-      e.flush();
+      await e.put(tree, const CNitriteId(2), doc(dict, 2));
+      await e.flush();
       expect(e.get(tree, const CNitriteId(2), at: s), isNull);
       expect(e.get(tree, const CNitriteId(2)), isNotNull);
       e.release(s);
     });
 
-    test('a delete after the snapshot does not hide the row from it', () {
+    test('a delete after the snapshot does not hide the row from it', () async {
       final e = Engine(memtableEntries: 10);
-      e.put(tree, const CNitriteId(1), doc(dict, 1));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), doc(dict, 1));
+      await e.flush();
       final s = e.snapshot();
-      e.remove(tree, const CNitriteId(1));
-      e.flush();
+      await e.remove(tree, const CNitriteId(1));
+      await e.flush();
       expect(e.get(tree, const CNitriteId(1)), isNull);
       expect(e.get(tree, const CNitriteId(1), at: s), doc(dict, 1));
       e.release(s);
     });
 
-    test('a scan honours the snapshot too', () {
+    test('a scan honours the snapshot too', () async {
       final e = Engine(memtableEntries: 50, vlogMin: 1024);
       for (var i = 0; i < 20; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.flush();
+      await e.flush();
       final s = e.snapshot();
       for (var i = 20; i < 40; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.flush();
+      await e.flush();
       expect(e.scanTree(tree).length, 40);
       expect(e.scanTree(tree, at: s).length, 20);
       e.release(s);
@@ -110,22 +110,22 @@ void main() {
   });
 
   group('retention, sections 5 and 8', () {
-    test('a live snapshot stops compaction collapsing its versions', () {
+    test('a live snapshot stops compaction collapsing its versions', () async {
       // Section 5 condition 2: a version may be dropped only when the version
       // superseding it is at or below the oldest live snapshot's seq. Without
       // that, a long-running reader's next lookup returns a NEWER row than its
       // own snapshot -- the same class of wrong answer as resolving a point
       // read by segment order.
       final e = Engine(memtableEntries: 10, vlogMin: 1024);
-      e.put(tree, const CNitriteId(1), doc(dict, 1));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), doc(dict, 1));
+      await e.flush();
       final s = e.snapshot();
 
       for (var v = 2; v < 12; v++) {
-        e.put(tree, const CNitriteId(1), doc(dict, v));
-        e.flush();
+        await e.put(tree, const CNitriteId(1), doc(dict, v));
+        await e.flush();
       }
-      e.compact();
+      await e.compact();
 
       expect(e.get(tree, const CNitriteId(1), at: s), doc(dict, 1),
           reason: 'compaction must not have dropped the pinned version');
@@ -133,37 +133,37 @@ void main() {
 
       // Once released, the same compaction may collapse them.
       e.release(s);
-      e.compact();
+      await e.compact();
       expect(e.get(tree, const CNitriteId(1)), doc(dict, 11));
     });
 
-    test('a tombstone survives a snapshot older than itself', () {
+    test('a tombstone survives a snapshot older than itself', () async {
       // Section 5: "if a snapshot older than the tombstone is live, the
       // versions the tombstone hides cannot be dropped, so dropping the
       // tombstone alone would resurrect them for every reader at or after the
       // delete."
       final e = Engine(memtableEntries: 10, vlogMin: 1024);
-      e.put(tree, const CNitriteId(1), doc(dict, 1));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), doc(dict, 1));
+      await e.flush();
       final s = e.snapshot();
-      e.remove(tree, const CNitriteId(1));
-      e.flush();
-      e.compact();
+      await e.remove(tree, const CNitriteId(1));
+      await e.flush();
+      await e.compact();
       expect(e.get(tree, const CNitriteId(1)), isNull,
           reason: 'the delete must not be resurrected');
       expect(e.get(tree, const CNitriteId(1), at: s), doc(dict, 1));
       e.release(s);
     });
 
-    test('the watermarks track the oldest live snapshot', () {
+    test('the watermarks track the oldest live snapshot', () async {
       final e = Engine(memtableEntries: 10);
-      e.put(tree, const CNitriteId(1), doc(dict, 1));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), doc(dict, 1));
+      await e.flush();
       final early = e.snapshot();
       final earlySeq = early.seq;
 
-      e.put(tree, const CNitriteId(2), doc(dict, 2));
-      e.flush();
+      await e.put(tree, const CNitriteId(2), doc(dict, 2));
+      await e.flush();
       final late_ = e.snapshot();
 
       expect(e.minRetainedSeq, earlySeq);
@@ -174,22 +174,22 @@ void main() {
       expect(e.minRetainedSeq, e.visibleSeq);
     });
 
-    test('pinned space is reported, and the warning has a threshold', () {
+    test('pinned space is reported, and the warning has a threshold', () async {
       final e = Engine(memtableEntries: 100, vlogMin: 128)
         ..snapshotPinWarningBytes = 1024;
       for (var i = 0; i < 300; i++) {
-        e.put(tree, CNitriteId(i % 20), doc(dict, i));
+        await e.put(tree, CNitriteId(i % 20), doc(dict, i));
       }
       final s = e.snapshot();
       for (var i = 300; i < 600; i++) {
-        e.put(tree, CNitriteId(i % 20), doc(dict, i));
+        await e.put(tree, CNitriteId(i % 20), doc(dict, i));
       }
-      e.compact();
+      await e.compact();
       expect(e.pinnedBySnapshots, greaterThan(0),
           reason: 'versions the snapshot entitles it to see are still held');
       expect(e.snapshotPinExceeded, isTrue);
       e.release(s);
-      e.compact();
+      await e.compact();
       expect(e.pinnedBySnapshots, 0,
           reason: 'released, the next compaction collapses them');
     });
@@ -206,117 +206,117 @@ void main() {
   group('transactions, section 3', () {
     Uint8List k(int id) => Uint8List.fromList([id]);
 
-    test('writes are invisible until commit and land atomically', () {
+    test('writes are invisible until commit and land atomically', () async {
       final e = Engine(memtableEntries: 100);
       final t = e.begin();
-      t.put(tree, k(1), Uint8List.fromList([10]));
-      t.put(tree, k(2), Uint8List.fromList([20]));
+      await t.put(tree, k(1), Uint8List.fromList([10]));
+      await t.put(tree, k(2), Uint8List.fromList([20]));
       expect(e.scanTree(tree).length, 0, reason: 'nothing durable before commit');
-      t.commit();
+      await t.commit();
       expect(e.scanTree(tree).length, 2);
     });
 
-    test('an abort leaves no trace', () {
+    test('an abort leaves no trace', () async {
       // Section 3: "Nothing durable is written before sequencing, so rollback
       // is free and leaves no trace -- unlike the undo-log approach all three
       // SDKs use today, which writes and then reverses."
       final e = Engine(memtableEntries: 100);
       final t = e.begin();
-      t.put(tree, k(1), Uint8List.fromList([10]));
+      await t.put(tree, k(1), Uint8List.fromList([10]));
       t.abort();
       expect(e.scanTree(tree), isEmpty);
       expect(t.isDone, isTrue);
     });
 
-    test('savepoints discard buffered entries after a mark', () {
+    test('savepoints discard buffered entries after a mark', () async {
       final e = Engine(memtableEntries: 100);
       final t = e.begin();
-      t.put(tree, k(1), Uint8List.fromList([1]));
+      await t.put(tree, k(1), Uint8List.fromList([1]));
       final mark = t.savepoint();
-      t.put(tree, k(2), Uint8List.fromList([2]));
-      t.put(tree, k(3), Uint8List.fromList([3]));
+      await t.put(tree, k(2), Uint8List.fromList([2]));
+      await t.put(tree, k(3), Uint8List.fromList([3]));
       expect(t.writes.length, 3);
       t.rollbackTo(mark);
       expect(t.writes.length, 1);
-      t.commit();
+      await t.commit();
       expect(e.scanTree(tree).length, 1);
     });
 
-    test('a write-write conflict aborts the later transaction', () {
+    test('a write-write conflict aborts the later transaction', () async {
       final e = Engine(memtableEntries: 100);
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([0]));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([0]));
+      await e.flush();
 
       final a = e.begin();
-      a.put(tree, encodeKeyOf(1), Uint8List.fromList([1]));
+      await a.put(tree, encodeKeyOf(1), Uint8List.fromList([1]));
 
       // Another writer commits the same key in between.
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([2]));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([2]));
+      await e.flush();
 
       expect(a.commit, throwsA(isA<ConflictException>()));
     });
 
-    test('disjoint transactions do not conflict', () {
+    test('disjoint transactions do not conflict', () async {
       final e = Engine(memtableEntries: 100);
       final a = e.begin();
-      a.put(tree, encodeKeyOf(1), Uint8List.fromList([1]));
-      e.put(tree, const CNitriteId(99), Uint8List.fromList([2]));
-      e.flush();
+      await a.put(tree, encodeKeyOf(1), Uint8List.fromList([1]));
+      await e.put(tree, const CNitriteId(99), Uint8List.fromList([2]));
+      await e.flush();
       expect(a.commit, returnsNormally);
     });
 
-    test('serializable also validates the read set', () {
+    test('serializable also validates the read set', () async {
       final e = Engine(memtableEntries: 100);
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([0]));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([0]));
+      await e.flush();
 
       final t = e.begin(isolation: Isolation.serializable);
       t.observed(tree, encodeKeyOf(1)); // read it
-      t.put(tree, encodeKeyOf(2), Uint8List.fromList([9])); // wrote something else
+      await t.put(tree, encodeKeyOf(2), Uint8List.fromList([9])); // wrote something else
 
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([5]));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([5]));
+      await e.flush();
 
       expect(t.commit, throwsA(isA<ConflictException>()));
     });
 
-    test('snapshot isolation ignores a read-set collision', () {
+    test('snapshot isolation ignores a read-set collision', () async {
       final e = Engine(memtableEntries: 100);
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([0]));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([0]));
+      await e.flush();
       final t = e.begin();
       t.observed(tree, encodeKeyOf(1));
-      t.put(tree, encodeKeyOf(2), Uint8List.fromList([9]));
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([5]));
-      e.flush();
+      await t.put(tree, encodeKeyOf(2), Uint8List.fromList([9]));
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([5]));
+      await e.flush();
       expect(t.commit, returnsNormally);
     });
 
-    test('a read-only transaction cannot write and never conflicts', () {
+    test('a read-only transaction cannot write and never conflicts', () async {
       final e = Engine(memtableEntries: 100);
       final t = e.begin(isolation: Isolation.readOnly);
       expect(() => t.put(tree, k(1), Uint8List(1)),
           throwsA(isA<InvalidArgumentException>()));
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
-      e.flush();
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
+      await e.flush();
       expect(t.commit, returnsNormally);
     });
   });
 
   group('the commit protocol, section 2.3', () {
-    test('visible_seq advancing is the commit', () {
+    test('visible_seq advancing is the commit', () async {
       final e = Engine(memtableEntries: 1000);
       final before = e.visibleSeq;
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
       expect(e.visibleSeq, before,
           reason: 'an unflushed record is above the watermark');
-      final id = e.commit();
+      final id = await e.commit();
       expect(e.visibleSeq, greaterThan(before));
       expect(id, e.commitId);
     });
 
-    test('the value log is flushed, not sealed, before anything names it', () {
+    test('the value log is flushed, not sealed, before anything names it', () async {
       // Section 2.3 invariant 1: a superblock MUST NOT name a segment whose
       // value-log records are not already durable. Step B of section 2 is what
       // achieves it, and it **flushes** — it does not seal.
@@ -329,9 +329,9 @@ void main() {
       // database read 45 % locality debt against a 20 % bound.
       final e = Engine(memtableEntries: 1000, vlogMin: 64);
       for (var i = 0; i < 50; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.commit();
+      await e.commit();
       expect(e.vlog.segments.values.any((s) => !s.sealed), isTrue,
           reason: 'a commit leaves the open run open, so the next append '
               'continues it rather than starting a second run');
@@ -339,20 +339,20 @@ void main() {
         expect(e.get(tree, CNitriteId(i)), doc(dict, i));
       }
       // Close is where sealing belongs (section 14.4.3).
-      e.close();
+      await e.close();
       for (final seg in e.vlog.segments.values) {
         expect(seg.sealed, isTrue, reason: 'close seals every open run');
       }
     });
 
-    test('durability records what was performed, not what was asked', () {
+    test('durability records what was performed, not what was asked', () async {
       // Section 7, and spec/00-conventions.md section 1.1: the obligation is
       // language-neutral and the record must be honest. There is no file under
       // this implementation, so `none` is the truthful answer whatever the
       // caller requests.
       final e = Engine(memtableEntries: 10);
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
-      e.commit(durability: Durability.full);
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
+      await e.commit(durability: Durability.full);
       expect(e.durabilityAchieved, Durability.none);
     });
   });
@@ -407,10 +407,10 @@ void main() {
   });
 
   group('store events, section 9', () {
-    test('a commit emits after durability, carrying the new watermarks', () {
+    test('a commit emits after durability, carrying the new watermarks', () async {
       final e = Engine(memtableEntries: 1000);
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
-      e.commit();
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
+      await e.commit();
       final commits =
           e.events.where((x) => x.kind == StoreEventKind.commit).toList();
       expect(commits, hasLength(1));
@@ -421,20 +421,21 @@ void main() {
           containsAllInOrder([StoreEventKind.flushed, StoreEventKind.commit]));
     });
 
-    test('close emits closing then closed', () {
+    test('close emits closing then closed', () async {
       final e = Engine(memtableEntries: 100);
-      e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
-      e.close();
+      await e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
+      await e.close();
       expect(e.isClosed, isTrue);
       expect(e.events.map((x) => x.kind).toList(),
           containsAllInOrder([StoreEventKind.closing, StoreEventKind.closed]));
       expect(() => e.commit(), throwsA(isA<InvalidArgumentException>()));
     });
 
-    test('close is idempotent', () {
-      final e = Engine()..close();
+    test('close is idempotent', () async {
+      final e = Engine();
+      await e.close();
       final n = e.events.length;
-      e.close();
+      await e.close();
       expect(e.events.length, n);
     });
   });

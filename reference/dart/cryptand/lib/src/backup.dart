@@ -226,7 +226,7 @@ final class Backup {
     if (compacting) {
       // §2.1: "A backup MAY compact as it copies... it is the recommended way
       // to reclaim space fully."
-      destination.compact();
+      destination.compactSync();
     }
 
     // §2.3: verify before reporting success.

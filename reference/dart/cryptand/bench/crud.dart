@@ -78,7 +78,7 @@ void report(String name, List<int> lat, int pageReads, int ops, double secs) {
       primary: true);
 }
 
-void main(List<String> args) {
+void main(List<String> args) async {
   final n = args.isNotEmpty ? int.parse(args.first) : 20000;
   final mixedOps = args.length > 1 ? int.parse(args[1]) : 20000;
 
@@ -106,11 +106,11 @@ void main(List<String> args) {
     final d = benchDoc(i);
     logical += encodeValue(d).length;
     final t = Stopwatch()..start();
-    c.put(CNitriteId(snowflakeId(i)), d);
+    await c.put(CNitriteId(snowflakeId(i)), d);
     t.stop();
     createLat.add(t.elapsedMicroseconds);
   }
-  db.engine.flush();
+  await db.engine.flush();
   sw.stop();
   report('create', createLat, 0, n, sw.elapsedMicroseconds / 1e6);
   row('create_logical_bytes', logical, 'bytes', primary: true);
@@ -156,11 +156,11 @@ void main(List<String> args) {
     final i = nextRandom() % n;
     final d = revDoc(i, k + 1);
     final t = Stopwatch()..start();
-    c.put(CNitriteId(snowflakeId(i)), d);
+    await c.put(CNitriteId(snowflakeId(i)), d);
     t.stop();
     updLat.add(t.elapsedMicroseconds);
   }
-  db.engine.flush();
+  await db.engine.flush();
   usw.stop();
   report('update', updLat, db.engine.store.pageReads, updates,
       usw.elapsedMicroseconds / 1e6);
@@ -176,11 +176,11 @@ void main(List<String> args) {
   final dsw = Stopwatch()..start();
   for (var k = 0; k < deletes; k++) {
     final t = Stopwatch()..start();
-    c.remove(CNitriteId(snowflakeId(k % n)));
+    await c.remove(CNitriteId(snowflakeId(k % n)));
     t.stop();
     delLat.add(t.elapsedMicroseconds);
   }
-  db.engine.flush();
+  await db.engine.flush();
   dsw.stop();
   report('delete', delLat, db.engine.store.pageReads, deletes,
       dsw.elapsedMicroseconds / 1e6);
@@ -216,16 +216,16 @@ void main(List<String> args) {
       mixRead.add(t.elapsedMicroseconds);
     } else if (roll < 90) {
       final i = nextRandom() % n;
-      c.put(CNitriteId(snowflakeId(i)), revDoc(i, k + 2));
+      await c.put(CNitriteId(snowflakeId(i)), revDoc(i, k + 2));
       t.stop();
       mixUpdate.add(t.elapsedMicroseconds);
     } else if (roll < 95) {
-      c.put(CNitriteId(snowflakeId(nextNew)), benchDoc(nextNew));
+      await c.put(CNitriteId(snowflakeId(nextNew)), benchDoc(nextNew));
       nextNew++;
       t.stop();
       mixInsert.add(t.elapsedMicroseconds);
     } else {
-      c.remove(CNitriteId(snowflakeId(nextRandom() % n)));
+      await c.remove(CNitriteId(snowflakeId(nextRandom() % n)));
       t.stop();
       mixDelete.add(t.elapsedMicroseconds);
     }

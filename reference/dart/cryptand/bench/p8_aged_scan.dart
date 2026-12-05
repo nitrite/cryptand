@@ -43,8 +43,8 @@ class Lcg {
   int below(int n) => (next() >>> 1) % n;
 }
 
-({ScanResult fresh, ScanResult aged, int vlogSegments, double debt}) run(
-    LocalityPolicy policy) {
+Future<({ScanResult fresh, ScanResult aged, int vlogSegments, double debt})> run(
+    LocalityPolicy policy) async {
   final dict = benchDict();
   final e = Engine(
     pageSize: 4096,
@@ -61,9 +61,9 @@ class Lcg {
   }
 
   for (var i = 0; i < kDocs; i++) {
-    e.put(17, CNitriteId(snowflakeId(i)), doc(i).takeBytes());
+    await e.put(17, CNitriteId(snowflakeId(i)), doc(i).takeBytes());
   }
-  e.compact();
+  await e.compact();
   final fresh = e.scanDocuments();
 
   // Age it: 10x the dataset in random updates, compacting as a real engine
@@ -72,9 +72,9 @@ class Lcg {
   for (var round = 0; round < kAgeMultiple; round++) {
     for (var i = 0; i < kDocs; i++) {
       final target = rng.below(kDocs);
-      e.put(17, CNitriteId(snowflakeId(target)), doc(target).takeBytes());
+      await e.put(17, CNitriteId(snowflakeId(target)), doc(target).takeBytes());
     }
-    e.compact();
+    await e.compact();
   }
   final aged = e.scanDocuments();
 
@@ -88,8 +88,8 @@ class Lcg {
 
 typedef Uint8ListWriter = ByteWriter;
 
-void report(String label, LocalityPolicy policy) {
-  final r = run(policy);
+Future<void> report(String label, LocalityPolicy policy) async {
+  final r = await run(policy);
   const w = [26, 10, 12, 14, 12, 10];
   print(row([
     label,
@@ -101,7 +101,7 @@ void report(String label, LocalityPolicy policy) {
   ], w));
 }
 
-void main(List<String> args) {
+void main(List<String> args) async {
   final positional = args.where((a) => !a.startsWith('--')).toList();
   if (positional.isNotEmpty) kDocs = int.parse(positional.first);
   // At 10^6 documents the three control configurations cost an hour each and
@@ -120,17 +120,17 @@ void main(List<String> args) {
       w));
   print(row(['---', '---', '---', '---', '---', '---'], w));
 
-  report('all three on', const LocalityPolicy());
+  await report('all three on', const LocalityPolicy());
   if (onlyOn) return;
-  report('no readahead', const LocalityPolicy(readahead: false));
-  report('no promotion',
+  await report('no readahead', const LocalityPolicy(readahead: false));
+  await report('no promotion',
       const LocalityPolicy(clusteredPromotion: false));
-  report('none (P8 floor case)', LocalityPolicy.none);
+  await report('none (P8 floor case)', LocalityPolicy.none);
 
   print('');
-  final on = run(const LocalityPolicy());
-  final noProm = run(const LocalityPolicy(clusteredPromotion: false));
-  final off = run(LocalityPolicy.none);
+  final on = await run(const LocalityPolicy());
+  final noProm = await run(const LocalityPolicy(clusteredPromotion: false));
+  final off = await run(LocalityPolicy.none);
   final onRatio = ratio(on.aged.totalPageReads, on.fresh.totalPageReads);
   final promRatio = ratio(noProm.aged.totalPageReads, noProm.fresh.totalPageReads);
   print('P8 predicts: aged/fresh <= 1.5x and v/row < 0.3 with the mechanisms on.');

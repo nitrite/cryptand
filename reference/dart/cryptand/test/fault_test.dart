@@ -197,7 +197,7 @@ final class _Run {
   int nonceBound = 0;
 }
 
-_Run _workload(Engine e, int seed) {
+Future<_Run> _workload(Engine e, int seed) async {
   final rng = [seed];
   final model = <int, Uint8List>{};
   final run = _Run();
@@ -209,18 +209,18 @@ _Run _workload(Engine e, int seed) {
         final key = _mod(r, 200);
         if (_mod(r, 5) == 0) {
           model.remove(key);
-          e.remove(_tree, _k(key));
+          await e.remove(_tree, _k(key));
         } else {
           final len = _mod(r, 7) == 0 ? 3000 : 1 + _mod(r >>> 20, 60);
           final v = Uint8List(len)..fillRange(0, len, (r >>> 8) & 0xff);
           model[key] = v;
-          e.put(_tree, _k(key), v);
+          await e.put(_tree, _k(key), v);
         }
       }
       run.inflight = Map.of(model);
       final r = _mix(rng);
-      e.commit(durability: Durability.sync);
-      if (_mod(r, 4) == 0) e.compact();
+      await e.commit(durability: Durability.sync);
+      if (_mod(r, 4) == 0) await e.compact();
     } on Object {
       return run;
     } finally {
@@ -243,15 +243,15 @@ bool _same(Map<int, Uint8List> a, Map<int, Uint8List> b) =>
       return true;
     });
 
-String? _one(Directory dir, String name, int seed,
-    Plan Function((int, int) counts, List<int> rng) planOf) {
+Future<String?> _one(Directory dir, String name, int seed,
+    Plan Function((int, int) counts, List<int> rng) planOf) async {
   final encrypted = seed.isOdd;
   final rng = [seed * 31 + 1];
 
   final dry = '${dir.path}/dry-$name-$seed.cryptand';
   final d = _create(dry, encrypted);
   Faults.arm(dry, Plan());
-  _workload(d.engine, seed);
+  await _workload(d.engine, seed);
   final counts = Faults.counts(dry);
   Faults.disarm(dry);
   _abandon(d);
@@ -260,7 +260,7 @@ String? _one(Directory dir, String name, int seed,
   final live = _create(p, encrypted);
   final plan = planOf(counts, rng);
   Faults.arm(p, plan);
-  final run = _workload(live.engine, seed);
+  final run = await _workload(live.engine, seed);
   _abandon(live);
   final dropped = Faults.crash(p, _mix(rng));
   final ctx = 'seed $seed enc=$encrypted $plan writes=${counts.$1} dropped=$dropped';
@@ -294,27 +294,28 @@ String? _one(Directory dir, String name, int seed,
   } on Object catch (x) {
     return '$ctx: threw $x';
   } finally {
-    back.engine.close(flushMemtable: false);
+    await back.engine.close(flushMemtable: false);
   }
   return null;
 }
 
-List<String> _sweep(String name, int from, int to,
-    Plan Function((int, int), List<int>) planOf) {
+Future<List<String>> _sweep(String name, int from, int to,
+    Plan Function((int, int), List<int>) planOf) async {
   final dir = Directory.systemTemp.createTempSync('fault-');
   try {
-    return [
-      for (var s = from; s < to; s++)
-        if (_one(dir, name, s, planOf) case final f?) f,
-    ];
+    final out = <String>[];
+    for (var s = from; s < to; s++) {
+      if (await _one(dir, name, s, planOf) case final f?) out.add(f);
+    }
+    return out;
   } finally {
     dir.deleteSync(recursive: true);
   }
 }
 
-void _check(String name, Plan Function((int, int), List<int>) planOf) {
+Future<void> _check(String name, Plan Function((int, int), List<int>) planOf) async {
   final r = (Platform.environment['CRYPTAND_FAULT_SEEDS'] ?? '0..40').split('..');
-  final failures = _sweep(name, int.parse(r[0]), int.parse(r[1]), planOf);
+  final failures = await _sweep(name, int.parse(r[0]), int.parse(r[1]), planOf);
   expect(failures, isEmpty, reason: '$name: ${failures.length} failures:\n${failures.join('\n')}');
 }
 
@@ -323,22 +324,22 @@ int _below(List<int> rng, int n) => _mod(_mix(rng), n < 1 ? 1 : n);
 void main() {
   _f095();
 
-  test('power cut at a random write', () {
-    _check('crash', (c, rng) => Plan()..crashAtWrite = _below(rng, c.$1));
+  test('power cut at a random write', () async {
+    await _check('crash', (c, rng) => Plan()..crashAtWrite = _below(rng, c.$1));
   }, timeout: const Timeout(Duration(minutes: 10)));
 
-  test('fsync EIO, then a power cut', () {
-    _check('eio', (c, rng) => Plan()..eioAtSync = _below(rng, c.$2));
+  test('fsync EIO, then a power cut', () async {
+    await _check('eio', (c, rng) => Plan()..eioAtSync = _below(rng, c.$2));
   }, timeout: const Timeout(Duration(minutes: 10)));
 
-  test('ENOSPC at a random write, then a power cut', () {
-    _check('enospc', (c, rng) => Plan()..enospcAtWrite = _below(rng, c.$1));
+  test('ENOSPC at a random write, then a power cut', () async {
+    await _check('enospc', (c, rng) => Plan()..enospcAtWrite = _below(rng, c.$1));
   }, timeout: const Timeout(Duration(minutes: 10)));
 
   /// The control (PLAN rule 5): when fsync lies, acknowledged batches are
   /// lost, and the checks must say so.
-  test('control: a lying fsync is caught', () {
-    final failures = _sweep('control', 0, 20, (c, rng) {
+  test('control: a lying fsync is caught', () async {
+    final failures = await _sweep('control', 0, 20, (c, rng) {
       final w = c.$1 < 4 ? 4 : c.$1;
       return Plan()
         ..crashAtWrite = w - 1 - _below(rng, w ~/ 4)
@@ -352,28 +353,28 @@ void main() {
 /// number. Slots alternate by commit id, so the skipped retry overwrote the
 /// last durable superblock.
 void _f095() {
-  test('a failed publish does not skip a commit id', () {
+  test('a failed publish does not skip a commit id', () async {
     final dir = Directory.systemTemp.createTempSync('f095-');
     final path = '${dir.path}/db.cryptand';
     final db = _create(path, false);
     final e = db.engine;
     try {
-      e.put(_tree, _k(1), Uint8List(8));
-      e.commit();
+      await e.put(_tree, _k(1), Uint8List(8));
+      await e.commit();
       // #0, #1: the barriers before the flush and after it; #2: the one
       // before the superblock write, after the commit is numbered.
       Faults.arm(path, Plan()..eioAtSync = 2);
-      e.put(_tree, _k(1), Uint8List(9));
+      await e.put(_tree, _k(1), Uint8List(9));
       expect(() => e.commit(), throwsA(anything));
       Faults.disarm(path);
-      e.commit();
+      await e.commit();
       final all = File(path).readAsBytesSync();
       final ps = e.store.pageSize;
       final a = Superblock.tryDecode(Uint8List.sublistView(all, 0, ps))!.commitId;
       final b = Superblock.tryDecode(Uint8List.sublistView(all, ps, 2 * ps))!.commitId;
       expect((a - b).abs(), 1, reason: 'slots hold commits $a and $b');
     } finally {
-      e.close();
+      await e.close();
       dir.deleteSync(recursive: true);
     }
   });

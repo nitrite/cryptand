@@ -1040,11 +1040,45 @@ final class Engine {
   // Write path
   // -------------------------------------------------------------------------
 
+  // M9.2: the public write API is async only (human 12-05). Each call runs
+  // the synchronous step below and returns; 9.3 makes the paced steps await
+  // the maintenance isolate. Library code writes through [EngineSync].
+
+  /// Writes one document. See [EngineSync.putSync].
+  Future<void> put(int treeId, CValue key, Uint8List encodedValue,
+          {int? expiryMs}) async =>
+      _putS(treeId, key, encodedValue, expiryMs: expiryMs);
+
+  /// Deletes `[start, end)` in one write. See [EngineSync.removeRangeSync].
+  Future<void> removeRange(int treeId, CValue start, CValue end) async =>
+      _removeRangeS(treeId, start, end);
+
+  /// Writes a tombstone. See [EngineSync.removeSync].
+  Future<void> remove(int treeId, CValue key) async => _removeS(treeId, key);
+
+  /// Writes an `EMPTY` entry. See [EngineSync.putEmptySync].
+  Future<void> putEmpty(int treeId, CValue key) async =>
+      _putEmptyS(treeId, key);
+
+  /// Commits; returns the commit id. See [EngineSync.commitSync].
+  Future<int> commit({Durability durability = Durability.sync}) async =>
+      _commitS(durability: durability);
+
+  /// Turns the memtable into an L0 segment. See [EngineSync.flushSync].
+  Future<void> flush() async => _flushS();
+
+  /// Merges everything into the last level. See [EngineSync.compactSync].
+  Future<void> compact() async => _compactS();
+
+  /// Closes the engine. See [EngineSync.closeSync].
+  Future<void> close({bool flushMemtable = true}) async =>
+      _closeS(flushMemtable: flushMemtable);
+
   /// Writes one document.
   ///
   /// [expiryMs] is §9's per-entry time to live, in Unix milliseconds UTC. A
   /// tree may also carry `params.ttl_ms`, which the layer above applies.
-  void put(int treeId, CValue key, Uint8List encodedValue, {int? expiryMs}) =>
+  void _putS(int treeId, CValue key, Uint8List encodedValue, {int? expiryMs}) =>
       _write(treeId, key, encodedValue, Op.put, expiryMs: expiryMs);
 
   /// Deletes the half-open interval `[start, end)` in one write,
@@ -1054,7 +1088,7 @@ final class Engine {
   /// **O(1) writes rather than O(n) tombstones** — the single largest
   /// asymptotic difference between this format and a per-key tombstone engine
   /// on those three operations.
-  void removeRange(int treeId, CValue start, CValue end) {
+  void _removeRangeS(int treeId, CValue start, CValue end) {
     final startCke = encodeKey(start);
     final endCke = encodeKey(end);
     if (compareKeys(startCke, endCke) >= 0) {
@@ -1073,7 +1107,7 @@ final class Engine {
       _writtenAt[Transaction.keyOf(treeId, startCke)] = seq;
     }
     _feed(treeId, seq, 'range_delete', startCke, start);
-    if (_memtable.length >= memtableEntries) flush();
+    if (_memtable.length >= memtableEntries) _flushS();
   }
 
   /// §7: "Entries are appended in the same batch as the mutation, so the feed
@@ -1092,7 +1126,7 @@ final class Engine {
   }
 
   /// Writes a tombstone.
-  void remove(int treeId, CValue key) =>
+  void _removeS(int treeId, CValue key) =>
       _write(treeId, key, Uint8List(0), Op.delete);
 
   /// Writes an entry whose value is `EMPTY` (`value_kind` 3, zero bytes).
@@ -1100,14 +1134,14 @@ final class Engine {
   /// Every secondary-index entry is one of these: `spec/06-indexes.md` §1 puts
   /// the indexed values *and* the document id in the key, so the value carries
   /// nothing and an index entry costs no value bytes at all.
-  void putEmpty(int treeId, CValue key) {
+  void _putEmptyS(int treeId, CValue key) {
     final cke = encodeKey(key);
     final seq = _nextSeq++;
     final ik = internalKey(treeId, cke, seq, Op.put);
     _memtable[ik] = _Pending(ik, ValueKind.empty, Uint8List(0));
     _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     _feed(treeId, seq, 'put', cke, key);
-    if (_memtable.length >= memtableEntries) flush();
+    if (_memtable.length >= memtableEntries) _flushS();
   }
 
   // -------------------------------------------------------------------------
@@ -1140,7 +1174,7 @@ final class Engine {
           _writtenAt[Transaction.keyOf(w.treeId, w.cke)] = seq;
         }
         release(s);
-        commit();
+        _commitS();
       },
       onFinish: () {
         _liveTransactions--;
@@ -1178,7 +1212,7 @@ final class Engine {
       _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     }
     _feed(treeId, seq, op == Op.delete ? 'delete' : 'put', cke, key);
-    if (_memtable.length >= memtableEntries) flush();
+    if (_memtable.length >= memtableEntries) _flushS();
     // F-152, 10 §6.1: compaction paced at 4x the write rate, "raised while a
     // bound is in overshoot" to 64x at the hard bound, one bounded step
     // (12 §4) at a time; one step per flush let a bulk load run L0 past its
@@ -1234,7 +1268,7 @@ final class Engine {
   /// descriptor still names.
   final List<void Function()> commitHooks = [];
 
-  int commit({Durability durability = Durability.sync}) {
+  int _commitS({Durability durability = Durability.sync}) {
     if (_closed) throw const InvalidArgumentException('engine is closed');
     _publishDue = false;
     _committing = true;
@@ -1260,7 +1294,7 @@ final class Engine {
   /// Commits if a compaction finished since the last commit (F-194). Call
   /// only between whole writes.
   void publishIfDue() {
-    if (_publishDue && !_closed) commit();
+    if (_publishDue && !_closed) _commitS();
   }
 
   int _commit(Durability durability) {
@@ -1278,7 +1312,7 @@ final class Engine {
 
     // D: memtable -> L0, and the manifest edit that names it.
     final sequenced = _nextSeq - 1;
-    flush();
+    _flushS();
     // F-182: placed outputs are off the free list and not in the manifest
     // until the job publishes; a commit between the two made them durable
     // leaks. Checked after the flush, which can start a job. ponytail:
@@ -1363,11 +1397,11 @@ final class Engine {
 
   /// §10. Close is not a special case: "the file is valid at every commit, and
   /// reopening after a kill takes the same path as after a clean close".
-  void close({bool flushMemtable = true}) {
+  void _closeS({bool flushMemtable = true}) {
     if (_closed) return;
     _emit(const StoreEvent(StoreEventKind.closing));
     try {
-      if (flushMemtable && _memtable.isNotEmpty) commit();
+      if (flushMemtable && _memtable.isNotEmpty) _commitS();
       // F-150: a job in flight is finished, not dropped. Each session's
       // bounded steps restarted the same last-level merge and none ever
       // finished it, so superseded versions were never dropped and their
@@ -1381,7 +1415,7 @@ final class Engine {
       vlog.sealOpen();
       // The seals go into tree 7 with one last commit, so a clean close
       // leaves nothing for the next open to repair.
-      if (flushMemtable && publisher != null) commit();
+      if (flushMemtable && publisher != null) _commitS();
     } finally {
       // The handle, and with it the writer lock, goes even when the last
       // commit fails, as Rust's drop releases it.
@@ -1428,7 +1462,7 @@ final class Engine {
   Backpressure get backpressure => Backpressure.compute(bounds);
 
   /// Turns the memtable into an L0 segment, §2.3, and publishes it.
-  void flush() {
+  void _flushS() {
     if (_memtable.isEmpty) return;
     // Already in `compareKeys` order: the memtable is a SplayTreeMap. Iterate
     // its **values**, not its keys — this took the keys and then looked each
@@ -1733,20 +1767,20 @@ final class Engine {
     vlog.sealOpen();
     final before = store.pageCount;
     // What was freed since the last commit is reusable from the next.
-    commit();
+    _commitS();
     store.lowFirst = true;
     try {
       _relocateTrees();
       for (var pass = 0; pass < 2; pass++) {
         store.coalesceReclaimable();
         _relocateDown();
-        commit();
+        _commitS();
       }
       _relocateTrees();
       // Tree 1's own pages can stand right above the live data, where the
       // cut refuses to go (F-054); one more commit rewrites it low-first.
       if (!_cutTail()) {
-        commit();
+        _commitS();
         _cutTail();
       }
     } finally {
@@ -1777,7 +1811,7 @@ final class Engine {
     for (final t in _relocatableTrees) {
       t.relocate(low: true);
     }
-    commit();
+    _commitS();
   }
 
   /// Highest extent first, each into the lowest free extent below it that
@@ -1879,7 +1913,7 @@ final class Engine {
       if (p < high) store.free(p);
     }
     freelist.dropRoot();
-    commit();
+    _commitS();
     // Only now: until that superblock, the old one named pages past it.
     store.truncateFile();
     return true;
@@ -1903,7 +1937,7 @@ final class Engine {
   /// The public "make it tidy" operation, and what the P8 harness calls: it
   /// forces the last-level compaction that promotion and cold-tier collection
   /// hang off (§6.3, §6.8).
-  void compact() {
+  void _compactS() {
     _compactAll();
     // §6.3: the explicit full compaction promotes the write path's tail too,
     // then merges the pointer rewrites down, so no stale cell keeps a
@@ -1926,7 +1960,7 @@ final class Engine {
   }
 
   void _compactAll() {
-    flush();
+    _flushS();
     drainCompaction();
     // F-039: every level in one job, as Java's `compactLevels(0, last - 1)`.
     // Merging one level at a time put L0 into the last level while L1 still
@@ -2090,7 +2124,7 @@ final class Engine {
   /// Publishes the rewrites, then frees the victims no cell names any more
   /// (F-055: the counters alone are not proof).
   void _finishCollection() {
-    flush();
+    _flushS();
     vlog.reclaimEmpty(referenced: referencedVlogSegments);
   }
 
@@ -3405,4 +3439,23 @@ final class _MoveJob {
   bool scanned = false;
   final live = <(VlogPointer, Uint8List, Uint8List)>[];
   int next = 0;
+}
+
+/// M9.2: the synchronous write path, for this package's own code (catalog,
+/// indexes, file operations, the maintenance steps). Not exported: the
+/// public API is [Engine]'s async methods.
+extension EngineSync on Engine {
+  void putSync(int treeId, CValue key, Uint8List encodedValue,
+          {int? expiryMs}) =>
+      _putS(treeId, key, encodedValue, expiryMs: expiryMs);
+  void removeRangeSync(int treeId, CValue start, CValue end) =>
+      _removeRangeS(treeId, start, end);
+  void removeSync(int treeId, CValue key) => _removeS(treeId, key);
+  void putEmptySync(int treeId, CValue key) => _putEmptyS(treeId, key);
+  int commitSync({Durability durability = Durability.sync}) =>
+      _commitS(durability: durability);
+  void flushSync() => _flushS();
+  void compactSync() => _compactS();
+  void closeSync({bool flushMemtable = true}) =>
+      _closeS(flushMemtable: flushMemtable);
 }

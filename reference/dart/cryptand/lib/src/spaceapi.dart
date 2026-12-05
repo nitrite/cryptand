@@ -47,7 +47,7 @@ extension EngineSpaceApi on Engine {
   MaintenanceStep compactStep({int? budgetBytes}) {
     final budget = budgetBytes ?? compactionStepBytes;
     final before = _totalMerged(this);
-    flush();
+    flushSync();
     maybeCompact(budgetBytes: budget);
     final done = !hasPendingCompaction && _levelsSettled(this);
     return MaintenanceStep(

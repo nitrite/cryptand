@@ -195,16 +195,16 @@ void main() {
 
     CDoc at(Geometry g) => CDoc({'loc': CGeometry(encodeWkb(g))});
 
-    setUp(() {
+    setUp(() async {
       c = Database().createCollection('c');
       t = c.createSpatialIndex('loc');
       // A diagonal line of points.
       for (var i = 0; i < 50; i++) {
-        c.put(CNitriteId(i), at(point(i.toDouble(), i.toDouble())));
+        await c.put(CNitriteId(i), at(point(i.toDouble(), i.toDouble())));
       }
       // A triangle whose BOX covers the origin but whose AREA does not — this
       // is the shape that separates a box result from an exact one.
-      c.put(CNitriteId(100), at(Geometry(
+      await c.put(CNitriteId(100), at(Geometry(
         type: GeometryType.polygon,
         hasZ: false,
         hasM: false,
@@ -215,18 +215,18 @@ void main() {
       )));
     });
 
-    test('the R-tree stays structurally valid as it splits', () {
+    test('the R-tree stays structurally valid as it splits', () async {
       // Section 2.2: all leaves at one depth, and every internal box the
       // EXACT union of its children.
-      c.db.engine.commit();
+      await c.db.engine.commit();
       expect(t.tree.verify(), isEmpty);
       final many = Database().createCollection('m');
       final ix = many.createSpatialIndex('loc');
       for (var i = 0; i < 500; i++) {
-        many.put(CNitriteId(i),
+        await many.put(CNitriteId(i),
             at(point((i * 37 % 500).toDouble(), (i * 91 % 500).toDouble())));
       }
-      many.db.engine.commit();
+      await many.db.engine.commit();
       expect(ix.tree.verify(), isEmpty);
       expect(ix.size, 500);
     });
@@ -276,11 +276,11 @@ void main() {
       expect(k.first.$2, 0.0);
     });
 
-    test('an update moves the entry and a remove retracts it', () {
-      c.put(CNitriteId(0), at(point(200, 200)));
+    test('an update moves the entry and a remove retracts it', () async {
+      await c.put(CNitriteId(0), at(point(200, 200)));
       expect(t.intersects(point(0, 0)), isNot(contains(0)));
       expect(t.intersects(point(200, 200)), [0]);
-      c.remove(CNitriteId(0));
+      await c.remove(CNitriteId(0));
       expect(t.intersects(point(200, 200)), isEmpty);
       expect(t.size, 50);
     });
@@ -312,7 +312,7 @@ void main() {
       expect(Spatial.intersects(donut, point(5, 5)), isFalse);
     });
 
-    test('crossing lines intersect, parallel ones do not', () {
+    test('crossing lines intersect, parallel ones do not', () async {
       expect(Spatial.intersects(line([(0, 0), (10, 10)]),
           line([(0, 10), (10, 0)])), isTrue);
       expect(Spatial.intersects(line([(0, 0), (10, 0)]),

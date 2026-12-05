@@ -34,7 +34,7 @@ CValue _scalar(Random r) {
 
 bool _numeric(CValue v) => v is CInt || v is CFloat;
 
-void _runSeed(int seed) {
+Future<void> _runSeed(int seed) async {
   final r = Random(seed);
   final c = Database().createCollection('q');
   final idx = c.createIndex(['v']);
@@ -47,11 +47,11 @@ void _runSeed(int seed) {
         'v': CArray([for (var j = r.nextInt(4); j > 0; j--) _scalar(r)]),
       if (k > 1) 'v': _scalar(r),
     });
-    c.put(CNitriteId(next), d);
+    await c.put(CNitriteId(next), d);
     live[next++] = d;
     if (r.nextInt(6) == 0) {
       final gone = live.keys.elementAt(r.nextInt(live.length));
-      c.remove(CNitriteId(gone));
+      await c.remove(CNitriteId(gone));
       live.remove(gone);
     }
   }
@@ -97,10 +97,10 @@ void _runSeed(int seed) {
 }
 
 void main() {
-  test('an index scan answers what a full scan answers', () {
+  test('an index scan answers what a full scan answers', () async {
     final n = int.tryParse(Platform.environment['QUERY_SEEDS'] ?? '') ?? 50;
     for (var seed = 0; seed < n; seed++) {
-      _runSeed(seed);
+      await _runSeed(seed);
     }
   });
 }

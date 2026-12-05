@@ -9,3 +9,9 @@ analyzer:
     strict-raw-types: true
   errors:
     todo: ignore
+linter:
+  rules:
+    # M9.2: the write API is async only; a dropped Future is a lost write.
+    - discarded_futures
+    - unawaited_futures
+    - avoid_void_async

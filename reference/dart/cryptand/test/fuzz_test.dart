@@ -25,7 +25,7 @@ String tmp(String tag) {
 /// A fixture with structure worth mutating: several segments, a value log, an
 /// index, a catalog and a name dictionary. A fixture of one segment fuzzes one
 /// decoder.
-Uint8List fixtureImage(String path) {
+Future<Uint8List> fixtureImage(String path) async {
   final db = Database(
       engine: Engine(pageSize: 4096, memtableEntries: 60, vlogMin: 256));
   final c = db.createCollection('orders');
@@ -33,7 +33,7 @@ Uint8List fixtureImage(String path) {
   const countries = ['de', 'fr', 'uk', 'in', 'us'];
   for (var i = 0; i < 300; i++) {
     final big = i % 10 == 0;
-    c.put(
+    await c.put(
         CNitriteId(i),
         CDoc({
           '_id': CNitriteId(i),
@@ -42,10 +42,10 @@ Uint8List fixtureImage(String path) {
           'note': CBytes(
               Uint8List(big ? 900 : 40)..fillRange(0, big ? 900 : 40, i % 251)),
         }));
-    if (i % 60 == 59) db.engine.flush();
+    if (i % 60 == 59) await db.engine.flush();
   }
   assert(idx.treeId != 0);
-  db.engine.flush();
+  await db.engine.flush();
   db.engine.drainCompaction();
   DatabaseFile.save(db, path);
   return File(path).readAsBytesSync();
@@ -54,14 +54,14 @@ Uint8List fixtureImage(String path) {
 /// Opens a mutant, verifies it, and **reads every document**. All three: the
 /// verifier walks structure and checksums, and the decoders that turn bytes
 /// into values only run when something reads.
-int readEverything(Uint8List mutant, String path) {
+Future<int> readEverything(Uint8List mutant, String path) async {
   File(path).writeAsBytesSync(mutant, flush: true);
   final db = DatabaseFile.open(path);
   try {
     return _readAll(db);
   } finally {
     try {
-      db.engine.close(flushMemtable: false);
+      await db.engine.close(flushMemtable: false);
     } on CryptandException {
       // a mutant may fail its close too; the handle is released regardless
     }
@@ -89,9 +89,9 @@ int _readAll(Database db) {
 }
 
 void main() {
-  test('the fixture has enough structure for a fuzz run to mean anything', () {
+  test('the fixture has enough structure for a fuzz run to mean anything', () async {
     final path = tmp('targets');
-    final image = fixtureImage(path);
+    final image = await fixtureImage(path);
     final targets = fuzzTargets(image, 4096);
     // Two superblock slots plus a header and a payload head per headed page.
     expect(targets.length, greaterThan(20),
@@ -101,13 +101,13 @@ void main() {
         greaterThan(8));
   });
 
-  test('a repaired checksum is what lets a mutation reach the decoder', () {
+  test('a repaired checksum is what lets a mutation reach the decoder', () async {
     // The control that makes the run above meaningful. `01-container.md` §3's
     // checksum is verified "before decompression and before decryption", so a
     // mutant with a stale checksum dies at the container gate and no decoder
     // sees a byte. This asserts the repair actually moves the population.
     final path = tmp('control');
-    final image = fixtureImage(path);
+    final image = await fixtureImage(path);
     final targets = fuzzTargets(image, 4096);
 
     var reachedWithRepair = 0;
@@ -122,16 +122,16 @@ void main() {
         if (!_pageDiffers(image, repaired, p, 4096)) continue;
         stale.setRange(p * 4096, p * 4096 + 4, image, p * 4096);
       }
-      if (_opens(repaired, path)) reachedWithRepair++;
-      if (_opens(stale, path)) reachedWithout++;
+      if (await _opens(repaired, path)) reachedWithRepair++;
+      if (await _opens(stale, path)) reachedWithout++;
     }
     expect(reachedWithRepair, greaterThan(reachedWithout),
         reason: 'if the repair changes nothing, this fuzzer measures CRC-32C');
   });
 
-  test('no mutant escapes the typed-error contract of §9.1', () {
+  test('no mutant escapes the typed-error contract of §9.1', () async {
     final path = tmp('run');
-    final image = fixtureImage(path);
+    final image = await fixtureImage(path);
     final mutantPath = tmp('mutant');
     // `-Dcryptand.fuzz.iterations` / `.seeds` widen the run without editing
     // it: CI runs the default, a soak run passes them and gets hours.
@@ -140,7 +140,7 @@ void main() {
     const seeds = int.fromEnvironment('cryptand.fuzz.seeds', defaultValue: 1);
     final report = FuzzReport();
     for (var s = 0; s < seeds; s++) {
-      final one = fuzzImage(
+      final one = await fuzzImage(
         image: image,
         pageSize: 4096,
         iterations: iterations,
@@ -175,7 +175,7 @@ bool _pageDiffers(Uint8List a, Uint8List b, int page, int pageSize) {
   return false;
 }
 
-bool _opens(Uint8List image, String path) {
+Future<bool> _opens(Uint8List image, String path) async {
   File(path).writeAsBytesSync(image, flush: true);
   try {
     // M5: segments are read on demand, so read them all, as the eager open
@@ -187,7 +187,7 @@ bool _opens(Uint8List image, String path) {
       }
     } finally {
       try {
-        e.close(flushMemtable: false);
+        await e.close(flushMemtable: false);
       } on CryptandException {
         // released regardless
       }

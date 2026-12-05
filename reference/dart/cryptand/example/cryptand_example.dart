@@ -9,7 +9,7 @@ import 'dart:io';
 
 import 'package:cryptand/cryptand.dart';
 
-void main() {
+void main() async {
   final dir = Directory.systemTemp.createTempSync('cryptand-example-');
   final path = '${dir.path}/people.cryptand';
 
@@ -22,7 +22,7 @@ void main() {
   final people = db.createCollection('people');
 
   for (var i = 0; i < 100; i++) {
-    people.put(
+    await people.put(
       CNitriteId(i),
       CDoc({
         'name': CStr('person-$i'),
@@ -30,7 +30,7 @@ void main() {
       }),
     );
   }
-  db.engine.flush();
+  await db.engine.flush();
   DatabaseFile.save(db, path);
 
   // --- read back -------------------------------------------------------

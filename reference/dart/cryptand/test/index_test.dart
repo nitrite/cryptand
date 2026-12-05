@@ -160,11 +160,11 @@ void main() {
     late Database db;
     late Collection c;
 
-    setUp(() {
+    setUp(() async {
       db = Database();
       c = db.createCollection('orders');
       for (var i = 0; i < 200; i++) {
-        c.put(
+        await c.put(
             CNitriteId(i),
             doc({
               'city': CStr('city${(i % 10).toString().padLeft(2, '0')}'),
@@ -295,70 +295,70 @@ void main() {
       c = db.createCollection('orders');
     });
 
-    test('an update removes the old entries and writes the new ones', () {
+    test('an update removes the old entries and writes the new ones', () async {
       final idx = c.createIndex(['city']);
-      c.put(const CNitriteId(1), doc({'city': const CStr('paris')}));
+      await c.put(const CNitriteId(1), doc({'city': const CStr('paris')}));
       expect(c.lookup(idx, IndexScan.eqPrefix([const CStr('paris')])).toList(),
           [const CNitriteId(1)]);
-      c.put(const CNitriteId(1), doc({'city': const CStr('berlin')}));
+      await c.put(const CNitriteId(1), doc({'city': const CStr('berlin')}));
       expect(c.lookup(idx, IndexScan.eqPrefix([const CStr('paris')])), isEmpty);
       expect(c.lookup(idx, IndexScan.eqPrefix([const CStr('berlin')])).toList(),
           [const CNitriteId(1)]);
     });
 
-    test('a delete removes every entry the document produced', () {
+    test('a delete removes every entry the document produced', () async {
       final idx = c.createIndex(['tags']);
-      c.put(
+      await c.put(
           const CNitriteId(1),
           doc({
             'tags': CArray([const CStr('red'), const CStr('blue')])
           }));
       expect(c.lookupCovering(idx, IndexScan.all()).length, 2);
-      c.remove(const CNitriteId(1));
+      await c.remove(const CNitriteId(1));
       expect(c.lookupCovering(idx, IndexScan.all()), isEmpty);
     });
 
-    test('a unique index refuses a duplicate', () {
+    test('a unique index refuses a duplicate', () async {
       final idx = c.createIndex(['email'], indexType: IndexType.unique);
-      c.put(const CNitriteId(1), doc({'email': const CStr('a@b.c')}));
+      await c.put(const CNitriteId(1), doc({'email': const CStr('a@b.c')}));
       expect(
           () => c.put(const CNitriteId(2), doc({'email': const CStr('a@b.c')})),
           throwsA(isA<InvalidArgumentException>()));
       // Updating the same document is not a duplicate.
-      c.put(const CNitriteId(1),
+      await c.put(const CNitriteId(1),
           doc({'email': const CStr('a@b.c'), 'x': CInt.i32(1)}));
       expect(c.lookup(idx, IndexScan.eqPrefix([const CStr('a@b.c')])).toList(),
           [const CNitriteId(1)]);
     });
 
-    test('a unique index treats every NULL as distinct', () {
+    test('a unique index treats every NULL as distinct', () async {
       // The SQL convention, which all three SDKs already follow.
       c.createIndex(['email'], indexType: IndexType.unique);
-      c.put(const CNitriteId(1), doc({'x': CInt.i32(1)}));
-      c.put(const CNitriteId(2), doc({'x': CInt.i32(2)}));
+      await c.put(const CNitriteId(1), doc({'x': CInt.i32(1)}));
+      await c.put(const CNitriteId(2), doc({'x': CInt.i32(2)}));
       expect(c.all.length, 2);
     });
 
-    test('creating an index backfills every document already present', () {
+    test('creating an index backfills every document already present', () async {
       for (var i = 0; i < 50; i++) {
-        c.put(CNitriteId(i), doc({'city': CStr('city${i % 5}')}));
+        await c.put(CNitriteId(i), doc({'city': CStr('city${i % 5}')}));
       }
       final idx = c.createIndex(['city']);
       expect(c.lookup(idx, IndexScan.eqPrefix([const CStr('city2')])).length, 10);
     });
 
-    test('an index entry carries no value bytes', () {
+    test('an index entry carries no value bytes', () async {
       // section 1: value = EMPTY, value_kind 3, zero bytes. So adding indexes
       // adds index *keys* and nothing at all to the segment's value bytes.
       final d = doc({'city': const CStr('paris'), 'tag': const CStr('x')});
       final bare = Database()..createCollection('o');
-      bare.collection('o')!.put(const CNitriteId(1), d);
-      bare.engine.flush();
+      await bare.collection('o')!.put(const CNitriteId(1), d);
+      await bare.engine.flush();
 
       c.createIndex(['city']);
       c.createIndex(['tag']);
-      c.put(const CNitriteId(1), d);
-      db.engine.flush();
+      await c.put(const CNitriteId(1), d);
+      await db.engine.flush();
 
       expect(db.engine.extents.values.last.header.valueBytes,
           bare.engine.extents.values.last.header.valueBytes);

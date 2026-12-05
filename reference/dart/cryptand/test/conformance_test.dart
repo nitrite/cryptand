@@ -133,7 +133,7 @@ void main() {
 
   group('cke/values', () {
     final v = load('cke/values');
-    test('every case encodes to its recorded bytes', () {
+    test('every case encodes to its recorded bytes', () async {
       for (final c in v['cases']! as List) {
         final m = c as Map<String, Object?>;
         final value = build(m['value']! as Map<String, Object?>);
@@ -163,7 +163,7 @@ void main() {
 
   group('numbers/torture', () {
     final v = load('numbers/torture');
-    test('every entry encodes to its recorded bytes', () {
+    test('every entry encodes to its recorded bytes', () async {
       for (final e in v['entries']! as List) {
         final m = e as Map<String, Object?>;
         final value = build(m['value']! as Map<String, Object?>);
@@ -182,7 +182,7 @@ void main() {
       expect(sorted.length, v['count']);
     });
 
-    test('the three lossy decodings decode as recorded', () {
+    test('the three lossy decodings decode as recorded', () async {
       for (final l in v['lossy_decodings']! as List) {
         final m = l as Map<String, Object?>;
         final got = decodeKey(unhex(m['cke']! as String));
@@ -198,7 +198,7 @@ void main() {
 
   group('cve/values', () {
     final v = load('cve/values');
-    test('every case encodes to its recorded bytes', () {
+    test('every case encodes to its recorded bytes', () async {
       for (final c in v['cases']! as List) {
         final m = c as Map<String, Object?>;
         final value = build(m['value']! as Map<String, Object?>);
@@ -476,7 +476,7 @@ void main() {
 
   group('index/layout', () {
     final v = load('index/layout');
-    test('every index entry key reproduces', () {
+    test('every index entry key reproduces', () async {
       for (final e in v['entries']! as List) {
         final m = e as Map<String, Object?>;
         final value = build(m['indexed_value']! as Map<String, Object?>);
@@ -509,7 +509,7 @@ void main() {
   group('index/entries', () {
     final v = load('index/entries');
 
-    test('every case reproduces its keys byte for byte', () {
+    test('every case reproduces its keys byte for byte', () async {
       for (final c in v['cases']! as List) {
         final m = c as Map<String, Object?>;
         final idx = IndexDescriptor(

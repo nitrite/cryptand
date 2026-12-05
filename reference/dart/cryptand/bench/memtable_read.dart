@@ -15,7 +15,7 @@ library;
 
 import 'package:cryptand/cryptand.dart';
 
-void main() {
+void main() async {
   print('# reads served from the memtable, by number of pending writes.');
   print('# `us per read` is an observation; the SHAPE of the column is the '
       'result.');
@@ -31,7 +31,7 @@ void main() {
     // writes — which is the whole point.
     final c = db.createCollection('docs');
     for (var i = 0; i < n; i++) {
-      c.put(CNitriteId(i), CDoc({'body': CStr('row $i')}));
+      await c.put(CNitriteId(i), CDoc({'body': CStr('row $i')}));
     }
     const reads = 20000;
     final sw = Stopwatch()..start();

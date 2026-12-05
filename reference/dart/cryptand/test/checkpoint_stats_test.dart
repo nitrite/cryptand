@@ -17,19 +17,19 @@ void main() {
   setUp(() => dict = benchDict());
 
   group('checkpoints, spec/13-operations.md section 1', () {
-    Engine seeded({int n = 200}) {
+    Future<Engine> seeded({int n = 200}) async {
       final e = Engine(memtableEntries: 100, vlogMin: 1024);
       for (var i = 0; i < n; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.flush();
+      await e.flush();
       return e;
     }
 
-    test('a checkpoint captures eight roots and NOT checkpoint_root', () {
+    test('a checkpoint captures eight roots and NOT checkpoint_root', () async {
       // Section 1: checkpoint_root "is deliberately not captured: restoring a
       // checkpoint must not delete the other checkpoints".
-      final e = seeded();
+      final e = await seeded();
       final c = e.createCheckpoint('before-migration', nowMs: 1000);
       expect(c.capturesCheckpointRoot, isFalse);
       expect(c.snapshot.checkpointRoot, 0);
@@ -43,18 +43,18 @@ void main() {
       expect(back.manifestRoot, c.manifestRoot);
     });
 
-    test('restore rolls back the data and keeps the counters', () {
+    test('restore rolls back the data and keeps the counters', () async {
       // Section 1's security-relevant MUST: "Restore rolls back roots, never
       // counters." Rolling next_nonce back would reissue nonces the abandoned
       // commits already used against pages still in the file.
-      final e = seeded(n: 100);
+      final e = await seeded(n: 100);
       e.createCheckpoint('undo', nowMs: 1000);
       final seqAtCheckpoint = e.visibleSeq;
 
       for (var i = 100; i < 200; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.flush();
+      await e.flush();
       final seqAfter = e.visibleSeq;
       final nextSegBefore = e.extents.length;
       expect(e.get(tree, const CNitriteId(150)), isNotNull);
@@ -69,8 +69,8 @@ void main() {
       expect(e.visibleSeq, seqAtCheckpoint);
       // Counters did not move backwards: the next write gets a fresh seq
       // above everything the abandoned commits used.
-      e.put(tree, const CNitriteId(999), doc(dict, 999));
-      e.flush();
+      await e.put(tree, const CNitriteId(999), doc(dict, 999));
+      await e.flush();
       expect(e.visibleSeq, greaterThan(seqAfter),
           reason: 'next_seq survived the restore, as ids that are never '
               'reused must');
@@ -78,13 +78,13 @@ void main() {
       expect(nextSegBefore, greaterThan(0));
     });
 
-    test('a restore does not delete the other checkpoints', () {
-      final e = seeded(n: 50);
+    test('a restore does not delete the other checkpoints', () async {
+      final e = await seeded(n: 50);
       e.createCheckpoint('a', nowMs: 1000);
       for (var i = 50; i < 100; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, i));
+        await e.put(tree, CNitriteId(i), doc(dict, i));
       }
-      e.flush();
+      await e.flush();
       e.createCheckpoint('b', nowMs: 2000);
       e.restore('a');
       expect(e.checkpoints.all.map((c) => c.name).toList()..sort(),
@@ -92,30 +92,30 @@ void main() {
           reason: 'checkpoint_root is not restored, so siblings survive');
     });
 
-    test('open_at yields a read-only view at the checkpoint', () {
-      final e = seeded(n: 50);
+    test('open_at yields a read-only view at the checkpoint', () async {
+      final e = await seeded(n: 50);
       e.createCheckpoint('mark', nowMs: 1000);
       for (var i = 0; i < 50; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, 900 + i));
+        await e.put(tree, CNitriteId(i), doc(dict, 900 + i));
       }
-      e.flush();
+      await e.flush();
       final s = e.openAt('mark');
       expect(e.get(tree, const CNitriteId(10), at: s), doc(dict, 10));
       expect(e.get(tree, const CNitriteId(10)), doc(dict, 910));
       e.release(s);
     });
 
-    test('a checkpoint pins retention exactly as a live reader does', () {
-      final e = seeded(n: 50);
+    test('a checkpoint pins retention exactly as a live reader does', () async {
+      final e = await seeded(n: 50);
       e.createCheckpoint('pin', nowMs: 1000);
       final pinnedSeq = e.visibleSeq;
       for (var i = 0; i < 50; i++) {
-        e.put(tree, CNitriteId(i), doc(dict, 900 + i));
+        await e.put(tree, CNitriteId(i), doc(dict, 900 + i));
       }
-      e.flush();
+      await e.flush();
       expect(e.minRetainedSeq, pinnedSeq,
           reason: 'the checkpoint holds the watermark down');
-      e.compact();
+      await e.compact();
       // The pinned versions survived, so the checkpoint still resolves.
       final s = e.openAt('pin');
       expect(e.get(tree, const CNitriteId(10), at: s), doc(dict, 10));
@@ -125,8 +125,8 @@ void main() {
       expect(e.minRetainedSeq, e.visibleSeq);
     });
 
-    test('expires is honoured', () {
-      final e = seeded(n: 20);
+    test('expires is honoured', () async {
+      final e = await seeded(n: 20);
       e.createCheckpoint('temp', expires: 5000, nowMs: 1000);
       e.createCheckpoint('keep', nowMs: 1000);
       expect(e.dropExpiredCheckpoints(4000), isEmpty);
@@ -134,13 +134,13 @@ void main() {
       expect(e.checkpoints.all.map((c) => c.name), ['keep']);
     });
 
-    test('the space limit refuses a checkpoint that would pin too much', () {
+    test('the space limit refuses a checkpoint that would pin too much', () async {
       final e = Engine(memtableEntries: 50, vlogMin: 128)
         ..checkpointSpaceLimitPct = 1;
       for (var i = 0; i < 400; i++) {
-        e.put(tree, CNitriteId(i % 20), doc(dict, i));
+        await e.put(tree, CNitriteId(i % 20), doc(dict, i));
       }
-      e.flush();
+      await e.flush();
       // The fixture needs *dead* bytes, and only a compaction that reaches the
       // last level produces them: it is what drops superseded versions and
       // promotes the survivors, leaving the hot run's 380 older records dead
@@ -148,16 +148,15 @@ void main() {
       // limit has nothing to refuse — the test used to pass because promotion
       // ran on every compaction, which `spec/04-segments.md` §6.3 confines to
       // the last level.
-      e.compact();
+      await e.compact();
       // F-237: `compact()` now promotes and reclaims the hot run, so the dead
       // bytes come from a second round of overwrites that a compaction has
       // observed superseded, still in the open hot run.
       for (var i = 0; i < 400; i++) {
-        e.put(tree, CNitriteId(i % 20), doc(dict, i));
+        await e.put(tree, CNitriteId(i % 20), doc(dict, i));
       }
-      e
-        ..flush()
-        ..drainCompaction();
+      await e.flush();
+      e.drainCompaction();
       expect(e.checkpointWouldPin(), greaterThan(0),
           reason: 'a limit test needs something to be over the limit');
       expect(() => e.createCheckpoint('big', nowMs: 1000),
@@ -167,8 +166,8 @@ void main() {
           returnsNormally);
     });
 
-    test('a duplicate name is refused', () {
-      final e = seeded(n: 10);
+    test('a duplicate name is refused', () async {
+      final e = await seeded(n: 10);
       e.createCheckpoint('x', nowMs: 1);
       expect(() => e.createCheckpoint('x', nowMs: 2),
           throwsA(isA<InvalidArgumentException>()));
@@ -179,14 +178,14 @@ void main() {
     late Database db;
     late Collection c;
 
-    setUp(() {
+    setUp(() async {
       db = Database();
       c = db.createCollection('orders');
       // country is very low cardinality; email is unique. A planner choosing
       // on "is it unique" picks email even when the query barely constrains
       // it -- section 06 section 7.1's worked complaint.
       for (var i = 0; i < 300; i++) {
-        c.put(
+        await c.put(
             CNitriteId(i),
             CDoc({
               'country': CStr(['fr', 'de', 'us'][i % 3]),
@@ -281,7 +280,7 @@ void main() {
 
   group('MANDATORY: the stale-version test (spec/11-conformance.md section 6)',
       () {
-    test('a lower level with a higher max_seq must not win', () {
+    test('a lower level with a higher max_seq must not win', () async {
       // "Build a file in which a segment at a *lower* level has a higher
       // max_seq than a segment above it, from an unrelated key, while both
       // cover the queried key. A reader that resolves candidates by segment
@@ -295,19 +294,19 @@ void main() {
       // The queried key, written early. 505 is deliberately NOT a multiple of
       // 10: an earlier version of this test used 500, which the padding loop
       // below then overwrote, so the test was measuring its own fixture.
-      e.put(tree, const CNitriteId(505), doc(dict, 1));
+      await e.put(tree, const CNitriteId(505), doc(dict, 1));
       // Padding so the segment covers a wide range.
       for (var i = 0; i < 100; i++) {
-        e.put(tree, CNitriteId(i * 10), doc(dict, i));
+        await e.put(tree, CNitriteId(i * 10), doc(dict, i));
       }
-      e.flush();
-      e.compact(); // everything to the last level
+      await e.flush();
+      await e.compact(); // everything to the last level
 
       // Now a NEWER write of an UNRELATED key, which lands above the last
       // level and gives that segment a higher max_seq than the one below --
       // while the key we query lives only in the lower segment.
-      e.put(tree, const CNitriteId(999999), doc(dict, 77));
-      e.flush();
+      await e.put(tree, const CNitriteId(999999), doc(dict, 77));
+      await e.flush();
 
       final upper = e.refsAt(0);
       final lower = e.refsAt(e.lastLevel);
@@ -324,8 +323,8 @@ void main() {
 
       // And with a newer version of the queried key added above, the newer
       // one must win -- by its own seq, not by which segment it sits in.
-      e.put(tree, const CNitriteId(505), doc(dict, 2));
-      e.flush();
+      await e.put(tree, const CNitriteId(505), doc(dict, 2));
+      await e.flush();
       expect(e.get(tree, const CNitriteId(505)), doc(dict, 2));
     });
   });

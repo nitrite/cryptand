@@ -44,10 +44,10 @@ typedef Shape = ({
   double fpr,
 });
 
-Shape run(int docs,
+Future<Shape> run(int docs,
     {required LevelPolicy levels,
     required bool filters,
-    bool earlyExit = true}) {
+    bool earlyExit = true}) async {
   final dict = benchDict();
   final e = Engine(
     memtableEntries: 2000,
@@ -62,7 +62,7 @@ Shape run(int docs,
   // L0 segments it flushes overlap each other and every level below.
   final order = [for (var i = 0; i < docs; i++) i]..shuffle(Random(7));
   for (final i in order) {
-    e.put(benchTree, CNitriteId(snowflakeId(i)),
+    await e.put(benchTree, CNitriteId(snowflakeId(i)),
         encodeValue(benchDoc(i), dict: dict));
   }
   // Updates put newer versions of already-settled keys into the upper levels,
@@ -70,10 +70,10 @@ Shape run(int docs,
   final rw = Random(11);
   for (var i = 0; i < docs ~/ 2; i++) {
     final k = rw.nextInt(docs);
-    e.put(benchTree, CNitriteId(snowflakeId(k)),
+    await e.put(benchTree, CNitriteId(snowflakeId(k)),
         encodeValue(benchDoc(k), dict: dict));
   }
-  e.flush();
+  await e.flush();
   // Let the level policy settle. This is NOT `compact()` -- that would flatten
   // everything into the disjoint last level and make the claim vacuous. It is
   // the background cascade a real engine runs on its own; since phase 9 a
@@ -107,7 +107,7 @@ Shape run(int docs,
     mean: s.mean,
     levels: shape.toString().trim(),
     fpr: e.filterAdmitted == 0
-        ? 0
+        ? 0.0
         : e.filterFalsePositives / e.filterAdmitted,
   );
 }
@@ -118,7 +118,7 @@ String row(String label, Shape r) =>
     '| ${r.p999.toString().padRight(5)} | ${r.max.toString().padRight(4)} '
     '| ${r.mean.toStringAsFixed(2).padRight(5)} | ${r.levels} |';
 
-void main() {
+void main() async {
   const header = '| shape                      | docs     | p50  | p99  '
       '| p99.9 | max  | mean  | levels |\n'
       '| ---                        | ---      | ---  | ---  '
@@ -135,7 +135,7 @@ void main() {
   final sizes = [10000, 25000, 50000, 100000, 200000];
   final results = <int, Shape>{};
   for (final n in sizes) {
-    final r = run(n, levels: desktop, filters: true);
+    final r = await run(n, levels: desktop, filters: true);
     results[n] = r;
     print(row('range-partitioned', r));
   }
@@ -150,13 +150,13 @@ void main() {
     print('Controls, at $n documents (shape $groups):\n');
     print(header);
     print(row('range-partitioned', results[n]!));
-    print(row('no filter', run(n, levels: desktop, filters: false)));
+    print(row('no filter', await run(n, levels: desktop, filters: false)));
     print(row('plain tiering',
-        run(n, levels: desktop.plainTiered, filters: true)));
+        await run(n, levels: desktop.plainTiered, filters: true)));
     print(row('neither',
-        run(n, levels: desktop.plainTiered, filters: false)));
+        await run(n, levels: desktop.plainTiered, filters: false)));
     print(row('plain tiering, no early exit',
-        run(n,
+        await run(n,
             levels: desktop.plainTiered,
             filters: true,
             earlyExit: false)));
@@ -169,7 +169,7 @@ void main() {
   print(header);
   for (final n in sizes) {
     print(row('no early exit',
-        run(n, levels: desktop, filters: true, earlyExit: false)));
+        await run(n, levels: desktop, filters: true, earlyExit: false)));
   }
   print('');
 

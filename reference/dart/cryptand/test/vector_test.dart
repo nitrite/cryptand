@@ -221,25 +221,25 @@ void main() {
   });
 
   group('the index, sections 6 and 8', () {
-    (Collection, VectorIndex) build() {
+    Future<(Collection, VectorIndex)> build() async {
       final db = Database();
       final c = db.createCollection('c');
       final idx = c.createVectorIndex('emb', dim: 2, initialSlots: 4);
       for (var i = 1; i <= 20; i++) {
-        c.put(CNitriteId(i), CDoc({'emb': CVector.f32([i.toDouble(), 0])}));
+        await c.put(CNitriteId(i), CDoc({'emb': CVector.f32([i.toDouble(), 0])}));
       }
       return (c, idx);
     }
 
-    test('the two maps are exact inverses', () {
+    test('the two maps are exact inverses', () async {
       // Section 6: "a verifier checks that they are exact inverses."
-      final (_, idx) = build();
+      final (_, idx) = await build();
       expect(idx.verifyMaps(), isEmpty);
       expect(idx.size, 20);
     });
 
-    test('search is ordered nearest first with true distances', () {
-      final (_, idx) = build();
+    test('search is ordered nearest first with true distances', () async {
+      final (_, idx) = await build();
       final r = idx.search([0, 0], 3);
       expect(r.map((e) => e.$1), [1, 2, 3]);
       expect(r[0].$2, closeTo(1, 1e-6));
@@ -249,11 +249,11 @@ void main() {
       }
     });
 
-    test('a deleted document disappears IMMEDIATELY, before consolidation', () {
+    test('a deleted document disappears IMMEDIATELY, before consolidation', () async {
       // Section 6: "A search MUST skip a slot with no document mapping".
-      final (c, idx) = build();
+      final (c, idx) = await build();
       expect(idx.search([0, 0], 1).single.$1, 1);
-      c.remove(CNitriteId(1));
+      await c.remove(CNitriteId(1));
       expect(idx.search([0, 0], 1).single.$1, 2,
           reason: 'the deleted document is gone from results at once');
       expect(idx.verifyMaps(), isEmpty,
@@ -262,26 +262,26 @@ void main() {
       expect(idx.region.readVector(1), isNotEmpty);
     });
 
-    test('a filter excludes documents without breaking the ordering', () {
-      final (_, idx) = build();
+    test('a filter excludes documents without breaking the ordering', () async {
+      final (_, idx) = await build();
       final r = idx.search([0, 0], 3, filter: (d) => d.isEven);
       expect(r.map((e) => e.$1), [2, 4, 6]);
     });
 
-    test('the graph grows the region and links every slot', () {
+    test('the graph grows the region and links every slot', () async {
       // initialSlots 4: twenty documents doubled the region three times.
-      final (_, idx) = build();
+      final (_, idx) = await build();
       expect(idx.region.slotCount, greaterThan(20));
       for (var s = 2; s <= 20; s++) {
         expect(idx.neighbours(s), isNotEmpty, reason: 'slot $s is linked');
       }
     });
 
-    test('entry points live in the descriptor, not in the tree', () {
+    test('entry points live in the descriptor, not in the tree', () async {
       // Section 5: "The entry point(s) for a search are in the descriptor, not
       // in the tree, so a search starts with zero tree lookups."
-      final (c, idx) = build();
-      c.db.engine.commit();
+      final (c, idx) = await build();
+      await c.db.engine.commit();
       final eps = c.db.catalog.get(idx.name)!.param('entry_points') as CArray;
       expect(eps.items, isNotEmpty);
     });

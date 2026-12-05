@@ -94,13 +94,13 @@ class Interop {
     return Interop(db, data, dictTree, index, idx, names);
   }
 
-  int intern(String name) {
+  Future<int> intern(String name) async {
     final existing = names.idOf(name);
     if (existing != null) return existing;
     final id = names.intern(name);
     // §5.3: a writer MUST write new dictionary entries in the **same commit**
     // as the document that first uses them.
-    e.put(dict, CInt.of(NumType.u32, id), encodeValue(CStr(name)));
+    await e.put(dict, CInt.of(NumType.u32, id), encodeValue(CStr(name)));
     return id;
   }
 
@@ -109,23 +109,23 @@ class Interop {
     return v == null ? null : decodeValue(v, dict: names) as CDoc;
   }
 
-  void put(CDoc doc) {
+  Future<void> put(CDoc doc) async {
     final id = (doc['_id']! as CNitriteId).id;
     for (final name in doc.fields.keys) {
-      intern(name);
+      await intern(name);
     }
     if (index != 0) {
       final prev = read(id);
       if (prev != null) {
         for (final k in indexKeysFor(idx!, prev, CNitriteId(id))) {
-          e.remove(index, decodeKey(k));
+          await e.remove(index, decodeKey(k));
         }
       }
       for (final k in indexKeysFor(idx!, doc, CNitriteId(id))) {
-        e.putEmpty(index, decodeKey(k));
+        await e.putEmpty(index, decodeKey(k));
       }
     }
-    e.put(data, CNitriteId(id), encodeValue(doc, dict: names));
+    await e.put(data, CNitriteId(id), encodeValue(doc, dict: names));
   }
 
   List<(int, String, Uint8List)> rows() {
@@ -149,7 +149,7 @@ class Interop {
   }
 }
 
-void cmdWrite(String path) {
+Future<void> cmdWrite(String path) async {
   final f = File(path);
   if (f.existsSync()) f.deleteSync();
   final db = keyArg == null
@@ -183,13 +183,13 @@ void cmdWrite(String path) {
       IndexDescriptor.fromDescriptor(idxDesc), NameDict());
   // §5.4: the reserved names SHOULD occupy `name_id` 1..5 in every data tree.
   for (final r in ['_id', '_revision', '_modified', '_source', '_type']) {
-    io.intern(r);
+    await io.intern(r);
   }
   for (var i = 0; i < n; i++) {
-    io.put(document(i));
-    if (i % 120 == 119) db.engine.flush();
+    await io.put(document(i));
+    if (i % 120 == 119) await db.engine.flush();
   }
-  db.engine.flush();
+  await db.engine.flush();
   DatabaseFile.save(db, path, writerId: 'cryptand-dart/1.0.0');
   stdout.writeln('wrote $n documents to $path');
 }
@@ -215,7 +215,7 @@ void cmdRead(String path) {
   }
 }
 
-void cmdMutate(String path, String tag) {
+Future<void> cmdMutate(String path, String tag) async {
   final io = Interop.open(path);
   var updated = 0;
   var deleted = 0;
@@ -225,28 +225,28 @@ void cmdMutate(String path, String tag) {
       if (prev != null) {
         if (io.index != 0) {
           for (final k in indexKeysFor(io.idx!, prev, CNitriteId(i))) {
-            io.e.remove(io.index, decodeKey(k));
+            await io.e.remove(io.index, decodeKey(k));
           }
         }
-        io.e.remove(io.data, CNitriteId(i));
+        await io.e.remove(io.data, CNitriteId(i));
         deleted++;
       }
     } else if (i % 7 == 0) {
       final note = Uint8List(300)..fillRange(0, 300, 0x2E);
       final tagBytes = encodeUtf8Strict(tag);
       note.setRange(0, tagBytes.length, tagBytes);
-      io.put(document(i, note: note));
+      await io.put(document(i, note: note));
       updated++;
     }
   }
   for (var i = n; i < n + 50; i++) {
-    io.put(document(i));
+    await io.put(document(i));
   }
   // A field name neither the fixture nor the other side has seen, which
   // exercises §5.3's "on encountering an unknown `name_id` it MUST re-read the
   // dictionary tree before failing".
-  io.intern('touched_by_$tag');
-  io.e.flush();
+  await io.intern('touched_by_$tag');
+  await io.e.flush();
   DatabaseFile.save(io.db, path, writerId: 'cryptand-dart/1.0.0');
   stdout.writeln('mutated by $tag: $updated updated, $deleted deleted, '
       '50 inserted');
@@ -311,18 +311,18 @@ CDoc textDoc(int id, int n, String body) => CDoc({
       'body': CStr(body),
     });
 
-void cmdWriteText(String path) {
+Future<void> cmdWriteText(String path) async {
   DatabaseFile.save(Database(engine: Engine()), path);
   final db = DatabaseFile.open(path);
   final c = db.createCollection('notes');
   for (var n = 0; n < 100; n++) {
-    c.put(CNitriteId(n + 1), textDoc(n + 1, n, textBody(n)));
+    await c.put(CNitriteId(n + 1), textDoc(n + 1, n, textBody(n)));
   }
   c.createFullTextIndex(['body'], analyzer: Analyzer(stopwords: ['the']));
   for (var n = 100; n < textDocs; n++) {
-    c.put(CNitriteId(n + 1), textDoc(n + 1, n, textBody(n)));
+    await c.put(CNitriteId(n + 1), textDoc(n + 1, n, textBody(n)));
   }
-  db.engine.close();
+  await db.engine.close();
   print('wrote $textDocs text documents to $path');
 }
 
@@ -336,7 +336,7 @@ Map<int, (int, String)> textLive(Collection c) => {
           )
     };
 
-void cmdMutateText(String path, String tag) {
+Future<void> cmdMutateText(String path, String tag) async {
   final db = DatabaseFile.open(path, key: keyArg);
   final c = db.collection('notes')!;
   var maxId = 0, maxN = 0;
@@ -344,19 +344,19 @@ void cmdMutateText(String path, String tag) {
     if (id > maxId) maxId = id;
     if (n > maxN) maxN = n;
     if (n % 10 == 3) {
-      c.remove(CNitriteId(id));
+      await c.remove(CNitriteId(id));
     } else if (n % 10 == 5) {
-      c.put(CNitriteId(id), textDoc(id, n, 'moved${n % 5} x${n % 11} common $tag'));
+      await c.put(CNitriteId(id), textDoc(id, n, 'moved${n % 5} x${n % 11} common $tag'));
     }
   }
   for (var k = 1; k <= 50; k++) {
-    c.put(CNitriteId(maxId + k), textDoc(maxId + k, maxN + k, textBody(maxN + k)));
+    await c.put(CNitriteId(maxId + k), textDoc(maxId + k, maxN + k, textBody(maxN + k)));
   }
-  db.engine.close();
+  await db.engine.close();
   print('mutated $path');
 }
 
-int cmdCheckText(String path) {
+Future<int> cmdCheckText(String path) async {
   final db = DatabaseFile.open(path, key: keyArg);
   final c = db.collection('notes')!;
   final live = textLive(c);
@@ -388,13 +388,13 @@ int cmdCheckText(String path) {
     }
     hits += got.length;
   }
-  db.engine.close(flushMemtable: false);
+  await db.engine.close(flushMemtable: false);
   print('documents ${live.length}, hits $hits');
   print('text: ${bad == 0 ? 'ok' : '$bad wrong answers'}');
   return bad == 0 ? 0 : 1;
 }
 
-void main(List<String> args) {
+void main(List<String> args) async {
   halfArg = args.contains('--half');
   args = [for (final a in args) if (a != '--half') a];
   final pw = args.indexOf('--password');
@@ -418,7 +418,7 @@ void main(List<String> args) {
   try {
     switch (args[0]) {
       case 'write':
-        cmdWrite(args[1]);
+        await cmdWrite(args[1]);
       case 'read':
         cmdRead(args[1]);
       case 'mutate':
@@ -426,21 +426,21 @@ void main(List<String> args) {
           stderr.writeln('mutate needs a tag');
           exit(2);
         }
-        cmdMutate(args[1], args[2]);
+        await cmdMutate(args[1], args[2]);
       case 'verify':
         exit(cmdVerify(args[1]));
       case 'write-indexed':
-        cmdWriteIndexed(args[1]);
+        await cmdWriteIndexed(args[1]);
       case 'check-indexed':
-        exit(cmdCheckIndexed(args[1]));
+        exit(await cmdCheckIndexed(args[1]));
       case 'mutate-indexed':
-        cmdMutateIndexed(args[1]);
+        await cmdMutateIndexed(args[1]);
       case 'write-text':
-        cmdWriteText(args[1]);
+        await cmdWriteText(args[1]);
       case 'mutate-text':
-        cmdMutateText(args[1], args[2]);
+        await cmdMutateText(args[1], args[2]);
       case 'check-text':
-        exit(cmdCheckText(args[1]));
+        exit(await cmdCheckText(args[1]));
       case 'encrypt':
         // F-072, gate step 7: `--key` is the new raw key; `--half` stops
         // right after the switch, nothing rewritten yet.
@@ -449,7 +449,7 @@ void main(List<String> args) {
         if (!halfArg) {
           while (db.convertStep()) {}
         }
-        db.engine.close();
+        await db.engine.close();
       case 'decrypt':
         // Gate step 8: `--half` stops after one conversion step.
         final db = DatabaseFile.open(args[1], key: keyArg)
@@ -459,11 +459,11 @@ void main(List<String> args) {
         } else {
           while (db.convertStep()) {}
         }
-        db.engine.close();
+        await db.engine.close();
       case 'rotate':
         // F-072: copy-and-swap to the raw key args[2] (gate step 9).
         final hex = args[2];
-        DatabaseFile.rotateMasterKey(
+        await DatabaseFile.rotateMasterKey(
                 DatabaseFile.open(args[1], key: keyArg),
                 [
                   for (var i = 0; i + 1 < hex.length; i += 2)
@@ -501,16 +501,16 @@ CDoc indexedDoc(int id, int n) => CDoc({
       'embedding': CVector.f32([n.toDouble(), -n.toDouble(), n * 0.5, 1]),
     });
 
-void cmdWriteIndexed(String path) {
+Future<void> cmdWriteIndexed(String path) async {
   DatabaseFile.save(Database(engine: Engine()), path);
   final db = DatabaseFile.open(path);
   final c = db.createCollection('places');
   c.createSpatialIndex('at');
   c.createVectorIndex('embedding', dim: 4, initialSlots: 16);
   for (var n = 0; n < indexedCount; n++) {
-    c.put(CNitriteId(n + 1), indexedDoc(n + 1, n));
+    await c.put(CNitriteId(n + 1), indexedDoc(n + 1, n));
   }
-  db.engine.close();
+  await db.engine.close();
   print('wrote $indexedCount indexed documents to $path');
 }
 
@@ -522,7 +522,7 @@ Map<int, int> indexedLive(Collection c) => {
               ((doc.fields['n'] as CInt).negative ? -1 : 1): (id as CNitriteId).id
     };
 
-int cmdCheckIndexed(String path) {
+Future<int> cmdCheckIndexed(String path) async {
   final db = DatabaseFile.open(path, key: keyArg);
   final c = db.collection('places')!;
   final live = indexedLive(c);
@@ -542,13 +542,13 @@ int cmdCheckIndexed(String path) {
       ]))
       .length;
   if (inTree != live.length || vx.size != live.length) bad++;
-  db.engine.close(flushMemtable: false);
+  await db.engine.close(flushMemtable: false);
   print('documents ${live.length}, spatial $inTree, vector ${vx.size}');
   print('indexed: ${bad == 0 ? 'ok' : '$bad wrong answers'}');
   return bad == 0 ? 0 : 1;
 }
 
-void cmdMutateIndexed(String path) {
+Future<void> cmdMutateIndexed(String path) async {
   final db = DatabaseFile.open(path, key: keyArg);
   final c = db.collection('places')!;
   final live = indexedLive(c);
@@ -556,11 +556,11 @@ void cmdMutateIndexed(String path) {
   for (final MapEntry(key: n, value: id) in live.entries) {
     if (id > maxId) maxId = id;
     if (n > maxN) maxN = n;
-    if (n % 10 == 3) c.remove(CNitriteId(id));
+    if (n % 10 == 3) await c.remove(CNitriteId(id));
   }
   for (var k = 1; k <= 50; k++) {
-    c.put(CNitriteId(maxId + k), indexedDoc(maxId + k, maxN + k));
+    await c.put(CNitriteId(maxId + k), indexedDoc(maxId + k, maxN + k));
   }
-  db.engine.close();
+  await db.engine.close();
   print('mutated $path');
 }

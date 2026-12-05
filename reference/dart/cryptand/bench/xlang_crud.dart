@@ -88,7 +88,7 @@ void ops(String phase, int count, double secs) {
       (count / (secs < 1e-9 ? 1e-9 : secs)).toStringAsFixed(0), 'ops/s');
 }
 
-void pass(int n, int mixedOps, List<Uint8List> v0, List<Uint8List> v1) {
+Future<void> pass(int n, int mixedOps, List<Uint8List> v0, List<Uint8List> v1) async {
   final dir = Directory.systemTemp.createTempSync('xlang-dart-');
   final path = '${dir.path}/db.cryptand';
   final db = Database(
@@ -107,13 +107,13 @@ void pass(int n, int mixedOps, List<Uint8List> v0, List<Uint8List> v1) {
 
   var sw = Stopwatch()..start();
   for (var i = 0; i < n; i++) {
-    e.put(tree, key(i), v0[i]);
+    await e.put(tree, key(i), v0[i]);
   }
-  e.flush();
+  await e.flush();
   sw.stop();
   ops('create', n, sw.elapsedMicroseconds / 1e6);
 
-  e.compact();
+  await e.compact();
 
   var seed = 0x51EDC0DE;
   for (var i = 0; i < 2000; i++) {
@@ -134,18 +134,18 @@ void pass(int n, int mixedOps, List<Uint8List> v0, List<Uint8List> v1) {
   for (var k = 0; k < updates; k++) {
     seed = next(seed);
     final i = below(seed, n);
-    e.put(tree, key(i), v1[i]);
+    await e.put(tree, key(i), v1[i]);
   }
-  e.flush();
+  await e.flush();
   sw.stop();
   ops('update', updates, sw.elapsedMicroseconds / 1e6);
 
   final deletes = n < 5000 ? n : 5000;
   sw = Stopwatch()..start();
   for (var k = 0; k < deletes; k++) {
-    e.remove(tree, key(k % n));
+    await e.remove(tree, key(k % n));
   }
-  e.flush();
+  await e.flush();
   sw.stop();
   ops('delete', deletes, sw.elapsedMicroseconds / 1e6);
 
@@ -158,19 +158,19 @@ void pass(int n, int mixedOps, List<Uint8List> v0, List<Uint8List> v1) {
     if (roll < 70) {
       e.get(tree, key(i));
     } else if (roll < 95) {
-      e.put(tree, key(i), v1[i]);
+      await e.put(tree, key(i), v1[i]);
     } else {
-      e.remove(tree, key(i));
+      await e.remove(tree, key(i));
     }
   }
-  e.flush();
+  await e.flush();
   sw.stop();
   ops('mixed', mixedOps, sw.elapsedMicroseconds / 1e6);
 
   // Making it durable, once. In this implementation that is the whole page
   // space, because the page space is in the heap.
   final psw = Stopwatch()..start();
-  e.flush();
+  await e.flush();
   DatabaseFile.save(db, path);
   psw.stop();
 
@@ -180,7 +180,7 @@ void pass(int n, int mixedOps, List<Uint8List> v0, List<Uint8List> v1) {
   dir.deleteSync(recursive: true);
 }
 
-void main(List<String> args) {
+void main(List<String> args) async {
   final n = args.isNotEmpty ? int.parse(args.first) : 20000;
   final mixedOps = args.length > 1 ? int.parse(args[1]) : 20000;
 
@@ -199,7 +199,7 @@ void main(List<String> args) {
 
   for (var p = 0; p < 2; p++) {
     measuring = p == 1;
-    pass(n, mixedOps, v0, v1);
+    await pass(n, mixedOps, v0, v1);
   }
   stdout.writeln('# done');
 }

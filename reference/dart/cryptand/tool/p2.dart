@@ -42,7 +42,7 @@ void value(int i, int rev, Uint8List buf) {
   }
 }
 
-void main(List<String> args) {
+void main(List<String> args) async {
   final path = args[0];
   final n = int.parse(args[1]);
   final vlen = int.parse(args[2]);
@@ -76,23 +76,23 @@ void main(List<String> args) {
       'overwrites=${n * mult} vlog_min=${e.vlogMin}');
   for (var i = 0; i < n; i++) {
     value(i, 0, buf);
-    e.put(tree, CNitriteId(snowflakeId(i)), buf);
-    if ((i + 1) % barrier == 0) e.commit();
+    await e.put(tree, CNitriteId(snowflakeId(i)), buf);
+    if ((i + 1) % barrier == 0) await e.commit();
     if ((i + 1) % (n ~/ 20).clamp(1, n) == 0) report('load', i + 1);
   }
-  e.commit();
+  await e.commit();
   final total = n * mult;
   var seed = 0x51EDC0DE;
   for (var op = 0; op < total; op++) {
     seed = next(seed);
     final i = (seed >>> 32) % n;
     value(i, op + 1, buf);
-    e.put(tree, CNitriteId(snowflakeId(i)), buf);
-    if ((op + 1) % barrier == 0) e.commit();
+    await e.put(tree, CNitriteId(snowflakeId(i)), buf);
+    if ((op + 1) % barrier == 0) await e.commit();
     if ((op + 1) % (total ~/ 60).clamp(1, total) == 0) report('overwrite', op + 1);
   }
-  e.commit();
+  await e.commit();
   report('final', n + total);
-  e.close();
+  await e.close();
   stdout.writeln('# done');
 }

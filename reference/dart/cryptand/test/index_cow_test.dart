@@ -38,7 +38,7 @@ Geometry _rect(double x0, double y0, double x1, double y1) => Geometry(
 CDoc _at(double x, double y) => CDoc({'loc': CGeometry(encodeWkb(_pt(x, y)))});
 
 void main() {
-  test('random writes with early write-backs match brute force, before and after reopen', () {
+  test('random writes with early write-backs match brute force, before and after reopen', () async {
     final saved = rtreeDirtyBudget;
     rtreeDirtyBudget = 8; // write back early and often
     addTearDown(() => rtreeDirtyBudget = saved);
@@ -62,21 +62,21 @@ void main() {
       final x = rnd.nextDouble() * 100, y = rnd.nextDouble() * 100;
       if (op < 6 || ids.isEmpty) {
         final id = next++;
-        c.put(CNitriteId(id), _at(x, y));
+        await c.put(CNitriteId(id), _at(x, y));
         ids.add(id);
         live[id] = (x, y);
       } else if (op < 8) {
         final id = ids[rnd.nextInt(ids.length)];
         if (live.containsKey(id)) {
-          c.put(CNitriteId(id), _at(x, y));
+          await c.put(CNitriteId(id), _at(x, y));
           live[id] = (x, y);
         }
       } else {
         final id = ids[rnd.nextInt(ids.length)];
-        c.remove(CNitriteId(id));
+        await c.remove(CNitriteId(id));
         live.remove(id);
       }
-      if (step % 2000 == 1999) db.engine.commit();
+      if (step % 2000 == 1999) await db.engine.commit();
       if (step % 500 == 0) {
         final qx = rnd.nextDouble() * 90, qy = rnd.nextDouble() * 90;
         expect(sp.intersects(_rect(qx, qy, qx + 10, qy + 10)).toSet(),
@@ -87,10 +87,10 @@ void main() {
     final all = _rect(-1, -1, 101, 101);
     expect(sp.intersects(all).length, live.length);
     expect(sp.size, live.length);
-    db.engine.commit();
+    await db.engine.commit();
     expect(sp.tree.verify(), isEmpty);
     _sound(db);
-    db.engine.close();
+    await db.engine.close();
 
     db = DatabaseFile.open(path);
     c = db.collection('c')!;
@@ -110,7 +110,7 @@ void main() {
       expect(dist, lessThanOrEqualTo(d[9]));
     }
     _sound(db);
-    db.engine.close();
+    await db.engine.close();
   });
 
   double l2(List<double> a, List<double> b) {
@@ -140,7 +140,7 @@ void main() {
     return found / (queries * 10);
   }
 
-  test('recall@10 against brute force stays high through deletes and a reopen', () {
+  test('recall@10 against brute force stays high through deletes and a reopen', () async {
     final saved = adjacencyDirtyBudget;
     adjacencyDirtyBudget = 8;
     addTearDown(() => adjacencyDirtyBudget = saved);
@@ -155,23 +155,23 @@ void main() {
     for (var i = 0; i < 4000; i++) {
       final v = [for (var k = 0; k < dim; k++) rnd.nextDouble()];
       final f = CVector.f32(v);
-      c.put(CNitriteId(i + 1), CDoc({'emb': f}));
+      await c.put(CNitriteId(i + 1), CDoc({'emb': f}));
       ids.add(i + 1);
       live[i + 1] = f.f32Values!; // what the region holds: f32
-      if (i % 1000 == 999) db.engine.commit();
+      if (i % 1000 == 999) await db.engine.commit();
     }
     for (var i = 0; i < 400; i++) {
       final id = ids[rnd.nextInt(ids.length)];
-      c.remove(CNitriteId(id));
+      await c.remove(CNitriteId(id));
       live.remove(id);
     }
     final r = recall(index, live, rnd, dim);
     expect(r, greaterThanOrEqualTo(0.95), reason: 'recall $r');
     expect(index.fallbacks, 0, reason: 'searches answered by the scan, not the graph');
     expect(index.verifyMaps(), isEmpty);
-    db.engine.commit();
+    await db.engine.commit();
     _sound(db);
-    db.engine.close();
+    await db.engine.close();
 
     db = DatabaseFile.open(path);
     final reopened = db.collection('c')!.vectorIndexes.single;
@@ -186,30 +186,30 @@ void main() {
     expect([for (final h in reopened.search(q, 10, ef: live.length)) h.$1],
         [for (final h in all.take(10)) h.$1]);
     _sound(db);
-    db.engine.close();
+    await db.engine.close();
   });
 
-  test('an encrypted file keeps its vector region and graph sealed and readable', () {
+  test('an encrypted file keeps its vector region and graph sealed and readable', () async {
     final path = _path('vector-enc');
     final key = List<int>.generate(32, (i) => i);
     var db = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
     final c = db.createCollection('c');
     final index = c.createVectorIndex('emb', dim: 4, initialSlots: 4);
     for (var i = 1; i <= 300; i++) {
-      c.put(CNitriteId(i), CDoc({'emb': CVector.f32([i.toDouble(), 0, 0, 1])}));
+      await c.put(CNitriteId(i), CDoc({'emb': CVector.f32([i.toDouble(), 0, 0, 1])}));
     }
     expect(index.search([1, 0, 0, 1], 1).single.$1, 1);
-    db.engine.commit();
+    await db.engine.commit();
     _sound(db);
-    db.engine.close();
+    await db.engine.close();
     db = DatabaseFile.open(path, key: key);
     final again = db.collection('c')!.vectorIndexes.single;
     expect(again.search([299, 0, 0, 1], 3).map((h) => h.$1), [299, 298, 300]);
     _sound(db);
-    db.engine.close();
+    await db.engine.close();
   });
 
-  test('F-201: a clustered index is navigable beyond the entry point\'s cluster', () {
+  test('F-201: a clustered index is navigable beyond the entry point\'s cluster', () async {
     // 50 tight clusters of 70 in 128-d: each outgrows m = 32. Without the far
     // slots recall was 0.025: a search never left the entry point's cluster.
     const k = 50, p = 70, dim = 128;
@@ -222,7 +222,7 @@ void main() {
     final live = <int, List<double>>{};
     for (var i = 0; i < k * p; i++) {
       final f = CVector.f32([for (final x in centres[i % k]) x + 0.15 * (rnd.nextDouble() - 0.5)]);
-      c.put(CNitriteId(i + 1), CDoc({'emb': f}));
+      await c.put(CNitriteId(i + 1), CDoc({'emb': f}));
       live[i + 1] = f.f32Values!;
     }
     var found = 0;

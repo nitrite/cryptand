@@ -228,13 +228,13 @@ void repairChecksum(Uint8List image, int page, int pageSize) {
 /// checksums, and the decoders that turn bytes into values (CVE, CKE, the
 /// value-log record, an index entry) only run when something reads. It should
 /// return the number of findings its verifier named, or throw.
-FuzzReport fuzzImage({
+Future<FuzzReport> fuzzImage({
   required Uint8List image,
   required int pageSize,
-  required int Function(Uint8List mutant) read,
+  required Future<int> Function(Uint8List mutant) read,
   int iterations = 500,
   int seed = 0xF0FF,
-}) {
+}) async {
   final targets = fuzzTargets(image, pageSize);
   if (targets.length <= 2) {
     throw InvalidArgumentException(
@@ -248,7 +248,7 @@ FuzzReport fuzzImage({
     FuzzOutcome outcome;
     var detail = '';
     try {
-      final findings = read(mutant);
+      final findings = await read(mutant);
       outcome = findings == 0 ? FuzzOutcome.benign : FuzzOutcome.reported;
     } on CryptandException {
       outcome = FuzzOutcome.refused;
