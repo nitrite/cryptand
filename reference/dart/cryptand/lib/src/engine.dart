@@ -2171,6 +2171,9 @@ final class Engine {
   /// Jobs scanned by the worker, and ones that fell back inline.
   int workerJobs = 0, workerFallbacks = 0;
 
+  /// Worker survivors rewritten without a lookup.
+  int workerFastMoves = 0;
+
   /// Set while a synchronous caller needs a job finished now (`compact`,
   /// close, an unbounded pass): no offload, and a scan in flight is redone
   /// inline.
@@ -2217,6 +2220,12 @@ final class Engine {
 
   void _scanRemote(_MoveJob j) {
     if (!j.remote) return;
+    // The scan reads this commit, which holds every write so far; only keys
+    // written from here on can be newer than its verdict. One job at a time,
+    // so nothing else needs them (while any job was pending they were kept,
+    // and every apply took the full lookup).
+    _recent.clear();
+    _rangeSince = false;
     final token = j.token = Object();
     unawaited(_offloadScan!([for (final s in j.runs) s.id]).then((r) {
       if (!identical(j.token, token) || _closed) return;
@@ -2259,6 +2268,7 @@ final class Engine {
             ByteData.sublistView(uk).getUint32(0), Uint8List.sublistView(uk, 4)))) {
       return _moveIfLive(ptr, uk, value);
     }
+    workerFastMoves++;
     _rewrite(ptr, uk, value, expiryMs);
     return true;
   }

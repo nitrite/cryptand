@@ -47,6 +47,9 @@ void main() {
       await e.commit();
     }
     expect(e.workerJobs, greaterThan(0), reason: 'no scan left the isolate');
+    // Keys written before a scan starts are in its view: most survivors are
+    // rewritten without a lookup (none were while a job was always pending).
+    expect(e.workerFastMoves, greaterThan(0), reason: 'fast path never taken');
     void check(Engine e) {
       for (var k = 0; k < n; k++) {
         final m = model[k];

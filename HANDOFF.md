@@ -138,6 +138,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 2. M9.4: relaunch D P2 on the M9.3 build (remote `~/p2d.sh`), PASS = no gap over 60 s, each 1.98M overwrite batch at most 2x R.
 
 ## Log
+- 12-05: M9.3 fast path: the touched-key set is cleared when a scan starts (was only at a commit with no job pending, so never under load: every survivor took the lookup). 6M probe: ~99 % of moves fast, writer move time about halved. Gate green, 1000 kills 0 failures. D P2 restarted on it.
 - 12-05: M9.3 verified (gate green, `torture.py dart 0 1000` 0 failures, 3000 fault seeds). Seed 843 had failed on a harness gap: Dart replayed `batch` as plain writes recorded once, and a flush inside it (a job finishing) put `visibleSeq` mid-batch; now each write is recorded at its own seq.
 - 12-05: M9.3 Dart value-log moves scanned in an isolate (`DatabaseFile._scanIn`: read-only open pinned by its sidecar slot) for plaintext file writers; job waits for the next commit, keys written since go through the full lookup, compact/close/debt loop stay inline. 786 tests.
 - 12-05: M9.2b file/admin/maintenance write ops async (DatabaseFile, KeyApi, ConvertApi, create*, EngineSpaceApi, createCheckpoint); returnsNormally on async commits replaced by await. 785 tests.
