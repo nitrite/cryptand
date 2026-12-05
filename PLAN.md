@@ -441,8 +441,8 @@ hands results back through the event loop, which a synchronous `put` loop never
 reaches. So the write API becomes async first. Probe 12-05 (6M, 1f87b2f): of
 moveStep, liveness lookups ~45 %, append ~25 %, scan ~12 %; a lookup ~1.5 us.
 
-- 9.1 [H] Approve the public API break (`Future<void>` put/delete/commit;
-  whether sync variants stay) and whether the Nitrite binding moves in M9.
+- 9.1 [H] Approve the public API break: **async only, no sync variants**
+  (human 12-05); the Nitrite binding stays out of M9 (assumed, PLAN scope).
   Design note in the Dart REPORT: the isolate opens its own read-only view
   (file handle, crypto, immutable key segments as of a snapshot), scans the
   victims, decides liveness against that snapshot, sorts and returns

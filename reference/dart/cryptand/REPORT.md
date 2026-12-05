@@ -86,6 +86,75 @@ in-memory store, so the 655 tests prove the indirection; (1) open on
 
 ---
 
+## M9.1 — async write API and a background maintenance isolate (design, 12-05)
+
+**Decided by the human (12-05):** Dart's writer stops running value-log moves
+itself; they go to a background isolate, as Java's run on a background thread.
+The write API becomes **async only**: no synchronous variants. The Nitrite
+binding is not part of M9 (PLAN: SDK adapters come after the engines).
+
+**Why.** At P2 the writer spends ~60 % of overwrite time moving value-log
+records (promotion F-237/F-239, space target F-241, §6.9 debt merges F-243):
+~200 s per 1.98M overwrites against ~40 s for Rust and Java. Probe at 6M
+(1f87b2f), inside a move: liveness lookups ~45 %, append ~25 %, scan ~12 %.
+A lookup is ~1.5 us, so tuning cannot close the gap; moving the work can.
+An isolate shares no memory and answers only through the event loop, which a
+synchronous `put` loop never reaches: hence async first.
+
+**API (9.2).** `Future<void> put/delete/commit` and every write entry point
+of `Engine` and `Database`; reads stay synchronous (they never wait on the
+worker). The writer `await`s once per paced step (`compaction_step_bytes`),
+which is where it already calls `_promoteStep`/`_spaceStep`/`_clusterStep`;
+between steps the event loop delivers the worker's batches. No behaviour
+changes in 9.2: the steps still run inline, so the gate proves the API change
+alone.
+
+**Worker (9.3).** One long-lived isolate, started on open, stopped on close.
+- *What it gets:* a job = victim segment ids with their extents, the key
+  segments (ids + extents) of a snapshot taken when the job starts, and the
+  file path and key material to open its own read-only handle and
+  `VlogCrypto`. Key segments are immutable and ids are never reused (00 §7),
+  so the snapshot needs no locking.
+- *What it does:* scans the victims, decides liveness against the snapshot's
+  key segments only (the memtable stays on the main isolate), sorts the
+  survivors by key, and sends them back in batches of about
+  `compaction_step_bytes` as `(pointer, user key, value, snapshot winner
+  seq)`.
+- *What the main isolate does per batch:* for each survivor, rechecks only
+  what changed since the snapshot: the memtable and the key segments flushed
+  or compacted after it. If none of those names the key, the snapshot's
+  verdict stands, so the full `_winnerAt` is paid only for keys written
+  meanwhile. Then it appends cold, publishes the pointer rewrite and marks the
+  old record dead, exactly as `_moveIfLive` does now. Only the main isolate
+  writes the file, so crash safety and every on-disk byte are unchanged: no
+  format change, no new MUST.
+- *Pinning:* `reclaimEmpty` and compaction free extents at once
+  (`freeExtent`). While a job holds a snapshot, extents of its victims and of
+  its snapshot's key segments are pinned: freed by the engine logically, but
+  their pages join the free list only when the worker reports the job done or
+  abandoned. Java F-240 shows the trap this avoids (a relocated extent walked
+  and then freed: DOUBLE_ALLOCATION). `shrink()` waits for no job in flight.
+- *One move job at a time,* as now (F-241): promotion, space and debt jobs
+  queue for the one worker.
+- *`compact()` and close* drain the worker; `compact()` keeps the inline path
+  for an explicit request, and close abandons a job in flight (nothing it
+  produced is published until the main isolate appends it).
+- *Encryption:* the worker receives the data key, not the password; it lives
+  only in that isolate's memory and is zeroed when the worker stops (as F-135
+  zeroes it on the main isolate).
+- *Failure:* a worker error or crash abandons the job, unpins its extents and
+  falls back to the inline step; it never loses data, since nothing is
+  published from the worker.
+
+**Not changed:** the spec, the file format, the conformance vectors, Rust,
+Java.
+
+**Risks to check in 9.3:** event-loop starvation (a writer that never awaits
+must still make progress: paced steps await, so a write loop does); memory of
+batches in flight (bounded by one batch on each side); and the
+snapshot-recheck rule, which has to be proved by tests that write, delete and
+range-delete keys while a job is in flight.
+
 ## 0.-12 Phase 18 — encryption that happens, space that comes back, and a lock
 
 Phase 18 has one shape: **every defect in it was invisible to the

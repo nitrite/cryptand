@@ -122,7 +122,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Open questions for the human
 
-- M9.1: async Dart write API: do sync put/commit stay alongside? Does the Nitrite binding move in M9 or later?
+- M9.1: review the design note (`reference/dart/cryptand/REPORT.md` "M9.1"). Decided: async only (12-05). Assumed: Nitrite binding not in M9.
 
 
 
@@ -136,7 +136,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    Already in p2h: R PASS on 1140ebb (load 859 s); J PASS on 14751a1 (load 678 s). Stopped D runs:
    `stopped-dart-b6f66fd/` (load 3084 s; 13.9M overwrites in 10.5 ks, one 2163 s gap), `stopped-dart-2018e7a/` (load 1883 s no gaps; overwrite 1.98M in 1460 s then 732 s = F-243),
    `stopped-dart-fd2a06f/`, `stopped-dart-14751a1/`. Then RESULTS §9, FINDINGS F-235..F-243. Open: F-234.
-2. M9.1 (PLAN): write the design note; needs the human's answers above first. If overwrite still slow meanwhile: probe recipe = scratch timers per engine call + slow-call log, remote `~/bisect/w-prof`
+2. M9.2 once the human approves the M9.1 note. If overwrite still slow meanwhile: probe recipe = scratch timers per engine call + slow-call log, remote `~/bisect/w-prof`
    (deletable). D load 2.2x R is promotion (F-237, all three move every value once) plus Dart's per-op cost.
 
 ## Log
