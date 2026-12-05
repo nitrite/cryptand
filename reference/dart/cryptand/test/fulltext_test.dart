@@ -282,17 +282,17 @@ void main() {
 
     setUp(() async {
       db = Database();
-      c = db.createCollection('docs');
+      c = await db.createCollection('docs');
       await c.put(const CNitriteId(1), CDoc({'body': const CStr('the quick brown fox')}));
       await c.put(const CNitriteId(2), CDoc({'body': const CStr('the lazy brown dog')}));
       await c.put(const CNitriteId(3), CDoc({'body': const CStr('Bäckerei-Straße 12')}));
     });
 
-    test('three trees are created and found by owner', () {
+    test('three trees are created and found by owner', () async {
       // Section 1: "All three carry owner = <data tree name>, so
       // 05-catalog.md section 11's 'what indexes does X have?' finds them
       // together."
-      c.createFullTextIndex(['body']);
+      await c.createFullTextIndex(['body']);
       final kinds = db.catalog
           .indexesOf('docs')
           .map((e) => e.$2.kind)
@@ -301,8 +301,8 @@ void main() {
       expect(kinds, ['postings', 'term_dict', 'term_index']);
     });
 
-    test('search finds documents, and the term dictionary is accurate', () {
-      final idx = c.createFullTextIndex(['body']);
+    test('search finds documents, and the term dictionary is accurate', () async {
+      final idx = await c.createFullTextIndex(['body']);
       expect(c.fullTextSearch(idx, 'brown'),
           [const CNitriteId(1), const CNitriteId(2)]);
       expect(c.fullTextSearch(idx, 'fox'), [const CNitriteId(1)]);
@@ -314,40 +314,40 @@ void main() {
       expect(brown.ttf, 2);
     });
 
-    test('a query is analyzed with the index analyzer', () {
+    test('a query is analyzed with the index analyzer', () async {
       // Section 3: "A query string is analyzed with the same analyzer and
       // params as the index."
-      final idx = c.createFullTextIndex(['body']);
+      final idx = await c.createFullTextIndex(['body']);
       expect(c.fullTextSearch(idx, 'STRAẞE'), [const CNitriteId(3)]);
       expect(c.fullTextSearch(idx, 'Bäckerei'), [const CNitriteId(3)]);
     });
 
-    test('multiple terms intersect', () {
-      final idx = c.createFullTextIndex(['body']);
+    test('multiple terms intersect', () async {
+      final idx = await c.createFullTextIndex(['body']);
       expect(c.fullTextSearch(idx, 'brown fox'), [const CNitriteId(1)]);
       expect(c.fullTextSearch(idx, 'brown dog'), [const CNitriteId(2)]);
     });
 
-    test('a phrase query uses positions', () {
-      final idx = c.createFullTextIndex(['body']);
+    test('a phrase query uses positions', () async {
+      final idx = await c.createFullTextIndex(['body']);
       expect(c.phraseSearch(idx, 'quick brown'), [const CNitriteId(1)]);
       expect(c.phraseSearch(idx, 'brown quick'), isEmpty,
           reason: 'order matters in a phrase');
       expect(c.phraseSearch(idx, 'lazy brown'), [const CNitriteId(2)]);
     });
 
-    test('F-229: a stopword dropped from a phrase query leaves no gap', () {
+    test('F-229: a stopword dropped from a phrase query leaves no gap', () async {
       // 07 §3, as Rust and Java: the i-th surviving term at start + i.
-      final idx = c.createFullTextIndex(['body'], analyzer: Analyzer(stopwords: ['the']));
+      final idx = await c.createFullTextIndex(['body'], analyzer: Analyzer(stopwords: ['the']));
       expect(c.phraseSearch(idx, 'quick the brown'), [const CNitriteId(1)]);
       expect(c.phraseSearch(idx, 'lazy the brown'), [const CNitriteId(2)]);
     });
 
-    test('a phrase query against a positionless index is REJECTED', () {
+    test('a phrase query against a positionless index is REJECTED', () async {
       // Section 4.3: "An implementation MUST reject a phrase query against an
       // index without positions rather than approximate it with a
       // conjunction."
-      final idx = c.createFullTextIndex(['body'],
+      final idx = await c.createFullTextIndex(['body'],
           positions: false, indexName: 'fts:nopos');
       expect(c.fullTextSearch(idx, 'brown'), isNotEmpty);
       expect(() => c.phraseSearch(idx, 'quick brown'),
@@ -355,19 +355,19 @@ void main() {
     });
 
     test('an update rewrites the block, and df follows', () async {
-      final idx = c.createFullTextIndex(['body']);
+      final idx = await c.createFullTextIndex(['body']);
       expect(c.termEntry(idx, 'brown')!.df, 2);
       await c.put(const CNitriteId(2), CDoc({'body': const CStr('the lazy grey dog')}));
-      c.createFullTextIndex(['body'], indexName: 'fts:rebuilt');
+      await c.createFullTextIndex(['body'], indexName: 'fts:rebuilt');
       final rebuilt = db.catalog.get('fts:rebuilt')!;
       expect(c.termEntry(rebuilt, 'brown')!.df, 1);
       expect(c.fullTextSearch(rebuilt, 'grey'), [const CNitriteId(2)]);
     });
 
-    test('stopwords configured on the index are stored in the file', () {
+    test('stopwords configured on the index are stored in the file', () async {
       // Section 2.3: "Storing the actual list makes the index reproducible
       // regardless of which SDK's list was in scope when it was created."
-      final idx = c.createFullTextIndex(['body'],
+      final idx = await c.createFullTextIndex(['body'],
           analyzer: Analyzer(stopwords: ['the']), indexName: 'fts:stop');
       final params = idx.params['analyzer_params']! as CDoc;
       final stored = (params['stopwords']! as CArray)
@@ -390,9 +390,9 @@ void _maintenance() {
 
     setUp(() async {
       db = Database();
-      c = db.createCollection('docs');
+      c = await db.createCollection('docs');
       await c.put(const CNitriteId(1), CDoc({'body': const CStr('the quick brown fox')}));
-      idx = c.createFullTextIndex(['body']);
+      idx = await c.createFullTextIndex(['body']);
     });
 
     /// `07-fulltext.md` section 1: "`df` is document frequency, `ttf` is total
@@ -444,8 +444,8 @@ void _maintenance() {
 
   test('F-190: a write rewrites one block: splits a full one, re-keys a head', () async {
     final db = Database();
-    final c = db.createCollection('docs');
-    final idx = c.createFullTextIndex(['body']);
+    final c = await db.createCollection('docs');
+    final idx = await c.createFullTextIndex(['body']);
     CDoc word() => CDoc({'body': const CStr('word')});
     for (var i = 1; i <= 300; i++) {
       await c.put(CNitriteId(i * 10), word());

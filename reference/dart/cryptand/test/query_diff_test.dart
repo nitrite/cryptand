@@ -36,8 +36,8 @@ bool _numeric(CValue v) => v is CInt || v is CFloat;
 
 Future<void> _runSeed(int seed) async {
   final r = Random(seed);
-  final c = Database().createCollection('q');
-  final idx = c.createIndex(['v']);
+  final c = await Database().createCollection('q');
+  final idx = await c.createIndex(['v']);
   final live = <int, CDoc>{};
   var next = 1;
   for (var i = 20 + r.nextInt(60); i > 0; i--) {

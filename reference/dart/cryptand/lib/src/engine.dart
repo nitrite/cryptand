@@ -826,8 +826,8 @@ final class Engine {
   /// Creates a named, retained snapshot.
   ///
   /// One small write; it costs nothing until the data diverges from it.
-  Checkpoint createCheckpoint(String name,
-      {int? expires, int nowMs = 0, bool force = false}) {
+  Future<Checkpoint> createCheckpoint(String name,
+      {int? expires, int nowMs = 0, bool force = false}) async {
     if (checkpoints.get(name) != null) {
       throw InvalidArgumentException('a checkpoint named "$name" exists');
     }

@@ -57,7 +57,7 @@ const int pageSize = 4096;
 /// 64 KiB holds the fixture's separated values several times over.
 const int corpusVlogSegmentBytes = 64 << 10;
 
-CDoc document(int i) {
+Future<CDoc> document(int i) async {
   // 1500 bytes is above `mobile`'s `vlog_min` of 1024, so every tenth document
   // is separated into the value log and the corpus exercises both the inline
   // and the separated path. At 900 it did not, and the value-log fixtures below
@@ -117,7 +117,7 @@ final class Fixture {
                 memtableEntries: flushEvery,
                 vlogMin: 1024,
                 vlogSegmentBytes: corpusVlogSegmentBytes))
-        : DatabaseFile.create(path,
+        : await DatabaseFile.create(path,
             credential: key,
             kdf: Keyslot.kdfRaw,
             memtableEntries: flushEvery,
@@ -147,7 +147,7 @@ final class Fixture {
       await fx.intern(r);
     }
     for (var i = 0; i < documents; i++) {
-      await fx.put(document(i));
+      await fx.put(await document(i));
       if (i % flushEvery == flushEvery - 1) await db.engine.flush();
     }
     await db.engine.flush();
@@ -188,7 +188,7 @@ final class Fixture {
     return out;
   }
 
-  void save(String path) =>
+  Future<void> save(String path) =>
       DatabaseFile.save(db, path, writerId: 'cryptand-corpus/1.0.0');
 }
 
@@ -224,8 +224,8 @@ final class LivePages {
   /// A page inside the live segment that holds the name dictionary's strings.
   final int dictPage;
 
-  static LivePages of(String path, Uint8List? key, Uint8List image) {
-    final db = DatabaseFile.open(path, key: key);
+  static Future<LivePages> of(String path, Uint8List? key, Uint8List image) async {
+    final db = await DatabaseFile.open(path, key: key);
     final refs = db.engine.manifest.all.toList()
       ..sort((a, b) => b.pages.compareTo(a.pages));
     if (refs.isEmpty) throw StateError('the fixture has no live segments');
@@ -360,14 +360,14 @@ void main(List<String> args) async {
   /// contain a case only some other implementation would catch. What it can and
   /// does contain is a case some other implementation **misses**, which is the
   /// direction that matters.
-  void emit(String name, Uint8List bytes,
-      {required bool broken, Uint8List? key, bool tolerated = false}) {
+  Future<void> emit(String name, Uint8List bytes,
+      {required bool broken, Uint8List? key, bool tolerated = false}) async {
     final path = '${outDir.path}/$name';
     File(path).writeAsBytesSync(bytes, flush: true);
     var detected = 'n/a';
     if (broken) {
       try {
-        final probe = readAll(path, key);
+        final probe = await readAll(path, key);
         detected = probe == 0 ? 'NOTHING' : '$probe finding(s)';
         if (probe == 0 && !tolerated) {
           throw StateError(
@@ -391,9 +391,9 @@ void main(List<String> args) async {
   final core = await Fixture.build(corePath);
   final coreRows = core.rows();
   final coreDigest = digest(coreRows);
-  core.save(corePath);
+  await core.save(corePath);
   final coreImage = File(corePath).readAsBytesSync();
-  emit('v1.0-core.cryptand', coreImage, broken: false);
+  await emit('v1.0-core.cryptand', coreImage, broken: false);
   entries.add(Entry('v1.0-core.cryptand', 'read',
       documents: coreRows.length,
       digest: coreDigest,
@@ -402,7 +402,7 @@ void main(List<String> args) async {
           'this corpus is these bytes with one thing done to them.'));
 
   stdout.writeln('corrupt files:');
-  final live = LivePages.of(corePath, null, coreImage);
+  final live = await LivePages.of(corePath, null, coreImage);
   final leaf = live.segmentBody;
 
   // 1. Bad CRC — the container gate, and the only failure a reader may repair
@@ -410,7 +410,7 @@ void main(List<String> args) async {
   {
     final b = Uint8List.fromList(coreImage);
     b[leaf * pageSize + PageHeader.size + 3] ^= 0x40; // and no repair
-    emit('v1.0-corrupt-crc.cryptand', b, broken: true);
+    await emit('v1.0-corrupt-crc.cryptand', b, broken: true);
     entries.add(Entry('v1.0-corrupt-crc.cryptand', 'error',
         errorClass: 'corruption',
         key: null,
@@ -424,7 +424,7 @@ void main(List<String> args) async {
   // 2. Truncated segment — the file ends mid-extent.
   {
     final cut = (live.segmentHead + 1) * pageSize;
-    emit('v1.0-corrupt-truncated.cryptand',
+    await emit('v1.0-corrupt-truncated.cryptand',
         Uint8List.sublistView(coreImage, 0, cut),
         broken: true);
     entries.add(Entry('v1.0-corrupt-truncated.cryptand', 'error',
@@ -446,7 +446,7 @@ void main(List<String> args) async {
     for (var i = 0; i < 24 && at + i < b.length; i++) {
       b[at + i] ^= 0x5A;
     }
-    emit('v1.0-corrupt-torn-vlog.cryptand', b, broken: true, tolerated: true);
+    await emit('v1.0-corrupt-torn-vlog.cryptand', b, broken: true, tolerated: true);
     entries.add(Entry('v1.0-corrupt-torn-vlog.cryptand', 'error',
         errorClass: 'corruption',
         atOpenOrRead: false,
@@ -470,7 +470,7 @@ void main(List<String> args) async {
     // bytes alone.
     putU32(b, vlog * pageSize + PageHeader.size + 32, 0x7FFF0000);
     repairChecksum(b, vlog, pageSize);
-    emit('v1.0-corrupt-dangling-vlog.cryptand', b,
+    await emit('v1.0-corrupt-dangling-vlog.cryptand', b,
         broken: true, tolerated: true);
     entries.add(Entry('v1.0-corrupt-dangling-vlog.cryptand', 'error',
         errorClass: 'corruption',
@@ -487,7 +487,7 @@ void main(List<String> args) async {
     final b = Uint8List.fromList(coreImage);
     putU32(b, leaf * pageSize + 24, 0xFFFFFFFC); // payload_len
     repairChecksum(b, leaf, pageSize);
-    emit('v1.0-corrupt-huge-len.cryptand', b, broken: true);
+    await emit('v1.0-corrupt-huge-len.cryptand', b, broken: true);
     entries.add(Entry('v1.0-corrupt-huge-len.cryptand', 'error',
         errorClass: 'corruption',
         note: 'payload_len set to 0xFFFFFFFC with the checksum repaired, so it '
@@ -509,7 +509,7 @@ void main(List<String> args) async {
       b[rootAt + i] = 0xFF;
     }
     repairChecksum(b, segHead, pageSize);
-    emit('v1.0-corrupt-wild-root.cryptand', b, broken: true);
+    await emit('v1.0-corrupt-wild-root.cryptand', b, broken: true);
     entries.add(Entry('v1.0-corrupt-wild-root.cryptand', 'error',
         errorClass: 'corruption',
         note: "a segment header's root_page set to 0xFFFFFFFFFFFFFFFF. It is a "
@@ -534,7 +534,7 @@ void main(List<String> args) async {
     b[at + 3] = 0xC3; // a lead byte with no continuation after it
     b[at + 4] = 0x28;
     repairChecksum(b, live.dictPage, pageSize);
-    emit('v1.0-corrupt-bad-utf8.cryptand', b, broken: true);
+    await emit('v1.0-corrupt-bad-utf8.cryptand', b, broken: true);
     entries.add(Entry('v1.0-corrupt-bad-utf8.cryptand', 'error',
         errorClass: 'corruption',
         atOpenOrRead: false,
@@ -554,7 +554,7 @@ void main(List<String> args) async {
         b[slot + Sb.pageCount + i] = i < 4 ? 0xFF : 0x00;
       }
     }
-    emit('v1.0-corrupt-page-count.cryptand', b, broken: true);
+    await emit('v1.0-corrupt-page-count.cryptand', b, broken: true);
     entries.add(Entry('v1.0-corrupt-page-count.cryptand', 'error',
         errorClass: 'corruption',
         note: 'page_count set to 4 294 967 295 in both superblock slots. A '
@@ -577,7 +577,7 @@ void main(List<String> args) async {
       final sb = Uint8List.sublistView(b, slot, slot + Sb.size);
       putU32(b, slot + Sb.checksum, crc32c(sb, 0, Sb.checksum));
     }
-    emit('v1.0-future.cryptand', b, broken: false);
+    await emit('v1.0-future.cryptand', b, broken: false);
     entries.add(Entry('v1.0-future.cryptand', 'read',
         documents: coreRows.length,
         digest: coreDigest,
@@ -596,7 +596,7 @@ void main(List<String> args) async {
       final sb = Uint8List.sublistView(b, slot, slot + Sb.size);
       putU32(b, slot + Sb.checksum, crc32c(sb, 0, Sb.checksum));
     }
-    emit('v1.0-future-required.cryptand', b, broken: true);
+    await emit('v1.0-future-required.cryptand', b, broken: true);
     entries.add(Entry('v1.0-future-required.cryptand', 'error',
         errorClass: 'unsupported',
         note:
@@ -615,11 +615,11 @@ void main(List<String> args) async {
   final enc = await Fixture.build(encPath, key: corpusKey);
   final encRows = enc.rows();
   final encDigest = digest(encRows);
-  enc.save(encPath);
+  await enc.save(encPath);
   final encImage = File(encPath).readAsBytesSync();
   // M5 holds the writer lock for the session: release it before LivePages reopens.
   await enc.db.engine.close();
-  emit('v1.0-encrypted.cryptand', encImage, broken: false, key: corpusKey);
+  await emit('v1.0-encrypted.cryptand', encImage, broken: false, key: corpusKey);
   entries.add(Entry('v1.0-encrypted.cryptand', 'read',
       documents: encRows.length,
       digest: encDigest,
@@ -628,14 +628,14 @@ void main(List<String> args) async {
           'An SDK that does not implement the CIPHER feature refuses it by '
           'name, which section 13 says is equally conforming.'));
 
-  final encLive = LivePages.of(encPath, corpusKey, encImage);
+  final encLive = await LivePages.of(encPath, corpusKey, encImage);
   final encData = encLive.segmentBody;
 
   {
     final b = Uint8List.fromList(encImage);
     b[encData * pageSize + PageHeader.size + 5] ^= 0x01;
     repairChecksum(b, encData, pageSize);
-    emit('v1.0-security-tamper-page.cryptand', b, broken: true, key: corpusKey);
+    await emit('v1.0-security-tamper-page.cryptand', b, broken: true, key: corpusKey);
     entries.add(Entry('v1.0-security-tamper-page.cryptand', 'error',
         errorClass: 'tampering',
         key: corpusKey,
@@ -650,7 +650,7 @@ void main(List<String> args) async {
     final b = Uint8List.fromList(encImage);
     putU32(b, encData * pageSize + 8, 0x0000BEEF); // tree_id, inside the AAD
     repairChecksum(b, encData, pageSize);
-    emit('v1.0-security-tamper-header.cryptand', b,
+    await emit('v1.0-security-tamper-header.cryptand', b,
         broken: true, key: corpusKey);
     entries.add(Entry('v1.0-security-tamper-header.cryptand', 'error',
         errorClass: 'tampering',
@@ -669,7 +669,7 @@ void main(List<String> args) async {
       final sb = Uint8List.sublistView(b, slot, slot + Sb.size);
       putU32(b, slot + Sb.checksum, crc32c(sb, 0, Sb.checksum));
     }
-    emit('v1.0-security-tamper-sb.cryptand', b, broken: true, key: corpusKey);
+    await emit('v1.0-security-tamper-sb.cryptand', b, broken: true, key: corpusKey);
     entries.add(Entry('v1.0-security-tamper-sb.cryptand', 'error',
         errorClass: 'tampering',
         key: corpusKey,
@@ -687,7 +687,7 @@ void main(List<String> args) async {
       final sb = Uint8List.sublistView(b, slot, slot + Sb.size);
       putU32(b, slot + Sb.checksum, crc32c(sb, 0, Sb.checksum));
     }
-    emit('v1.0-security-downgrade-kdf.cryptand', b,
+    await emit('v1.0-security-downgrade-kdf.cryptand', b,
         broken: true, key: corpusKey);
     entries.add(Entry('v1.0-security-downgrade-kdf.cryptand', 'error',
         errorClass: 'tampering',
@@ -704,7 +704,7 @@ void main(List<String> args) async {
     final other = encLive.segmentBody + 1;
     b.setRange(
         other * pageSize, (other + 1) * pageSize, encImage, encData * pageSize);
-    emit('v1.0-security-splice.cryptand', b, broken: true, key: corpusKey);
+    await emit('v1.0-security-splice.cryptand', b, broken: true, key: corpusKey);
     entries.add(Entry('v1.0-security-splice.cryptand', 'error',
         errorClass: 'tampering',
         key: corpusKey,
@@ -720,7 +720,7 @@ void main(List<String> args) async {
     // threat T3 is precisely someone who has a slot from another file.
     final otherPath = '${tmp.path}/other.cryptand';
     final other = await Fixture.build(otherPath, key: foreignKey, documents: 30);
-    other.save(otherPath);
+    await other.save(otherPath);
     final otherImage = File(otherPath).readAsBytesSync();
     final b = Uint8List.fromList(encImage);
     for (final slot in [0, pageSize]) {
@@ -729,7 +729,7 @@ void main(List<String> args) async {
       final sb = Uint8List.sublistView(b, slot, slot + Sb.size);
       putU32(b, slot + Sb.checksum, crc32c(sb, 0, Sb.checksum));
     }
-    emit('v1.0-security-foreign-slot.cryptand', b,
+    await emit('v1.0-security-foreign-slot.cryptand', b,
         broken: true, key: foreignKey);
     entries.add(Entry('v1.0-security-foreign-slot.cryptand', 'error',
         errorClass: 'tampering',
@@ -747,7 +747,7 @@ void main(List<String> args) async {
     // and this only checks it and lists it. Regenerate it whenever v1.0-core
     // changes.
     const name = 'v1.0-security-converting.cryptand';
-    final findings = readAll('${outDir.path}/$name', corpusKey);
+    final findings = await readAll('${outDir.path}/$name', corpusKey);
     if (findings != 0) {
       throw StateError('$name: $findings finding(s); a half-converted file is '
           'a valid file (14 section 8.4)');
@@ -837,8 +837,8 @@ void main(List<String> args) async {
 /// it is deliberately the same code the self-check above uses: a generator that
 /// validated its files with a weaker read than the runners use would emit files
 /// the runners then fail on.
-int readAll(String path, Uint8List? key) {
-  final db = DatabaseFile.open(path, key: key);
+Future<int> readAll(String path, Uint8List? key) async {
+  final db = await DatabaseFile.open(path, key: key);
   final v = db.engine.verifyStructure();
   var findings = v.of(FindingClass.corruption).length +
       v.of(FindingClass.tampering).length;

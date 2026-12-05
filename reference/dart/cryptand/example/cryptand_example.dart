@@ -18,8 +18,8 @@ void main() async {
   final key = List<int>.generate(32, (i) => i);
 
   // --- write ------------------------------------------------------------
-  final db = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
-  final people = db.createCollection('people');
+  final db = await DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
+  final people = await db.createCollection('people');
 
   for (var i = 0; i < 100; i++) {
     await people.put(
@@ -31,10 +31,10 @@ void main() async {
     );
   }
   await db.engine.flush();
-  DatabaseFile.save(db, path);
+  await DatabaseFile.save(db, path);
 
   // --- read back -------------------------------------------------------
-  final reopened = DatabaseFile.open(path, key: key);
+  final reopened = await DatabaseFile.open(path, key: key);
   final loaded = reopened.collection('people')!;
   final doc = loaded.get(const CNitriteId(42))!;
   print('id 42 -> name=${doc['name']} age=${doc['age']}');
@@ -42,7 +42,7 @@ void main() async {
 
   // The wrong key is refused, indistinguishably from a missing keyslot.
   try {
-    DatabaseFile.open(path, key: List.filled(32, 0xFF));
+    await DatabaseFile.open(path, key: List.filled(32, 0xFF));
   } on CannotUnlockException {
     print('wrong key rejected');
   }

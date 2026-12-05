@@ -30,7 +30,7 @@ void main() {
       // Section 1: checkpoint_root "is deliberately not captured: restoring a
       // checkpoint must not delete the other checkpoints".
       final e = await seeded();
-      final c = e.createCheckpoint('before-migration', nowMs: 1000);
+      final c = await e.createCheckpoint('before-migration', nowMs: 1000);
       expect(c.capturesCheckpointRoot, isFalse);
       expect(c.snapshot.checkpointRoot, 0);
       expect(c.seq, e.visibleSeq);
@@ -48,7 +48,7 @@ void main() {
       // counters." Rolling next_nonce back would reissue nonces the abandoned
       // commits already used against pages still in the file.
       final e = await seeded(n: 100);
-      e.createCheckpoint('undo', nowMs: 1000);
+      await e.createCheckpoint('undo', nowMs: 1000);
       final seqAtCheckpoint = e.visibleSeq;
 
       for (var i = 100; i < 200; i++) {
@@ -80,12 +80,12 @@ void main() {
 
     test('a restore does not delete the other checkpoints', () async {
       final e = await seeded(n: 50);
-      e.createCheckpoint('a', nowMs: 1000);
+      await e.createCheckpoint('a', nowMs: 1000);
       for (var i = 50; i < 100; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
       await e.flush();
-      e.createCheckpoint('b', nowMs: 2000);
+      await e.createCheckpoint('b', nowMs: 2000);
       e.restore('a');
       expect(e.checkpoints.all.map((c) => c.name).toList()..sort(),
           ['a', 'b'],
@@ -94,7 +94,7 @@ void main() {
 
     test('open_at yields a read-only view at the checkpoint', () async {
       final e = await seeded(n: 50);
-      e.createCheckpoint('mark', nowMs: 1000);
+      await e.createCheckpoint('mark', nowMs: 1000);
       for (var i = 0; i < 50; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, 900 + i));
       }
@@ -107,7 +107,7 @@ void main() {
 
     test('a checkpoint pins retention exactly as a live reader does', () async {
       final e = await seeded(n: 50);
-      e.createCheckpoint('pin', nowMs: 1000);
+      await e.createCheckpoint('pin', nowMs: 1000);
       final pinnedSeq = e.visibleSeq;
       for (var i = 0; i < 50; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, 900 + i));
@@ -127,8 +127,8 @@ void main() {
 
     test('expires is honoured', () async {
       final e = await seeded(n: 20);
-      e.createCheckpoint('temp', expires: 5000, nowMs: 1000);
-      e.createCheckpoint('keep', nowMs: 1000);
+      await e.createCheckpoint('temp', expires: 5000, nowMs: 1000);
+      await e.createCheckpoint('keep', nowMs: 1000);
       expect(e.dropExpiredCheckpoints(4000), isEmpty);
       expect(e.dropExpiredCheckpoints(5000), ['temp']);
       expect(e.checkpoints.all.map((c) => c.name), ['keep']);
@@ -162,13 +162,12 @@ void main() {
       expect(() => e.createCheckpoint('big', nowMs: 1000),
           throwsA(isA<LimitException>()));
       // Section 1: "unless the caller overrides it".
-      expect(() => e.createCheckpoint('big', nowMs: 1000, force: true),
-          returnsNormally);
+      await e.createCheckpoint('big', nowMs: 1000, force: true);
     });
 
     test('a duplicate name is refused', () async {
       final e = await seeded(n: 10);
-      e.createCheckpoint('x', nowMs: 1);
+      await e.createCheckpoint('x', nowMs: 1);
       expect(() => e.createCheckpoint('x', nowMs: 2),
           throwsA(isA<InvalidArgumentException>()));
     });
@@ -180,7 +179,7 @@ void main() {
 
     setUp(() async {
       db = Database();
-      c = db.createCollection('orders');
+      c = await db.createCollection('orders');
       // country is very low cardinality; email is unique. A planner choosing
       // on "is it unique" picks email even when the query barely constrains
       // it -- section 06 section 7.1's worked complaint.
@@ -194,8 +193,8 @@ void main() {
       }
     });
 
-    test('distinct_estimate is close to the truth', () {
-      final idx = c.createIndex(['country']);
+    test('distinct_estimate is close to the truth', () async {
+      final idx = await c.createIndex(['country']);
       final s = c.analyze(idx);
       expect(s.entries, 300);
       expect(s.distinctEstimate, closeTo(3, 1),
@@ -226,8 +225,8 @@ void main() {
           reason: 'the union, not the sum');
     });
 
-    test('the histogram is equi-depth and capped at 64 buckets', () {
-      final idx = c.createIndex(['email']);
+    test('the histogram is equi-depth and capped at 64 buckets', () async {
+      final idx = await c.createIndex(['email']);
       final s = c.analyze(idx);
       expect(s.histogram.length, lessThanOrEqualTo(64));
       expect(s.histogram, isNotEmpty);
@@ -241,12 +240,12 @@ void main() {
       expect(s.rowsAtOrBelow(s.maxKey), greaterThan(0));
     });
 
-    test('selectivity picks the discriminating index, not the unique one', () {
+    test('selectivity picks the discriminating index, not the unique one', () async {
       // spec/06-indexes.md section 7.1: "That routinely picks a unique index
       // on a field the query barely constrains over a non-unique index that
       // would eliminate 99 % of the collection."
-      final country = c.createIndex(['country']);
-      final email = c.createIndex(['email'], indexType: IndexType.unique);
+      final country = await c.createIndex(['country']);
+      final email = await c.createIndex(['email'], indexType: IndexType.unique);
       c.analyze(country);
       c.analyze(email);
 
@@ -258,18 +257,18 @@ void main() {
       expect(c.mostSelective([country, email])!.treeId, email.treeId);
     });
 
-    test('statistics are advisory — absent is not an error', () {
+    test('statistics are advisory — absent is not an error', () async {
       // Section 9: "a planner MUST produce correct results without them, and
       // MUST NOT refuse to run because they are missing."
-      final idx = c.createIndex(['country']);
+      final idx = await c.createIndex(['country']);
       expect(c.statsOf(idx), isNull, reason: 'not analyzed yet');
       expect(c.mostSelective([idx]), isNull);
       // And the index still answers queries.
       expect(c.lookup(idx, IndexScan.eqPrefix([const CStr('fr')])).length, 100);
     });
 
-    test('stats round-trip through the catalog descriptor', () {
-      final idx = c.createIndex(['country']);
+    test('stats round-trip through the catalog descriptor', () async {
+      final idx = await c.createIndex(['country']);
       final written = c.analyze(idx);
       final read = c.statsOf(idx)!;
       expect(read.entries, written.entries);

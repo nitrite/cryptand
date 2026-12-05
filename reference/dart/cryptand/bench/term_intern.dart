@@ -27,8 +27,8 @@ void main(List<String> args) async {
   for (final n in [500, 1000, 2000, 4000]) {
     {
       final db = Database();
-      final c = db.createCollection('docs');
-      c.createFullTextIndex(['body']);
+      final c = await db.createCollection('docs');
+      await c.createFullTextIndex(['body']);
       final sw = Stopwatch()..start();
       // One document per term, each introducing exactly one new term, so the
       // vocabulary grows by one per insert and nothing else varies.

@@ -19,8 +19,8 @@ const rows = 5000;
 Uint8List doc(int fill) => Uint8List(200)..fillRange(0, 200, fill);
 
 Future<Engine> populated(String path) async {
-  DatabaseFile.save(Database(engine: Engine()), path);
-  final e = DatabaseFile.open(path).engine;
+  await DatabaseFile.save(Database(engine: Engine()), path);
+  final e = (await DatabaseFile.open(path)).engine;
   for (var i = 0; i < rows; i++) {
     await e.put(tree, CNitriteId(i), doc(1));
   }
@@ -38,7 +38,7 @@ Future<void> churn(Engine e) async {
     await e.compact();
     await e.commit();
   }
-  e.shrink();
+  await e.shrink();
   await e.commit();
 }
 

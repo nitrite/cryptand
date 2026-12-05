@@ -9,17 +9,17 @@ import 'package:cryptand/cryptand.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('save and create make 0600 files', () {
+  test('save and create make 0600 files', () async {
     final dir = Directory.systemTemp.createTempSync('perm');
     addTearDown(() => dir.deleteSync(recursive: true));
     int mode(String p) => File(p).statSync().mode & 511;
 
     final plain = '${dir.path}/plain.cryptand';
-    DatabaseFile.save(Database(engine: Engine(vlogMin: 256)), plain);
+    await DatabaseFile.save(Database(engine: Engine(vlogMin: 256)), plain);
     expect(mode(plain), 384);
 
     final enc = '${dir.path}/enc.cryptand';
-    DatabaseFile.create(enc,
+    await DatabaseFile.create(enc,
         credential: Uint8List(32), kdf: Keyslot.kdfRaw);
     expect(mode(enc), 384);
   });

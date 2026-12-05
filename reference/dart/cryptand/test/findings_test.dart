@@ -45,10 +45,10 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('f221');
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/a.cryptand';
-    DatabaseFile.save(Database(engine: Engine()), path);
-    final db = DatabaseFile.open(path);
+    await DatabaseFile.save(Database(engine: Engine()), path);
+    final db = await DatabaseFile.open(path);
     for (var c = 0; c < 3; c++) {
-      await db.createCollection('c$c').put(CNitriteId(c + 1), CDoc({}));
+      await (await db.createCollection('c$c')).put(CNitriteId(c + 1), CDoc({}));
       await db.engine.commit();
     }
     final size = db.engine.pageSize;
@@ -93,11 +93,11 @@ void main() {
       final dir = Directory.systemTemp.createTempSync('f215');
       addTearDown(() => dir.deleteSync(recursive: true));
       final path = '${dir.path}/a.cryptand';
-      DatabaseFile.save(Database(engine: Engine()), path);
-      final db = DatabaseFile.open(path);
+      await DatabaseFile.save(Database(engine: Engine()), path);
+      final db = await DatabaseFile.open(path);
       final ptr = blobAt(db.engine, [7, 8, 9]);
       await db.engine.commit();
-      db.encrypt(List<int>.filled(32, 3), kdf: Keyslot.kdfRaw);
+      await db.encrypt(List<int>.filled(32, 3), kdf: Keyslot.kdfRaw);
       expect(db.engine.readBlob(ptr), [7, 8, 9]);
       final room = db.engine.pageSize - PageHeader.size;
       expect(db.engine.blobPages(ByteReader(ptr).u64(), room), 1);
@@ -225,17 +225,17 @@ void main() {
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/e.cryptand';
     final key = List.filled(32, 7);
-    final created = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw)
-      ..createCollection('c');
+    final created = await DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
+    await created.createCollection('c');
     await created.engine.close();
-    var db = DatabaseFile.open(path, key: key);
+    var db = await DatabaseFile.open(path, key: key);
     for (var i = 0; i < 2000; i++) {
       await db.collection('c')!.put(CInt.of(NumType.i64, i), CDoc({'a': CStr('v' * 40)}));
     }
     await db.engine.commit();
     await db.engine.flush();
     await db.engine.close();
-    db = DatabaseFile.open(path, key: key);
+    db = await DatabaseFile.open(path, key: key);
     final c = db.collection('c')!;
     final pages0 = db.engine.store.encryptedPages;
     final v0 = PageHeader.verifications;
@@ -255,10 +255,10 @@ void main() {
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/e.cryptand';
     final key = List.filled(32, 7);
-    final created = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw)
-      ..createCollection('c');
+    final created = await DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
+    await created.createCollection('c');
     await created.engine.close();
-    final db = DatabaseFile.open(path, key: key);
+    final db = await DatabaseFile.open(path, key: key);
     final c = db.collection('c')!;
     await c.put(CInt.of(NumType.i64, 0), CDoc({'a': CInt.of(NumType.i64, 0)}));
     final before = db.engine.store.encryptedPages;
@@ -268,7 +268,7 @@ void main() {
     // Was two catalog walks per put: >= 400 page opens.
     expect(db.engine.store.encryptedPages - before, lessThan(20));
     expect(c.indexes, isEmpty);
-    c.createIndex(['a']);
+    await c.createIndex(['a']);
     expect(c.indexes, hasLength(1));
     await db.engine.close();
   });
@@ -276,8 +276,8 @@ void main() {
   test('F-084: collected values survive commits without flush and a reopen', () async {
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f084-').path}/db.cryptand';
-    DatabaseFile.save(Database(engine: Engine()), path);
-    var e = DatabaseFile.open(path).engine;
+    await DatabaseFile.save(Database(engine: Engine()), path);
+    var e = (await DatabaseFile.open(path)).engine;
     Uint8List v(int k) => big((k ~/ 40 + k) & 0xff, 5000);
     for (var g = 0; g < 3; g++) {
       for (var i = 0; i < 40; i++) {
@@ -298,7 +298,7 @@ void main() {
       await e.commit();
     }
     await e.close(flushMemtable: false);
-    e = DatabaseFile.open(path).engine;
+    e = (await DatabaseFile.open(path)).engine;
     for (var k = 0; k < 120; k++) {
       expect(e.get(t, CNitriteId(k)), v(k), reason: 'key $k');
     }
@@ -309,15 +309,15 @@ void main() {
   group('conversion', () {
     final key = List<int>.filled(32, 9);
     Uint8List val(int i) => big(i & 0xff, 3000);
-    Database fresh(String name) {
+    Future<Database> fresh(String name) async {
       final path =
           '${Directory.systemTemp.createTempSync('cryptand-$name-').path}/db.cryptand';
-      DatabaseFile.save(Database(engine: Engine()), path);
-      return DatabaseFile.open(path);
+      await DatabaseFile.save(Database(engine: Engine()), path);
+      return await DatabaseFile.open(path);
     }
 
-    void convert(Database db) {
-      for (var i = 0; db.convertStep(); i++) {
+    Future<void> convert(Database db) async {
+      for (var i = 0; await db.convertStep(); i++) {
         if (i == 10) fail('convertStep never finishes');
       }
     }
@@ -330,29 +330,29 @@ void main() {
     }
 
     test('F-081: memtable-held values survive encrypt, rotate, decrypt', () async {
-      var db = fresh('f081');
+      var db = await fresh('f081');
       for (var i = 0; i < 100; i++) {
         await db.engine.put(t, CNitriteId(i), val(i));
       }
       await db.engine.commit();
-      db.encrypt(key, kdf: Keyslot.kdfRaw);
-      convert(db);
+      await db.encrypt(key, kdf: Keyslot.kdfRaw);
+      await convert(db);
       for (var i = 100; i < 200; i++) {
         await db.engine.put(t, CNitriteId(i), val(i));
       }
       await db.engine.flush();
       check(db, 200, 'encrypted');
-      db = DatabaseFile.rotateMasterKey(db, List<int>.filled(32, 5),
+      db = await DatabaseFile.rotateMasterKey(db, List<int>.filled(32, 5),
           kdf: Keyslot.kdfRaw);
       check(db, 200, 'rotated');
-      db.decrypt(confirmRemoveEncryption: true);
-      convert(db);
+      await db.decrypt(confirmRemoveEncryption: true);
+      await convert(db);
       check(db, 200, 'decrypted');
       await db.engine.close();
     });
 
     test('F-087: converts under a live snapshot', () async {
-      final db = fresh('f087');
+      final db = await fresh('f087');
       final e = db.engine;
       for (var i = 0; i < 300; i++) {
         await e.put(t, CNitriteId(i), val(i));
@@ -371,12 +371,12 @@ void main() {
 
       snapOk('plain');
       for (var round = 0; round < 3; round++) {
-        db.encrypt(key, kdf: Keyslot.kdfRaw);
-        convert(db);
+        await db.encrypt(key, kdf: Keyslot.kdfRaw);
+        await convert(db);
         expect(db.fullyEncrypted, isTrue);
         snapOk('encrypted $round');
-        db.decrypt(confirmRemoveEncryption: true);
-        convert(db);
+        await db.decrypt(confirmRemoveEncryption: true);
+        await convert(db);
         snapOk('decrypted $round');
       }
       for (var i = 0; i < 300; i++) {
@@ -442,8 +442,8 @@ void main() {
     var faults = 0;
     for (var k = 1; k < 80; k++) {
       final path = '${dir.path}/db$k.cryptand';
-      DatabaseFile.save(Database(engine: Engine()), path);
-      var e = DatabaseFile.open(path).engine;
+      await DatabaseFile.save(Database(engine: Engine()), path);
+      var e = (await DatabaseFile.open(path)).engine;
       for (var g = 0; g < 3; g++) {
         for (var i = 0; i < 50; i++) {
           await e.put(t, CNitriteId(g * 50 + i), big(g, 300 + 200 * (i % 3)));
@@ -468,7 +468,7 @@ void main() {
       } finally {
         fileHook = null;
       }
-      e = DatabaseFile.open(path).engine; // F-089: the lock was released
+      e = (await DatabaseFile.open(path)).engine; // F-089: the lock was released
       for (var g = 0; g < 3; g++) {
         for (var i = 0; i < 50; i++) {
           final id = g * 50 + i;
@@ -517,13 +517,13 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('f223');
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/a.cryptand';
-    DatabaseFile.save(Database(engine: Engine()), path);
-    var db = DatabaseFile.open(path);
+    await DatabaseFile.save(Database(engine: Engine()), path);
+    var db = await DatabaseFile.open(path);
     var made = 0;
     Future<void> make(int n) async {
       for (var i = 0; i < n; i++) {
         made++;
-        await db.createCollection('c$made').put(CNitriteId(made), CDoc({}));
+        await (await db.createCollection('c$made')).put(CNitriteId(made), CDoc({}));
       }
     }
 
@@ -539,7 +539,7 @@ void main() {
       }
       await db.engine.commit();
       await db.engine.close();
-      db = DatabaseFile.open(path);
+      db = await DatabaseFile.open(path);
       expect(db.catalog.collections.length, made, reason: 'ENOSPC at write $at');
     }
     await db.engine.close();
@@ -549,12 +549,12 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('f211');
     addTearDown(() => dir.deleteSync(recursive: true));
     final path = '${dir.path}/a.cryptand';
-    DatabaseFile.save(Database(engine: Engine()), path);
-    final db = DatabaseFile.open(path);
+    await DatabaseFile.save(Database(engine: Engine()), path);
+    final db = await DatabaseFile.open(path);
     int reads() => db.catalog.tree.nodeReads + db.catalog.byId.nodeReads + db.attributes.tree.nodeReads;
     final before = reads();
     for (var i = 0; i < 2000; i++) {
-      await db.createCollection('c$i').put(CNitriteId(i + 1), CDoc({}));
+      await (await db.createCollection('c$i')).put(CNitriteId(i + 1), CDoc({}));
     }
     // 23 465 before the node cache.
     expect(reads() - before, lessThan(2000));
@@ -564,7 +564,7 @@ void main() {
   test('F-210: creating collections does not re-decode the catalog per put', () async {
     final db = Database(engine: Engine());
     for (var i = 0; i < 200; i++) {
-      await db.createCollection('c$i').put(CNitriteId(i + 1), CDoc({}));
+      await (await db.createCollection('c$i')).put(CNitriteId(i + 1), CDoc({}));
     }
     expect(db.catalog.allBuilds, lessThan(10));
   });

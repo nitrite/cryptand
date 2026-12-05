@@ -28,8 +28,8 @@ String tmp(String tag) {
 Future<Uint8List> fixtureImage(String path) async {
   final db = Database(
       engine: Engine(pageSize: 4096, memtableEntries: 60, vlogMin: 256));
-  final c = db.createCollection('orders');
-  final idx = c.createIndex(['country']);
+  final c = await db.createCollection('orders');
+  final idx = await c.createIndex(['country']);
   const countries = ['de', 'fr', 'uk', 'in', 'us'];
   for (var i = 0; i < 300; i++) {
     final big = i % 10 == 0;
@@ -47,7 +47,7 @@ Future<Uint8List> fixtureImage(String path) async {
   assert(idx.treeId != 0);
   await db.engine.flush();
   db.engine.drainCompaction();
-  DatabaseFile.save(db, path);
+  await DatabaseFile.save(db, path);
   return File(path).readAsBytesSync();
 }
 
@@ -56,7 +56,7 @@ Future<Uint8List> fixtureImage(String path) async {
 /// into values only run when something reads.
 Future<int> readEverything(Uint8List mutant, String path) async {
   File(path).writeAsBytesSync(mutant, flush: true);
-  final db = DatabaseFile.open(path);
+  final db = await DatabaseFile.open(path);
   try {
     return _readAll(db);
   } finally {
@@ -180,7 +180,7 @@ Future<bool> _opens(Uint8List image, String path) async {
   try {
     // M5: segments are read on demand, so read them all, as the eager open
     // did: the container gate is crossed when a segment is fetched.
-    final e = DatabaseFile.open(path).engine;
+    final e = (await DatabaseFile.open(path)).engine;
     try {
       for (final r in e.manifest.all) {
         e.segment(r);

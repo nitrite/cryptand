@@ -40,7 +40,7 @@ String get corpusFile {
 /// reaches. Throws a [CryptandException] for any typed refusal, which is a
 /// pass; anything else escaping is the failure this test exists to find.
 Future<void> exercise(String path) async {
-  final db = DatabaseFile.open(path);
+  final db = await DatabaseFile.open(path);
   try {
     db.engine.verifyStructure();
     for (final (_, d) in db.catalog.all) {
@@ -207,8 +207,8 @@ void main() {
 
   // F-114 (M3 Jazzer openFile, Java): a free extent claiming 2^32 pages made
   // the verifier materialize every one of them.
-  test('a free extent past the file is a finding, not an allocation', () {
-    final db = DatabaseFile.open(corpusFile);
+  test('a free extent past the file is a finding, not an allocation', () async {
+    final db = await DatabaseFile.open(corpusFile);
     db.engine.store.loadFree([FreeExtent(0, 2, 0xFFFFFFFF)]);
     final r = db.engine.verifyStructure();
     expect(r.of(FindingClass.corruption), isNotEmpty);

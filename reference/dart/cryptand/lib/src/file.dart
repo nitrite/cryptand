@@ -77,8 +77,8 @@ abstract final class DatabaseFile {
   ///
   /// [writerId] is plaintext on disk even when encrypted (14 section 11): a
   /// product and version only, never a user name or device identifier.
-  static void save(Database db, String path,
-      {String? writerId, Uint8List? keyslots}) {
+  static Future<void> save(Database db, String path,
+      {String? writerId, Uint8List? keyslots}) async {
     final e = db.engine;
     // M5 step 6: saving to the file the database is open on is a commit.
     final raf = e.store.file;
@@ -308,7 +308,7 @@ abstract final class DatabaseFile {
   /// key bytes when [kdf] is `Keyslot.kdfRaw` — a key the host already holds,
   /// which §3.3 defines exactly for this case and which a hardware keystore on
   /// a phone supplies — or a password when it is `Keyslot.kdfArgon2id`.
-  static Database create(
+  static Future<Database> create(
     String path, {
     required List<int> credential,
     int kdf = Keyslot.kdfArgon2id,
@@ -320,7 +320,7 @@ abstract final class DatabaseFile {
     String label = 'keyslot 0',
     int? vlogSegmentBytes,
     int? vlogMin,
-  }) {
+  }) async {
     vlogMin ??= profile.vlogMin;
     final uuid = randomBytes(16);
     uuid[6] = (uuid[6] & 0x0F) | 0x40;
@@ -487,7 +487,7 @@ abstract final class DatabaseFile {
   /// Practically: a heap snapshot of a process that has ever opened an
   /// encrypted database may contain the master key even after a clean close.
   /// Treat process memory as in scope for whatever protects the key file.
-  static Database open(String path, {List<int>? key}) => _open(path, key);
+  static Future<Database> open(String path, {List<int>? key}) async => _open(path, key);
 
   /// `13-operations.md` §5 `rotate_master_key()` (F-072), by copy-and-swap
   /// as Rust and Java: the file is copied to `<path>.rotate`, every encrypted
@@ -506,12 +506,12 @@ abstract final class DatabaseFile {
   /// checkpoints exist or a vector region is named (Dart writes none; their
   /// chunks are not pages). Step it, as 14 §8.4 allows, if large files need
   /// rotating online.
-  static Database rotateMasterKey(Database db, List<int> credential,
+  static Future<Database> rotateMasterKey(Database db, List<int> credential,
       {int kdf = Keyslot.kdfArgon2id,
       int tCost = 3,
       int mCostKib = 65536,
       int parallelism = 1,
-      String label = 'keyslot 0'}) {
+      String label = 'keyslot 0'}) async {
     // The credential wraps the new slot and then reopens the file; wrapping
     // zeroes a password (F-135), so keep a copy for the open, zeroed by it.
     final again = Uint8List.fromList(credential);
@@ -701,7 +701,7 @@ abstract final class DatabaseFile {
       ring.destroy();
     }
     t.renameSync(path);
-    return open(path, key: again);
+    return _open(path, again);
   }
 
   /// Opens a database **without writing to the file**.
@@ -1285,12 +1285,12 @@ extension KeyApi on Database {
 
   /// Wraps the master key under [credential] in the first free keyslot and
   /// returns its index.
-  int addKey(List<int> credential,
+  Future<int> addKey(List<int> credential,
       {int kdf = Keyslot.kdfArgon2id,
       int tCost = 3,
       int mCostKib = 65536,
       int parallelism = 1,
-      String label = 'password'}) {
+      String label = 'password'}) async {
     final Uint8List area;
     try {
       area = _slots();
@@ -1314,7 +1314,7 @@ extension KeyApi on Database {
 
   /// Drops keyslot [index]. Removing the last occupied one is crypto-erase
   /// and MUST be asked for by name (14 §3.3), so it is refused here.
-  void removeKey(int index) {
+  Future<void> removeKey(int index) async {
     final area = _slots();
     if (index < 0 || index >= Sb.keyslotCount) {
       throw InvalidArgumentException('keyslot $index does not exist');
@@ -1332,7 +1332,7 @@ extension KeyApi on Database {
   }
 
   /// 14 §8.2: zero every keyslot in **both** superblock slots. Irreversible.
-  void cryptoErase() {
+  Future<void> cryptoErase() async {
     final area = _slots();
     _keyslots[engine] = Uint8List(area.length);
     // One commit per superblock slot: either may hold an intact copy.
@@ -1434,12 +1434,12 @@ extension ConvertApi on Database {
 
   /// Turns encryption on: [credential] is 32 raw key bytes for
   /// `Keyslot.kdfRaw`, a password (zeroed, F-135) for Argon2id.
-  void encrypt(List<int> credential,
+  Future<void> encrypt(List<int> credential,
       {int kdf = Keyslot.kdfArgon2id,
       int tCost = 3,
       int mCostKib = 65536,
       int parallelism = 1,
-      String label = 'keyslot 0'}) {
+      String label = 'keyslot 0'}) async {
     final e = engine;
     try {
       _requireFile();
@@ -1494,7 +1494,7 @@ extension ConvertApi on Database {
   /// [confirmRemoveEncryption]. New writes go plaintext; the cipher and the
   /// keyslots stay until [convertStep] has rewritten every encrypted object.
   /// Not persisted: after a reopen, call it again to carry on.
-  void decrypt({bool confirmRemoveEncryption = false}) {
+  Future<void> decrypt({bool confirmRemoveEncryption = false}) async {
     if (!confirmRemoveEncryption) {
       throw const InvalidArgumentException(
           'decrypt() removes encryption from the whole file; it needs '
@@ -1593,7 +1593,7 @@ extension ConvertApi on Database {
 
   /// Rewrites one kind of object not yet in the target mode, then commits.
   /// Returns true while more steps are needed.
-  bool convertStep() {
+  Future<bool> convertStep() async {
     _requireFile();
     final e = engine;
     if (e.keys == null) {

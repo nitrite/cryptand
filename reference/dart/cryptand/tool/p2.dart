@@ -49,16 +49,15 @@ void main(List<String> args) async {
   final mult = int.parse(args[3]);
   final vlogMin = int.tryParse(Platform.environment['P2_VLOG_MIN'] ?? '');
   const profile = Profile.desktop;
-  DatabaseFile.save(
-      Database(
+  final seedDb = Database(
           engine: Engine(
               pageSize: profile.pageSize,
               vlogMin: vlogMin ?? profile.vlogMin,
               vlogSegmentBytes: profile.vlogSegmentBytes)
-            ..setProfile(profile))
-        ..createCollection('c'),
-      path);
-  final db = DatabaseFile.open(path);
+            ..setProfile(profile));
+  await seedDb.createCollection('c');
+  await DatabaseFile.save(seedDb, path);
+  final db = await DatabaseFile.open(path);
   final e = db.engine;
   final tree = db.collection('c')!.treeId;
   final buf = Uint8List(vlen);

@@ -81,12 +81,12 @@ class _Run {
 
   Tree tree(int t) => model.putIfAbsent(t, () => Tree(_memcmp));
 
-  void create() {
+  Future<void> create() async {
     if (encrypted) {
-      db = DatabaseFile.create(path, credential: _key, kdf: Keyslot.kdfRaw, profile: profile);
+      db = await DatabaseFile.create(path, credential: _key, kdf: Keyslot.kdfRaw, profile: profile);
     } else {
       // M5: on its file from the start, as Rust's `Engine::create`.
-      DatabaseFile.save(
+      await DatabaseFile.save(
           Database(
               engine: Engine(
                   pageSize: profile.pageSize,
@@ -94,15 +94,15 @@ class _Run {
                   vlogSegmentBytes: profile.vlogSegmentBytes)
                 ..setProfile(profile)),
           path);
-      db = DatabaseFile.open(path);
+      db = await DatabaseFile.open(path);
     }
     e.nowMs = clock;
   }
 
   /// One step per kind of object, so a handful finish any file (F-144: a
   /// conversion that never finished grew the file to 180 GB).
-  void convert() {
-    for (var i = 0; db.convertStep(); i++) {
+  Future<void> convert() async {
+    for (var i = 0; await db.convertStep(); i++) {
       if (i == 10) throw Diverged('convertStep never finishes: ${db.conversion().remaining} left');
     }
   }
@@ -238,26 +238,26 @@ class _Run {
         await e.flush();
         await e.commit(durability: Durability.full);
       case 'gc':
-        if (snaps.isEmpty) e.collect(); // as Rust and Java: not under a snapshot
+        if (snaps.isEmpty) await e.collect(); // as Rust and Java: not under a snapshot
       case 'compact':
         await e.compact();
         e.collectWhileOverDebt(); // Rust's compact runs GC while over debt
       case 'shrink':
-        e.shrink();
+        await e.shrink();
       // F-072f: as Rust's harness. Conversion runs under a live snapshot.
       case 'encrypt' when !encrypted:
-        db.encrypt(_key, kdf: Keyslot.kdfRaw);
-        convert();
+        await db.encrypt(_key, kdf: Keyslot.kdfRaw);
+        await convert();
         encrypted = true;
       case 'decrypt' when encrypted:
-        db.decrypt(confirmRemoveEncryption: true);
-        convert();
+        await db.decrypt(confirmRemoveEncryption: true);
+        await convert();
         encrypted = false;
       case 'rotate' when encrypted && snaps.isEmpty:
-        db = DatabaseFile.rotateMasterKey(db, _key, kdf: Keyslot.kdfRaw);
+        db = await DatabaseFile.rotateMasterKey(db, _key, kdf: Keyslot.kdfRaw);
         e.nowMs = clock;
       case 'erase' when encrypted:
-        db.cryptoErase();
+        await db.cryptoErase();
         erased = true;
       // ponytail: Dart has no file backup (Backup copies engine to engine);
       // the source is only read, so it adds nothing to a kill test.
@@ -269,9 +269,9 @@ class _Run {
       case 'reopen':
         if (snaps.isNotEmpty) throw ArgumentError('invalid log');
         await e.commit();
-        DatabaseFile.save(db, path);
+        await DatabaseFile.save(db, path);
         await e.close();
-        db = DatabaseFile.open(path, key: encrypted ? _key : null);
+        db = await DatabaseFile.open(path, key: encrypted ? _key : null);
         e.nowMs = clock;
         history
           ..clear()
@@ -326,9 +326,9 @@ Future<String> hop(List<String> lines, String db, int from, int to) async {
     _modelApply(r, jsonDecode(l) as Map<String, dynamic>);
   }
   if (from == 2) {
-    r.create();
+    await r.create();
   } else {
-    r.db = DatabaseFile.open(db, key: r.encrypted ? _key : null);
+    r.db = await DatabaseFile.open(db, key: r.encrypted ? _key : null);
     r.e.nowMs = r.clock;
   }
   r.history[r.e.visibleSeq] = _copy(r.model);
@@ -347,7 +347,7 @@ Future<String> hop(List<String> lines, String db, int from, int to) async {
   }
   await r.e.commit();
   final d = r.digestCheck();
-  DatabaseFile.save(r.db, db);
+  await DatabaseFile.save(r.db, db);
   await r.e.close();
   return d;
 }
@@ -373,7 +373,8 @@ _Run _header(List<String> lines, String db) {
 /// printing `ack N` (N the 1-based line) after every durable op. The parent
 /// (`tools/torture.py dart`) kills it with SIGKILL.
 Future<void> _tortureChild(List<String> lines, String db) async {
-  final r = _header(lines, db)..create();
+  final r = _header(lines, db);
+  await r.create();
   print('created'); // before this, a kill may leave a file that is not yet a database
   r.history[0] = {};
   // The harness's own control: acknowledge a commit that never ran.
@@ -403,12 +404,12 @@ Future<int> _tortureCheck(List<String> lines, String db, int ack) async {
   // acknowledged-or-later `erase` on, nothing may unlock it.
   try {
     r
-      ..db = DatabaseFile.open(db)
+      ..db = await DatabaseFile.open(db)
       ..encrypted = false;
   } catch (_) {
     try {
       r
-        ..db = DatabaseFile.open(db, key: _key)
+        ..db = await DatabaseFile.open(db, key: _key)
         ..encrypted = true;
     } catch (x) {
       // The child stops at the erase it runs, so it is the one at or past ack.
@@ -473,7 +474,8 @@ Future<String> replay(List<String> lines, Directory dir) async {
   final path = '${dir.path}/oplog-${h['seed']}.cff';
   final f = File(path);
   if (f.existsSync()) f.deleteSync();
-  final r = _Run(path, h['encrypted'] == true, profile, (h['trees'] as int?) ?? 1)..create();
+  final r = _Run(path, h['encrypted'] == true, profile, (h['trees'] as int?) ?? 1);
+  await r.create();
   r.history[0] = {};
   try {
     return await _replayOn(r, lines);

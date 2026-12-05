@@ -223,8 +223,8 @@ void main() {
   group('the index, sections 6 and 8', () {
     Future<(Collection, VectorIndex)> build() async {
       final db = Database();
-      final c = db.createCollection('c');
-      final idx = c.createVectorIndex('emb', dim: 2, initialSlots: 4);
+      final c = await db.createCollection('c');
+      final idx = await c.createVectorIndex('emb', dim: 2, initialSlots: 4);
       for (var i = 1; i <= 20; i++) {
         await c.put(CNitriteId(i), CDoc({'emb': CVector.f32([i.toDouble(), 0])}));
       }

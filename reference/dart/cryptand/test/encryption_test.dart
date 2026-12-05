@@ -373,13 +373,13 @@ void _f076() {
       final path = '${dir.path}/db.cryptand';
       final key = Uint8List(32)..fillRange(0, 32, 9);
       if (enc) {
-        await DatabaseFile.create(path, credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw)
+        await (await DatabaseFile.create(path, credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw))
             .engine
             .close();
       } else {
-        DatabaseFile.save(Database(engine: Engine(pageSize: Profile.desktop.pageSize)..setProfile(Profile.desktop)), path);
+        await DatabaseFile.save(Database(engine: Engine(pageSize: Profile.desktop.pageSize)..setProfile(Profile.desktop)), path);
       }
-      final db = DatabaseFile.open(path, key: enc ? key : null);
+      final db = await DatabaseFile.open(path, key: enc ? key : null);
       final e = db.engine;
       await e.put(TreeId.firstUserTree, CBytes(Uint8List(4)), Uint8List(8192));
       await e.commit();
@@ -400,8 +400,8 @@ void _f188() {
     final dir = Directory.systemTemp.createTempSync('f188-');
     final path = '${dir.path}/db.cryptand';
     final key = Uint8List(32)..fillRange(0, 32, 7);
-    await DatabaseFile.create(path, credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw).engine.close();
-    final e = DatabaseFile.open(path, key: key).engine;
+    await (await DatabaseFile.create(path, credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw)).engine.close();
+    final e = (await DatabaseFile.open(path, key: key)).engine;
     for (var i = 0; i < 2000; i++) {
       await e.put(TreeId.firstUserTree, CInt.of(NumType.i64, i), Uint8List.fromList('v-$i'.codeUnits));
     }

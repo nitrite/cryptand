@@ -77,7 +77,7 @@ final class Database {
   int get attributesRoot => attributes.tree.root;
 
   /// Creates a collection, §5.
-  Collection createCollection(String name) {
+  Future<Collection> createCollection(String name) async {
     final d = catalog.create(name,
         kind: TreeKind.data,
         keyKind: 'nitrite_id',
@@ -97,7 +97,7 @@ final class Database {
   /// The `+` in a keyed repository's name is retained for continuity with
   /// existing Nitrite names, but it is now **just a character in a string**:
   /// `params` carries the structured truth and nothing escapes anything.
-  Collection createRepository(String entity, {String? key}) {
+  Future<Collection> createRepository(String entity, {String? key}) async {
     final name = key == null ? entity : '$entity+$key';
     final d = catalog.create(name,
         kind: TreeKind.data,
@@ -204,12 +204,12 @@ final class Collection {
   /// The tree name is a convention and nothing parses it; the binding is
   /// `params.data_tree` (§10: "nothing derives a tree name by concatenating
   /// this string, because tree names are not derived at all").
-  TreeDescriptor createIndex(
+  Future<TreeDescriptor> createIndex(
     List<String> fields, {
     String indexType = IndexType.nonUnique,
     bool sparse = false,
     String? indexName,
-  }) {
+  }) async {
     final idx = IndexDescriptor(
         indexType: indexType,
         dataTree: treeId,
@@ -243,7 +243,7 @@ final class Collection {
 
   /// Creates a spatial index over a geometry field and populates it,
   /// `08-spatial.md` §2. `dimensions = 3` always means Z, never M.
-  SpatialIndex createSpatialIndex(String field, {int dimensions = 2, int? srid}) {
+  Future<SpatialIndex> createSpatialIndex(String field, {int dimensions = 2, int? srid}) async {
     if (dimensions < 2 || dimensions > 4) {
       throw InvalidArgumentException('dimensions $dimensions outside 2..4');
     }
@@ -273,8 +273,8 @@ final class Collection {
 
   /// Creates a vector index over a `VECTOR` field, `09-vector.md` §5, with
   /// both slot maps named in the descriptor.
-  VectorIndex createVectorIndex(String field,
-      {required int dim, String metric = VectorMetric.l2, int initialSlots = 16}) {
+  Future<VectorIndex> createVectorIndex(String field,
+      {required int dim, String metric = VectorMetric.l2, int initialSlots = 16}) async {
     vectorDistance(const [0.0], const [0.0], metric); // refuses an unknown one
     db._openIndexes(name);
     final indexName = db._uniqueName('idx:$name:$field:vector');
@@ -495,12 +495,12 @@ final class Collection {
   /// `owner = <data tree name>`, so `05-catalog.md` §11's "what indexes does X
   /// have?" finds them together. The **postings** tree is the index's
   /// identity: §1 says so, and it is what [fullTextSearch] is handed.
-  TreeDescriptor createFullTextIndex(
+  Future<TreeDescriptor> createFullTextIndex(
     List<String> fields, {
     Analyzer? analyzer,
     bool positions = true,
     String? indexName,
-  }) {
+  }) async {
     final a = analyzer ?? Analyzer();
     a.requireUnicode(Analyzer.unicodeVersionImplemented);
 

@@ -162,7 +162,7 @@ void main() {
 
     setUp(() async {
       db = Database();
-      c = db.createCollection('orders');
+      c = await db.createCollection('orders');
       for (var i = 0; i < 200; i++) {
         await c.put(
             CNitriteId(i),
@@ -181,8 +181,8 @@ void main() {
       }
     });
 
-    test('equality on a prefix is one seek', () {
-      final idx = c.createIndex(['city', 'qty']);
+    test('equality on a prefix is one seek', () async {
+      final idx = await c.createIndex(['city', 'qty']);
       final ids =
           c.lookup(idx, IndexScan.eqPrefix([const CStr('city03')])).toList();
       expect(ids.length, 20);
@@ -191,8 +191,8 @@ void main() {
       }
     });
 
-    test('a numeric equality matches every numeric type', () {
-      final idx = c.createIndex(['qty']);
+    test('a numeric equality matches every numeric type', () async {
+      final idx = await c.createIndex(['qty']);
       // 20 appears as I32(20) on even i and F64(20.0) on odd i.
       // A type-carrying bound: CKE(I32(20)) matches the I32 rows only.
       final typed = c.lookup(idx, IndexScan.eqPrefix([CInt.i32(20)])).toList();
@@ -206,11 +206,11 @@ void main() {
       }
     });
 
-    test('a numeric range bound cuts between values, not types', () {
+    test('a numeric range bound cuts between values, not types', () async {
       // The failure this guards: a bound built from the full CKE(v) carries
       // the type code, so `field >= 5` misses an I8(5) and `field > 5`
       // returns a U8(5). spec/03-key-encoding.md section 8.2.
-      final idx = c.createIndex(['qty']);
+      final idx = await c.createIndex(['qty']);
       final ge = c
           .lookup(idx, IndexScan.range([], lower: CInt.i32(20)))
           .map((id) => _qty(c.get(id)!))
@@ -235,8 +235,8 @@ void main() {
       expect(between.contains(20), isTrue);
     });
 
-    test('a range after an equality prefix', () {
-      final idx = c.createIndex(['city', 'qty']);
+    test('a range after an equality prefix', () async {
+      final idx = await c.createIndex(['city', 'qty']);
       final got = c
           .lookup(
               idx,
@@ -251,8 +251,8 @@ void main() {
       }
     });
 
-    test('starts_with is a prefix scan', () {
-      final idx = c.createIndex(['name']);
+    test('starts_with is a prefix scan', () async {
+      final idx = await c.createIndex(['name']);
       final got =
           c.lookup(idx, IndexScan.startsWith([], 'name-1')).toList();
       // name-1, name-1x for x in 0..9, name-1xy for the rest under 200
@@ -262,10 +262,10 @@ void main() {
       }
     });
 
-    test('a covering query never touches the data tree', () {
+    test('a covering query never touches the data tree', () async {
       // section 1: "A scan yields the indexed values *and* the document id by
       // decoding the key; there is no second lookup."
-      final idx = c.createIndex(['city', 'qty']);
+      final idx = await c.createIndex(['city', 'qty']);
       final rows =
           c.lookupCovering(idx, IndexScan.eqPrefix([const CStr('city03')]))
               .toList();
@@ -277,8 +277,8 @@ void main() {
     });
 
     test('the scan is already in index order, so a sort must not materialize',
-        () {
-      final idx = c.createIndex(['name']);
+        () async {
+      final idx = await c.createIndex(['name']);
       final names = c
           .lookupCovering(idx, IndexScan.all())
           .map((r) => (r[0] as CStr).value)
@@ -290,13 +290,13 @@ void main() {
   group('index maintenance, section 8', () {
     late Database db;
     late Collection c;
-    setUp(() {
+    setUp(() async {
       db = Database();
-      c = db.createCollection('orders');
+      c = await db.createCollection('orders');
     });
 
     test('an update removes the old entries and writes the new ones', () async {
-      final idx = c.createIndex(['city']);
+      final idx = await c.createIndex(['city']);
       await c.put(const CNitriteId(1), doc({'city': const CStr('paris')}));
       expect(c.lookup(idx, IndexScan.eqPrefix([const CStr('paris')])).toList(),
           [const CNitriteId(1)]);
@@ -307,7 +307,7 @@ void main() {
     });
 
     test('a delete removes every entry the document produced', () async {
-      final idx = c.createIndex(['tags']);
+      final idx = await c.createIndex(['tags']);
       await c.put(
           const CNitriteId(1),
           doc({
@@ -319,7 +319,7 @@ void main() {
     });
 
     test('a unique index refuses a duplicate', () async {
-      final idx = c.createIndex(['email'], indexType: IndexType.unique);
+      final idx = await c.createIndex(['email'], indexType: IndexType.unique);
       await c.put(const CNitriteId(1), doc({'email': const CStr('a@b.c')}));
       expect(
           () => c.put(const CNitriteId(2), doc({'email': const CStr('a@b.c')})),
@@ -333,7 +333,7 @@ void main() {
 
     test('a unique index treats every NULL as distinct', () async {
       // The SQL convention, which all three SDKs already follow.
-      c.createIndex(['email'], indexType: IndexType.unique);
+      await c.createIndex(['email'], indexType: IndexType.unique);
       await c.put(const CNitriteId(1), doc({'x': CInt.i32(1)}));
       await c.put(const CNitriteId(2), doc({'x': CInt.i32(2)}));
       expect(c.all.length, 2);
@@ -343,7 +343,7 @@ void main() {
       for (var i = 0; i < 50; i++) {
         await c.put(CNitriteId(i), doc({'city': CStr('city${i % 5}')}));
       }
-      final idx = c.createIndex(['city']);
+      final idx = await c.createIndex(['city']);
       expect(c.lookup(idx, IndexScan.eqPrefix([const CStr('city2')])).length, 10);
     });
 
@@ -351,12 +351,13 @@ void main() {
       // section 1: value = EMPTY, value_kind 3, zero bytes. So adding indexes
       // adds index *keys* and nothing at all to the segment's value bytes.
       final d = doc({'city': const CStr('paris'), 'tag': const CStr('x')});
-      final bare = Database()..createCollection('o');
+      final bare = Database();
+      await bare.createCollection('o');
       await bare.collection('o')!.put(const CNitriteId(1), d);
       await bare.engine.flush();
 
-      c.createIndex(['city']);
-      c.createIndex(['tag']);
+      await c.createIndex(['city']);
+      await c.createIndex(['tag']);
       await c.put(const CNitriteId(1), d);
       await db.engine.flush();
 

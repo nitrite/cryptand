@@ -94,7 +94,7 @@ void main(List<String> args) async {
           vlogMin: Profile.desktop.vlogMin,
           memtableEntries: 4096,
           levels: LevelPolicy.desktop));
-  final c = db.createCollection('orders');
+  final c = await db.createCollection('orders');
 
   // ------------------------------------------------------------------
   // C — create
@@ -118,7 +118,7 @@ void main(List<String> args) async {
   // Drain compaction before every measured phase: a phase that reads what it
   // just wrote measures the memtable, not the engine.
   db.engine.drainCompaction();
-  DatabaseFile.save(db, path);
+  await DatabaseFile.save(db, path);
   row('create_bytes_device_per_op', f(File(path).lengthSync() / n, 1),
       'bytes/op',
       primary: true);

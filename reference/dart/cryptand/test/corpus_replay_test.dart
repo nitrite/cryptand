@@ -12,6 +12,7 @@
 // through the reader); add it if a segment-only crash ever shows up.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -124,7 +125,7 @@ void _analyzer(Uint8List data) {
 void main() {
   final roots = Platform.environment['CRYPTAND_CORPUS_DIRS'];
   final tmp = '${Directory.systemTemp.createTempSync('corpus-').path}/db.cryptand';
-  final targets = <String, void Function(Uint8List)>{
+  final targets = <String, FutureOr<void> Function(Uint8List)>{
     'open_file': (b) => _open(b, null, tmp),
     'openFile': (b) => _open(b, null, tmp),
     'open_encrypted': (b) => _open(b, _key, tmp),
@@ -149,7 +150,7 @@ void main() {
         for (final f in dir.listSync().whereType<File>()) {
           runs++;
           try {
-            run(f.readAsBytesSync());
+            await run(f.readAsBytesSync());
           } on CryptandException {
             refused++;
           } on Object catch (x, st) {

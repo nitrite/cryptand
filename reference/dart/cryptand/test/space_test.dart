@@ -16,10 +16,10 @@ void main() {
     // Sampled at 100: the last plateau step lands near cycle 90 (01 §6 tags).
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f150-').path}/db.cryptand';
-    DatabaseFile.save(Database(engine: Engine()), path);
+    await DatabaseFile.save(Database(engine: Engine()), path);
     var at100 = 0;
     for (var cycle = 0; cycle < 150; cycle++) {
-      final e = DatabaseFile.open(path).engine;
+      final e = (await DatabaseFile.open(path)).engine;
       for (var i = 0; i < 256; i++) {
         await e.put(16, CNitriteId(i), Uint8List(4096)..fillRange(0, 4096, cycle));
       }
@@ -28,7 +28,7 @@ void main() {
       if (cycle == 100) at100 = File(path).lengthSync();
     }
     final len = File(path).lengthSync();
-    final e = DatabaseFile.open(path).engine;
+    final e = (await DatabaseFile.open(path)).engine;
     for (var i = 0; i < 256; i++) {
       expect(
           e.get(16, CNitriteId(i)), Uint8List(4096)..fillRange(0, 4096, 149));
@@ -44,15 +44,15 @@ void main() {
     // segment extent: hundreds of pages for one get.
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f151-').path}/db.cryptand';
-    DatabaseFile.save(Database(engine: Engine()), path);
-    var e = DatabaseFile.open(path).engine;
+    await DatabaseFile.save(Database(engine: Engine()), path);
+    var e = (await DatabaseFile.open(path)).engine;
     Uint8List v(int i) => Uint8List(100)..fillRange(0, 100, i % 251);
     for (var i = 0; i < 20000; i++) {
       await e.put(16, CNitriteId(i), v(i));
     }
     await e.commit();
     await e.close();
-    e = DatabaseFile.open(path).engine;
+    e = (await DatabaseFile.open(path)).engine;
     for (final i in [7, 12345, 19999]) {
       final p0 = e.store.pageReads;
       expect(e.get(16, CNitriteId(i)), v(i));
@@ -82,8 +82,8 @@ void main() {
     // Before the fix the 10^6 rung left 46 L0 segments.
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f152-').path}/db.cryptand';
-    DatabaseFile.save(Database(engine: Engine()), path);
-    final e = DatabaseFile.open(path).engine;
+    await DatabaseFile.save(Database(engine: Engine()), path);
+    final e = (await DatabaseFile.open(path)).engine;
     final hard = e.levels.l0Trigger * 4;
     var worst = 0;
     for (var c = 0; c < 30; c++) {
@@ -109,18 +109,18 @@ void main() {
           '${Directory.systemTemp.createTempSync('cryptand-f154-').path}/db.cryptand';
       // Encrypted: a moved segment's manifest entry records its new head nonce.
       final key = List.filled(32, 7);
-      Engine reopen() => DatabaseFile.open(path,
-              key: encrypted ? Uint8List.fromList(key) : null)
+      Future<Engine> reopen() async => (await DatabaseFile.open(path,
+              key: encrypted ? Uint8List.fromList(key) : null))
           .engine;
       if (encrypted) {
-        await DatabaseFile.create(path,
-                credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw)
+        await (await DatabaseFile.create(path,
+                credential: Uint8List.fromList(key), kdf: Keyslot.kdfRaw))
             .engine
             .close();
       } else {
-        DatabaseFile.save(Database(engine: Engine()), path);
+        await DatabaseFile.save(Database(engine: Engine()), path);
       }
-      var e = reopen();
+      var e = await reopen();
       // Small values in segments, 4 KiB ones in the value log.
       Uint8List v(int i, int round) =>
           Uint8List(i.isEven ? 100 : 4096)..fillRange(0, 8, (i + round) % 251);
@@ -133,11 +133,11 @@ void main() {
       await e.compact();
       await e.commit();
       final before = File(path).lengthSync();
-      final cut = e.shrink().bytesProcessed;
+      final cut = (await e.shrink()).bytesProcessed;
       final after = File(path).lengthSync();
       await e.close();
       expect(cut, greaterThan(0));
-      e = reopen();
+      e = await reopen();
       for (var i = 0; i < 4000; i++) {
         expect(e.get(16, CNitriteId(i)), v(i, 3));
       }
@@ -158,7 +158,7 @@ void main() {
         '${Directory.systemTemp.createTempSync('cryptand-f182-').path}/db.cryptand';
     final db = Database(
         engine: Engine(memtableEntries: 2000, segmentTargetBytes: 64 << 10));
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     final e = db.engine;
     var midJob = 0, leaks = 0;
     for (var i = 0; i < 100000; i++) {
@@ -170,7 +170,7 @@ void main() {
       }
     }
     await e.close();
-    final back = DatabaseFile.open(path).engine;
+    final back = (await DatabaseFile.open(path)).engine;
     leaks += back.verifyStructure().of(FindingClass.leak).length;
     await back.close();
     expect(midJob, greaterThan(0), reason: 'no commit landed inside a job');

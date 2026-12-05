@@ -13,9 +13,9 @@ import 'package:test/test.dart';
 String _path(String tag) =>
     '${Directory.systemTemp.createTempSync('cryptand-$tag-').path}/db.cryptand';
 
-Database _fresh(String path) {
-  DatabaseFile.save(Database(engine: Engine()), path);
-  return DatabaseFile.open(path);
+Future<Database> _fresh(String path) async {
+  await DatabaseFile.save(Database(engine: Engine()), path);
+  return await DatabaseFile.open(path);
 }
 
 void _sound(Database db) {
@@ -43,13 +43,13 @@ void main() {
     rtreeDirtyBudget = 8; // write back early and often
     addTearDown(() => rtreeDirtyBudget = saved);
     final path = _path('rtree-cow');
-    var db = _fresh(path);
+    var db = await _fresh(path);
     final rnd = math.Random(195);
     final live = <int, (double, double)>{};
     final ids = <int>[];
     var next = 1;
-    var c = db.createCollection('c');
-    final sp = c.createSpatialIndex('loc');
+    var c = await db.createCollection('c');
+    final sp = await c.createSpatialIndex('loc');
 
     Set<int> brute(double x0, double y0, double x1, double y1) => {
           for (final e in live.entries)
@@ -92,7 +92,7 @@ void main() {
     _sound(db);
     await db.engine.close();
 
-    db = DatabaseFile.open(path);
+    db = await DatabaseFile.open(path);
     c = db.collection('c')!;
     final sp2 = c.spatialIndexes.single;
     expect(sp2.size, live.length);
@@ -145,13 +145,13 @@ void main() {
     adjacencyDirtyBudget = 8;
     addTearDown(() => adjacencyDirtyBudget = saved);
     final path = _path('vector-graph');
-    var db = _fresh(path);
+    var db = await _fresh(path);
     const dim = 16;
     final rnd = math.Random(196);
     final live = <int, List<double>>{};
     final ids = <int>[];
-    final c = db.createCollection('c');
-    final index = c.createVectorIndex('emb', dim: dim, initialSlots: 16);
+    final c = await db.createCollection('c');
+    final index = await c.createVectorIndex('emb', dim: dim, initialSlots: 16);
     for (var i = 0; i < 4000; i++) {
       final v = [for (var k = 0; k < dim; k++) rnd.nextDouble()];
       final f = CVector.f32(v);
@@ -173,7 +173,7 @@ void main() {
     _sound(db);
     await db.engine.close();
 
-    db = DatabaseFile.open(path);
+    db = await DatabaseFile.open(path);
     final reopened = db.collection('c')!.vectorIndexes.single;
     expect(reopened.size, live.length);
     final r2 = recall(reopened, live, rnd, dim);
@@ -192,9 +192,9 @@ void main() {
   test('an encrypted file keeps its vector region and graph sealed and readable', () async {
     final path = _path('vector-enc');
     final key = List<int>.generate(32, (i) => i);
-    var db = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
-    final c = db.createCollection('c');
-    final index = c.createVectorIndex('emb', dim: 4, initialSlots: 4);
+    var db = await DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
+    final c = await db.createCollection('c');
+    final index = await c.createVectorIndex('emb', dim: 4, initialSlots: 4);
     for (var i = 1; i <= 300; i++) {
       await c.put(CNitriteId(i), CDoc({'emb': CVector.f32([i.toDouble(), 0, 0, 1])}));
     }
@@ -202,7 +202,7 @@ void main() {
     await db.engine.commit();
     _sound(db);
     await db.engine.close();
-    db = DatabaseFile.open(path, key: key);
+    db = await DatabaseFile.open(path, key: key);
     final again = db.collection('c')!.vectorIndexes.single;
     expect(again.search([299, 0, 0, 1], 3).map((h) => h.$1), [299, 298, 300]);
     _sound(db);
@@ -217,8 +217,8 @@ void main() {
     final centres = [
       for (var c = 0; c < k; c++) [for (var d = 0; d < dim; d++) rnd.nextDouble()]
     ];
-    final c = Database().createCollection('c');
-    final index = c.createVectorIndex('emb', dim: dim, initialSlots: 64);
+    final c = await Database().createCollection('c');
+    final index = await c.createVectorIndex('emb', dim: dim, initialSlots: 64);
     final live = <int, List<double>>{};
     for (var i = 0; i < k * p; i++) {
       final f = CVector.f32([for (final x in centres[i % k]) x + 0.15 * (rnd.nextDouble() - 0.5)]);

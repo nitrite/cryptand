@@ -50,21 +50,20 @@ void main(List<String> args) async {
   final sw = Stopwatch()..start();
   if (args[0] == 'build') {
     if (key == null) {
-      DatabaseFile.save(
-          Database(
+      final seedDb = Database(
               engine: Engine(
                   pageSize: profile.pageSize,
                   vlogSegmentBytes: profile.vlogSegmentBytes)
-                ..setProfile(profile))
-            ..createCollection('c'),
-          path);
+                ..setProfile(profile));
+      await seedDb.createCollection('c');
+      await DatabaseFile.save(seedDb, path);
     } else {
-      final created = DatabaseFile.create(path,
-          credential: key!, kdf: Keyslot.kdfRaw, profile: profile)
-        ..createCollection('c');
+      final created = await DatabaseFile.create(path,
+          credential: key!, kdf: Keyslot.kdfRaw, profile: profile);
+      await created.createCollection('c');
       await created.engine.close();
     }
-    final db = DatabaseFile.open(path, key: key);
+    final db = await DatabaseFile.open(path, key: key);
     final c = db.collection('c')!;
     var peak = 0;
     for (var i = 0; i < n; i++) {
@@ -112,10 +111,10 @@ void main(List<String> args) async {
   }
 
   if (args[0] == 'settle') {
-    final db = DatabaseFile.open(path, key: key);
+    final db = await DatabaseFile.open(path, key: key);
     await db.engine.compact();
     await db.engine.commit();
-    db.engine.shrink();
+    await db.engine.shrink();
     await db.engine.close();
     final bytes = File(path).lengthSync();
     out
@@ -126,7 +125,7 @@ void main(List<String> args) async {
     return;
   }
 
-  final db = DatabaseFile.open(path, key: key);
+  final db = await DatabaseFile.open(path, key: key);
   out['open_ms'] = sw.elapsedMilliseconds;
   // Max RSS after each step: shows which step sets the rung's peak.
   void mark(String step) => out['rss_${step}_mb'] = ProcessInfo.maxRss >> 20;
@@ -189,18 +188,17 @@ Future<void> indexRung(String path, int n, Map<String, Object> out, Stopwatch sw
   CStr city(int i) => CStr('city-${(i % 1000).toString().padLeft(3, '0')}');
   int rss() => ProcessInfo.currentRss >> 20;
   if (File(path).existsSync()) File(path).deleteSync();
-  DatabaseFile.save(
-      Database(
+  final seedDb = Database(
           engine: Engine(
               pageSize: profile.pageSize,
               vlogSegmentBytes: profile.vlogSegmentBytes)
-            ..setProfile(profile))
-        ..createCollection('c'),
-      path);
-  final db = DatabaseFile.open(path);
+            ..setProfile(profile));
+  await seedDb.createCollection('c');
+  await DatabaseFile.save(seedDb, path);
+  final db = await DatabaseFile.open(path);
   final c = db.collection('c')!;
-  final uq = c.createIndex(['ordReference'], indexType: IndexType.unique);
-  final cx = c.createIndex(['custCityName', 'ordTotMinorU']);
+  final uq = await c.createIndex(['ordReference'], indexType: IndexType.unique);
+  final cx = await c.createIndex(['custCityName', 'ordTotMinorU']);
   var peak = 0;
   for (var i = 0; i < n; i++) {
     await c.put(id(i), CDoc({...benchDoc(i).fields, 'custCityName': city(i)}));
@@ -270,17 +268,16 @@ String word(int i, int k) {
 Future<void> textRung(String path, int n, Map<String, Object> out, Stopwatch sw) async {
   int rss() => ProcessInfo.currentRss >> 20;
   if (File(path).existsSync()) File(path).deleteSync();
-  DatabaseFile.save(
-      Database(
+  final seedDb = Database(
           engine: Engine(
               pageSize: profile.pageSize,
               vlogSegmentBytes: profile.vlogSegmentBytes)
-            ..setProfile(profile))
-        ..createCollection('c'),
-      path);
-  final db = DatabaseFile.open(path);
+            ..setProfile(profile));
+  await seedDb.createCollection('c');
+  await DatabaseFile.save(seedDb, path);
+  final db = await DatabaseFile.open(path);
   final c = db.collection('c')!;
-  final ft = c.createFullTextIndex(['ordNotesText'],
+  final ft = await c.createFullTextIndex(['ordNotesText'],
       analyzer: Analyzer(stopwords: const []));
   var peak = 0;
   for (var i = 0; i < n; i++) {
@@ -342,16 +339,16 @@ Future<void> textRung(String path, int n, Map<String, Object> out, Stopwatch sw)
   stdout.writeln(jsonEncode(out));
 }
 
-Database _freshFile(String path) {
+Future<Database> _freshFile(String path) async {
   if (File(path).existsSync()) File(path).deleteSync();
-  DatabaseFile.save(
+  await DatabaseFile.save(
       Database(
           engine: Engine(
               pageSize: profile.pageSize,
               vlogSegmentBytes: profile.vlogSegmentBytes)
             ..setProfile(profile)),
       path);
-  return DatabaseFile.open(path);
+  return await DatabaseFile.open(path);
 }
 
 /// PLAN 6.5 spatial, as Java `RssScale.xy`: point of document i in [0, 1000)^2.
@@ -367,9 +364,9 @@ Database _freshFile(String path) {
 /// near and nearestK checked against brute force. ponytail: plaintext only.
 Future<void> spatialRung(String path, int n, Map<String, Object> out, Stopwatch sw) async {
   int rss() => ProcessInfo.currentRss >> 20;
-  final db = _freshFile(path);
-  final c = db.createCollection('c');
-  final sp = c.createSpatialIndex('loc');
+  final db = await _freshFile(path);
+  final c = await db.createCollection('c');
+  final sp = await c.createSpatialIndex('loc');
   var peak = 0;
   for (var i = 0; i < n; i++) {
     final (x, y) = xy(i);
@@ -460,9 +457,9 @@ List<double> vec128(int i) {
 /// recall@10 against brute force. ponytail: plaintext only.
 Future<void> vectorRung(String path, int n, Map<String, Object> out, Stopwatch sw) async {
   int rss() => ProcessInfo.currentRss >> 20;
-  final db = _freshFile(path);
-  final c = db.createCollection('c');
-  final vx = c.createVectorIndex('emb', dim: 128, initialSlots: 1024);
+  final db = await _freshFile(path);
+  final c = await db.createCollection('c');
+  final vx = await c.createVectorIndex('emb', dim: 128, initialSlots: 1024);
   var peak = 0;
   for (var i = 0; i < n; i++) {
     await c.put(id(i), CDoc({...benchDoc(i).fields, 'emb': CVector.f32(vec128(i))}));
@@ -547,7 +544,7 @@ Future<void> pathoRung(String path, int n, String? only) async {
   ]) {
     if (only != null && only != w) continue;
     final p = '$path.$w';
-    var db = _freshFile(p);
+    var db = await _freshFile(p);
     var e = db.engine;
     final sw = Stopwatch()..start();
     final extra = <String, Object>{};
@@ -585,7 +582,7 @@ Future<void> pathoRung(String path, int n, String? only) async {
           await e.commit();
         }
       case 'fields':
-        final c = db.createCollection('c');
+        final c = await db.createCollection('c');
         for (var i = 0; i < 100000; i++) {
           await c.put(
               nid(i + 1),
@@ -597,7 +594,7 @@ Future<void> pathoRung(String path, int n, String? only) async {
         }
       case 'colls':
         for (var i = 0; i < 100000; i++) {
-          await db.createCollection('c$i').put(nid(i + 1), CDoc({}));
+          await (await db.createCollection('c$i')).put(nid(i + 1), CDoc({}));
           if ((i + 1) % 10000 == 0) await e.commit();
         }
       case 'rangedel':
@@ -627,7 +624,7 @@ Future<void> pathoRung(String path, int n, String? only) async {
     e.drainCompaction();
     await e.commit();
     await e.close();
-    db = DatabaseFile.open(p);
+    db = await DatabaseFile.open(p);
     e = db.engine;
     var bad = 0;
     final k = w == 'fields'
@@ -682,7 +679,7 @@ Future<void> soak(String path, int n, int seed) async {
   // Sync writes: `stdout` on a pipe flushes only when the event loop runs,
   // and this loop never yields.
   final out = File('/dev/stdout').openSync(mode: FileMode.writeOnly);
-  final db = DatabaseFile.open(path, key: key);
+  final db = await DatabaseFile.open(path, key: key);
   final t = Stopwatch()..start();
   final sound = db.engine.verifyStructure(claims: db.indexClaims()).isSound;
   out.writeStringSync('verify_ms=${t.elapsedMilliseconds} verify_sound=$sound\n');

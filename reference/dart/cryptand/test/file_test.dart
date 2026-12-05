@@ -5,6 +5,7 @@
 /// test that can be run at all.
 library;
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -33,16 +34,16 @@ void main() {
     final texts = <String>[];
     final path = tmp('m45');
     final c = pw();
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: c, tCost: 2, mCostKib: 16384, profile: Profile.desktop);
     expect(wiped(c), isTrue, reason: 'create left the credential');
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     texts.add(db.toString());
     await db.engine.close();
 
     final wrong = Uint8List.fromList('${marker}x'.codeUnits);
     try {
-      DatabaseFile.open(path, key: wrong);
+      await DatabaseFile.open(path, key: wrong);
       fail('a wrong password opened the file');
     } on CannotUnlockException catch (e, st) {
       texts
@@ -52,7 +53,7 @@ void main() {
     expect(wiped(wrong), isTrue, reason: 'a failed open left the credential');
 
     final ok = pw();
-    final back = DatabaseFile.open(path, key: ok);
+    final back = await DatabaseFile.open(path, key: ok);
     expect(wiped(ok), isTrue, reason: 'open left the credential');
     texts.add(back.toString());
     final ro = pw();
@@ -60,11 +61,14 @@ void main() {
     expect(wiped(ro), isTrue, reason: 'openReadOnly left the credential');
 
     final plain = tmp('m45-plain');
-    DatabaseFile.save(fresh(), plain);
+    await DatabaseFile.save(fresh(), plain);
     // F-137, 14 section 6.1: a key on a plaintext file is refused.
-    for (final o in [DatabaseFile.open, DatabaseFile.openReadOnly]) {
+    for (final o in <FutureOr<Database> Function(String, {List<int>? key})>[
+      DatabaseFile.open,
+      DatabaseFile.openReadOnly
+    ]) {
       try {
-        o(plain, key: pw());
+        await o(plain, key: pw());
         fail('F-137: a key on a plaintext file opened it');
       } on InvalidArgumentException catch (e, st) {
         texts
@@ -88,9 +92,9 @@ void main() {
       if (i % 200 == 199) await db.engine.flush();
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
 
-    final back = DatabaseFile.open(path);
+    final back = await DatabaseFile.open(path);
     for (var i = 0; i < 500; i++) {
       expect(back.engine.get(t, CNitriteId(i)), isNotNull, reason: 'id $i');
       expect(String.fromCharCodes(back.engine.get(t, CNitriteId(i))!), 'v$i');
@@ -104,11 +108,11 @@ void main() {
     final db = fresh();
     await db.engine.put(t, CNitriteId(1), Uint8List.fromList('one'.codeUnits));
     await db.engine.flush();
-    DatabaseFile.save(db, path);
-    final back = DatabaseFile.open(path);
+    await DatabaseFile.save(db, path);
+    final back = await DatabaseFile.open(path);
     await back.engine.put(t, CNitriteId(2), Uint8List.fromList('two'.codeUnits));
     await back.engine.flush();
-    DatabaseFile.save(back, path);
+    await DatabaseFile.save(back, path);
     // Without close's own commit, which would fill the other slot too.
     await back.engine.close(flushMemtable: false);
     int cid(int at) {
@@ -125,7 +129,7 @@ void main() {
       ..setPositionSync(a > b ? 0 : 4096)
       ..writeFromSync(Uint8List(Sb.size));
     raf.closeSync();
-    final old = DatabaseFile.open(path);
+    final old = await DatabaseFile.open(path);
     expect(String.fromCharCodes(old.engine.get(t, CNitriteId(1))!), 'one');
     expect(old.engine.get(t, CNitriteId(2)), isNull);
     await old.engine.close();
@@ -133,8 +137,8 @@ void main() {
 
   test('M5 step 5: Engine.commit is durable on its own, no save', () async {
     final path = tmp('commit');
-    DatabaseFile.save(fresh(), path);
-    final db = DatabaseFile.open(path);
+    await DatabaseFile.save(fresh(), path);
+    final db = await DatabaseFile.open(path);
     await db.engine.put(t, CNitriteId(1), Uint8List(600)); // through the value log
     await db.engine.commit(durability: Durability.os);
     expect(db.engine.durabilityAchieved, Durability.os);
@@ -152,7 +156,7 @@ void main() {
 
   test('created_utc_ms is set once and carried, as Rust and Java', () async {
     final path = tmp('created');
-    DatabaseFile.save(fresh(), path);
+    await DatabaseFile.save(fresh(), path);
     List<int> created() {
       final b = ByteData.sublistView(File(path).readAsBytesSync());
       return [
@@ -163,7 +167,7 @@ void main() {
 
     final first = created()[0];
     sleep(const Duration(milliseconds: 5));
-    final db = DatabaseFile.open(path);
+    final db = await DatabaseFile.open(path);
     await db.engine.put(t, CNitriteId(1), Uint8List(1));
     await db.engine.close();
     expect(created(), [first, first]);
@@ -172,7 +176,7 @@ void main() {
   test('M5: an encrypted database is on its file from create', () async {
     final path = tmp('createfile');
     Uint8List pw() => Uint8List.fromList(List.filled(32, 7));
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: pw(), kdf: Keyslot.kdfRaw, vlogSegmentBytes: 1 << 16);
     await db.engine.put(t, CNitriteId(1), Uint8List.fromList('one'.codeUnits));
     await db.engine.commit();
@@ -189,13 +193,13 @@ void main() {
         engine: Engine(memtableEntries: 200, vlogMin: 256, pageSize: 8192));
     await db.engine.put(t, CNitriteId(1), Uint8List.fromList('one'.codeUnits));
     await db.engine.flush();
-    DatabaseFile.save(db, path);
-    DatabaseFile.save(db, path); // both slots written, then A destroyed
+    await DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path); // both slots written, then A destroyed
     final raf = File(path).openSync(mode: FileMode.append);
     raf.setPositionSync(0);
     raf.writeFromSync(Uint8List(Sb.size));
     raf.closeSync();
-    final back = DatabaseFile.open(path);
+    final back = await DatabaseFile.open(path);
     expect(String.fromCharCodes(back.engine.get(t, CNitriteId(1))!), 'one');
   });
 
@@ -207,7 +211,7 @@ void main() {
     final db = fresh();
     await db.engine.put(t, const CNitriteId(1), Uint8List(4000));
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     final b = File(path).readAsBytesSync();
     final bd = ByteData.sublistView(b);
     const nextVlogSegmentId = 136, checksum = 4092; // 01-container section 2
@@ -218,7 +222,7 @@ void main() {
           slot + checksum, crc32c(b, slot, slot + checksum), Endian.little);
     }
     File(path).writeAsBytesSync(b, flush: true);
-    final back = DatabaseFile.open(path);
+    final back = await DatabaseFile.open(path);
     await back.engine.put(t, const CNitriteId(2), Uint8List(4000));
     expect(back.engine.vlog.segments.keys, contains(next));
   });
@@ -231,9 +235,9 @@ void main() {
       await db.engine.put(t, CNitriteId(i), big);
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
 
-    final back = DatabaseFile.open(path);
+    final back = await DatabaseFile.open(path);
     // §6.2: a pointer past the durable `bytes` watermark is corruption, so a
     // watermark that did not survive the file would fail every read.
     expect(back.engine.vlog.segments, isNotEmpty);
@@ -253,7 +257,7 @@ void main() {
     final db = fresh();
     await db.engine.put(t, CNitriteId(1), Uint8List(4000)..fillRange(0, 4000, 3));
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
 
     final bytes = File(path).readAsBytesSync();
     final sb = Superblock.open(Uint8List.sublistView(bytes, 0, Sb.size),
@@ -278,7 +282,7 @@ void main() {
   test('the catalog and its collections survive the file', () async {
     final path = tmp('catalog');
     final db = fresh();
-    final c = db.createCollection('orders|2026+eu');
+    final c = await db.createCollection('orders|2026+eu');
     await c.put(
         CNitriteId(1),
         CDoc({
@@ -287,9 +291,9 @@ void main() {
           'total': CInt.of(NumType.i32, 42),
         }));
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
 
-    final back = DatabaseFile.open(path);
+    final back = await DatabaseFile.open(path);
     expect(back.catalog.get('orders|2026+eu'), isNotNull);
     final names = [
       for (final (name, d) in back.catalog.all)
@@ -306,7 +310,7 @@ void main() {
     final db = fresh();
     await db.engine.put(t, CNitriteId(1), Uint8List.fromList([1]));
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     final bytes = File(path).readAsBytesSync();
     for (final at in [0, 4096]) {
       final sb =
@@ -330,8 +334,8 @@ void main() {
     expect(db.engine.manifest.all.length, greaterThan(1));
     expect(db.engine.extents.length, 1);
     expect(db.engine.cacheEvictions, greaterThan(0));
-    DatabaseFile.save(db, path);
-    final back = DatabaseFile.open(path);
+    await DatabaseFile.save(db, path);
+    final back = await DatabaseFile.open(path);
     back.engine.pageCacheBytes = 1;
     for (var i = 0; i < 100; i++) {
       expect(back.engine.get(t, CNitriteId(i)), [i]);
@@ -346,11 +350,11 @@ void main() {
       await db.engine.put(t, CNitriteId(i), Uint8List.fromList([i]));
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
 
-    final reopened = DatabaseFile.open(path);
+    final reopened = await DatabaseFile.open(path);
     final second = '$path.2';
-    DatabaseFile.save(reopened, second);
+    await DatabaseFile.save(reopened, second);
 
     // **Not** a byte-for-byte comparison of the whole page space, and the
     // earlier version of this test was one. Tree 1, the free tree of
@@ -362,7 +366,7 @@ void main() {
     // What must hold is that every extent survives unchanged — segments are
     // immutable (§2), so a reopen that rewrote one would be rewriting bytes
     // that cannot have changed.
-    final back = DatabaseFile.open(second);
+    final back = await DatabaseFile.open(second);
     for (final r in back.engine.manifest.all) {
       final was = reopened.engine.segment(r);
       expect(back.engine.segment(r).extent, was.extent,
@@ -388,22 +392,22 @@ void main() {
     }
     await db.engine.flush();
     for (var i = 0; i < 30; i++) {
-      db.createCollection('c$i');
+      await db.createCollection('c$i');
     }
-    DatabaseFile.save(db, path);
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
 
     for (var round = 0; round < 3; round++) {
-      final back = DatabaseFile.open(path);
+      final back = await DatabaseFile.open(path);
       expect(back.engine.vlog.segments, isNotEmpty,
           reason: 'tree 7 has something to rebuild');
       await back.engine.put(t, CNitriteId(1000 + round), big);
       await back.engine.flush();
-      back.createCollection('d$round');
-      DatabaseFile.save(back, path);
+      await back.createCollection('d$round');
+      await DatabaseFile.save(back, path);
       await back.engine.close();
 
-      final check = DatabaseFile.open(path);
+      final check = await DatabaseFile.open(path);
       final leaks = check.engine.verifyStructure().of(FindingClass.leak);
       expect(leaks, isEmpty, reason: 'round $round: ${leaks.join('\n')}');
       await check.engine.close();
@@ -411,7 +415,7 @@ void main() {
 
     // And a value-log segment the file placed, emptied and collected after a
     // reopen: its extent has to go back to the page space.
-    final back = DatabaseFile.open(path);
+    final back = await DatabaseFile.open(path);
     final placed = back.engine.vlog.segments.length;
     for (var i = 0; i < 1003; i++) {
       await back.engine.put(t, CNitriteId(i), Uint8List.fromList([1]));
@@ -419,10 +423,10 @@ void main() {
     await back.engine.compact();
     expect(back.engine.vlog.segments.length, lessThan(placed),
         reason: 'a placed segment was collected');
-    DatabaseFile.save(back, path);
+    await DatabaseFile.save(back, path);
     await back.engine.close();
     final leaks =
-        DatabaseFile.open(path).engine.verifyStructure().of(FindingClass.leak);
+        (await DatabaseFile.open(path)).engine.verifyStructure().of(FindingClass.leak);
     expect(leaks, isEmpty, reason: leaks.join('\n'));
   });
 
@@ -435,9 +439,9 @@ void main() {
       await db.engine.put(t, CNitriteId(i), Uint8List.fromList([i]));
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     await db.engine.close();
-    final back = DatabaseFile.open(path);
+    final back = await DatabaseFile.open(path);
     final seg = back.engine.manifest.all.firstWhere((r) => r.pages > 1);
     final bad = back.engine
         .verifyStructure(claims: [(seg.startPage + 1, 2, 'intruder')])
@@ -464,14 +468,14 @@ void main() {
     await db.engine.flush();
     // Churn the catalog so the copy-on-write trees orphan pages.
     for (var i = 0; i < 60; i++) {
-      db.createCollection('c$i');
+      await db.createCollection('c$i');
     }
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     expect(db.engine.store.freedPages, greaterThan(0),
         reason:
             'copy-on-write orphaned pages, so there is a free tree to write');
 
-    final back = DatabaseFile.open(path);
+    final back = await DatabaseFile.open(path);
     expect(back.engine.store.freeExtents, isNotEmpty,
         reason: 'the free tree survived the file');
 
@@ -484,7 +488,7 @@ void main() {
         .where((x) => x.commitId <= reopenedAt)
         .fold(0, (a, x) => a + x.pages);
     for (var i = 0; i < 40; i++) {
-      back.createCollection('d$i');
+      await back.createCollection('d$i');
       // F-146: what one commit frees is reusable from the next, never by
       // the commit still being built.
       await back.engine.commit();
@@ -497,8 +501,10 @@ void main() {
 
   test('F-194: a compaction is published after the write it ended in', () async {
     final path = tmp('f194');
-    DatabaseFile.save(fresh()..createCollection('c'), path);
-    final db = DatabaseFile.open(path);
+    final seedDb = fresh();
+    await seedDb.createCollection('c');
+    await DatabaseFile.save(seedDb, path);
+    final db = await DatabaseFile.open(path);
     final c = db.collection('c')!;
     final start = db.engine.commitId;
     var n = 0;
@@ -512,7 +518,7 @@ void main() {
     expect(db.engine.commitId, greaterThan(start),
         reason: 'no commit by the host, yet a superblock names the compaction');
     await db.engine.close();
-    final back = DatabaseFile.open(path);
+    final back = await DatabaseFile.open(path);
     expect(back.collection('c')!.all.length, n);
     await back.engine.close();
   });
@@ -541,10 +547,10 @@ void encryptionTests() {
     // plausible thing for an operator or a deploy script to do, and there is
     // no undo.
     final path = tmp('nooverwrite');
-    final db = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
+    final db = await DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
     await db.engine.put(t, CNitriteId(1), Uint8List.fromList('keep me'.codeUnits));
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     await db.engine.close();
     final before = File(path).lengthSync();
     expect(before, greaterThan(0));
@@ -555,24 +561,24 @@ void encryptionTests() {
 
     // And the refusal left the file alone rather than half-writing it.
     expect(File(path).lengthSync(), before);
-    final back = DatabaseFile.open(path, key: key);
+    final back = await DatabaseFile.open(path, key: key);
     expect(back.engine.get(t, CNitriteId(1)), isNotNull,
         reason: 'the original data must still be there');
   });
 
   test('an encrypted database round-trips and refuses the wrong key', () async {
     final path = tmp('aead');
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: key, kdf: Keyslot.kdfRaw, memtableEntries: 200);
     for (var i = 0; i < 300; i++) {
       await db.engine.put(t, CNitriteId(i), Uint8List.fromList('v$i'.codeUnits));
       if (i % 100 == 99) await db.engine.flush();
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     await db.engine.close();
 
-    final back = DatabaseFile.open(path, key: key);
+    final back = await DatabaseFile.open(path, key: key);
     for (var i = 0; i < 300; i++) {
       expect(String.fromCharCodes(back.engine.get(t, CNitriteId(i))!), 'v$i');
     }
@@ -587,7 +593,7 @@ void encryptionTests() {
 
   test('no inline value or key survives in the clear', () async {
     final path = tmp('cleartext');
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: key, kdf: Keyslot.kdfRaw, memtableEntries: 100);
     // Below desktop's vlog_min of 256, so these live in a segment leaf cell,
     // which is page payload.
@@ -596,7 +602,7 @@ void encryptionTests() {
           Uint8List.fromList('VALUENEEDLE'.codeUnits));
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     await db.engine.close();
 
     final raw = File(path).readAsBytesSync();
@@ -615,7 +621,7 @@ void encryptionTests() {
       }
       expect(hits, 0, reason: '"$needle" is on disk in the clear');
     }
-    final back = DatabaseFile.open(path, key: key);
+    final back = await DatabaseFile.open(path, key: key);
     expect(
         String.fromCharCodes(back.engine.get(t, const CStr('KEYNEEDLE-0007'))!),
         'VALUENEEDLE');
@@ -625,13 +631,13 @@ void encryptionTests() {
     // §5.3: `record_len`, the counter and the trailing crc32c stay in the clear
     // so a segment can be walked, and its damage bounded, without the key.
     final path = tmp('vlogaead');
-    final db = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
+    final db = await DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
     final big = Uint8List(900)..fillRange(0, 900, 0xAB);
     for (var i = 0; i < 20; i++) {
       await db.engine.put(t, CNitriteId(i), big);
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     await db.engine.close();
 
     final raw = File(path).readAsBytesSync();
@@ -642,7 +648,7 @@ void encryptionTests() {
     }
     expect(longest, lessThan(900), reason: 'a separated value is in the clear');
 
-    final back = DatabaseFile.open(path, key: key);
+    final back = await DatabaseFile.open(path, key: key);
     expect(back.engine.get(t, const CNitriteId(7)), big);
   });
 
@@ -650,14 +656,14 @@ void encryptionTests() {
     // §5.2: "`flags.ENCRYPTED` MUST be set. A reader MUST NOT infer encryption
     // from `cipher` alone." And §4: a repeated nonce is the whole failure.
     final path = tmp('flags');
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: key, kdf: Keyslot.kdfRaw, memtableEntries: 100);
     for (var i = 0; i < 200; i++) {
       await db.engine.put(t, CNitriteId(i), Uint8List.fromList([i & 0xFF]));
       if (i % 100 == 99) await db.engine.flush();
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
 
     final raw = File(path).readAsBytesSync();
     const ps = 8192;
@@ -690,7 +696,7 @@ void encryptionTests() {
       're-appended', () async {
     // 14 §4.3: appending to a segment not opened this session reuses nonces.
     final path = tmp('reappend');
-    var db = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
+    var db = await DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
     final big = Uint8List(db.engine.vlogMin + 512)..fillRange(0, 1, 1);
     await db.engine.put(t, CNitriteId(1), big);
     await db.engine.commit();
@@ -701,7 +707,7 @@ void encryptionTests() {
     expect(open, isNotEmpty, reason: 'the fixture left no segment open');
     await db.engine.close(flushMemtable: false); // the crash
 
-    db = DatabaseFile.open(path, key: key);
+    db = await DatabaseFile.open(path, key: key);
     final segs = db.engine.vlog.segments;
     final before = {for (final id in open) id: segs[id]!.bytes};
     for (final id in open) {
@@ -716,8 +722,8 @@ void encryptionTests() {
 
   test('F-122: crypto-erase is refused on an unencrypted file', () async {
     final path = tmp('erase-plain');
-    DatabaseFile.save(Database(engine: Engine()), path);
-    final db = DatabaseFile.open(path);
+    await DatabaseFile.save(Database(engine: Engine()), path);
+    final db = await DatabaseFile.open(path);
     expect(db.cryptoErase, throwsA(isA<InvalidArgumentException>()));
     await db.engine.close();
   });
@@ -729,18 +735,18 @@ void encryptionTests() {
     // nothing else; without it two successive crashed sessions both start at
     // W and hand out the same values.
     final path = tmp('nonce');
-    final db = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
+    final db = await DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
     for (var i = 0; i < 40; i++) {
       await db.engine.put(t, CNitriteId(i), Uint8List.fromList([i]));
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     await db.engine.close();
 
     final floors = <int>[];
     for (var round = 1; round < 4; round++) {
       // The kill: opened, written, never saved.
-      final e = DatabaseFile.open(path, key: key);
+      final e = await DatabaseFile.open(path, key: key);
       floors.add(e.engine.nonces!.publishedWatermark);
       for (var i = 0; i < 40; i++) {
         await e.engine.put(t, CNitriteId(round * 1000 + i), Uint8List.fromList([i]));
@@ -759,11 +765,11 @@ void encryptionTests() {
     // None of it touches an encrypted byte and all of it is invisible without
     // the MAC.
     final path = tmp('tamper');
-    final db = DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
+    final db = await DatabaseFile.create(path, credential: key, kdf: Keyslot.kdfRaw);
     await db.engine
         .put(t, const CNitriteId(1), Uint8List.fromList('secret'.codeUnits));
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     await db.engine.close();
 
     final raw = File(path).readAsBytesSync();
@@ -802,7 +808,7 @@ void lockTests() {
     final db = fresh();
     await db.engine.put(t, const CNitriteId(1), Uint8List.fromList([1]));
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
 
     final held = File(path).openSync(mode: FileMode.append)
       ..lockSync(FileLock.exclusive);
@@ -818,13 +824,13 @@ void lockTests() {
     final after = Process.runSync(
         Platform.resolvedExecutable, ['run', 'tool/lock_probe.dart', path]);
     expect(after.stdout.toString().trim(), 'opened');
-    expect(DatabaseFile.open(path).engine.get(t, const CNitriteId(1)), [1]);
+    expect((await DatabaseFile.open(path)).engine.get(t, const CNitriteId(1)), [1]);
   }, timeout: const Timeout(Duration(minutes: 2)));
 
   test('M5: an open database holds the writer lock until close', () async {
     final path = tmp('heldlock');
-    DatabaseFile.save(fresh(), path);
-    final db = DatabaseFile.open(path);
+    await DatabaseFile.save(fresh(), path);
+    final db = await DatabaseFile.open(path);
     String probe() => Process.runSync(
             Platform.resolvedExecutable, ['run', 'tool/lock_probe.dart', path])
         .stdout
@@ -850,17 +856,17 @@ void lockTests() {
       9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9
     ];
     final path = tmp('metrics');
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: key, kdf: Keyslot.kdfRaw, memtableEntries: 100);
     for (var i = 0; i < 200; i++) {
       await db.engine.put(t, CNitriteId(i), Uint8List.fromList([i & 0xFF]));
       if (i % 100 == 99) await db.engine.flush();
     }
     await db.engine.flush();
-    DatabaseFile.save(db, path);
+    await DatabaseFile.save(db, path);
     await db.engine.close();
 
-    final back = DatabaseFile.open(path, key: key);
+    final back = await DatabaseFile.open(path, key: key);
     for (var i = 0; i < 200; i++) {
       back.engine.get(t, CNitriteId(i));
     }
@@ -882,19 +888,19 @@ void lockTests() {
   test('F-072: addKey, removeKey and cryptoErase on the open file', () async {
     Uint8List k(int b) => Uint8List(32)..fillRange(0, 32, b);
     final path = tmp('keyapi');
-    var db = DatabaseFile.create(path,
+    var db = await DatabaseFile.create(path,
         credential: k(1), kdf: Keyslot.kdfRaw, profile: Profile.desktop);
-    expect(db.addKey(k(2), kdf: Keyslot.kdfRaw), 1);
+    expect(await db.addKey(k(2), kdf: Keyslot.kdfRaw), 1);
     await db.engine.close();
-    db = DatabaseFile.open(path, key: k(2)); // the new slot unlocks
-    db.removeKey(0);
+    db = await DatabaseFile.open(path, key: k(2)); // the new slot unlocks
+    await db.removeKey(0);
     expect(() => db.removeKey(1), throwsA(isA<InvalidArgumentException>()),
         reason: 'the last slot is crypto-erase, by name only');
     await db.engine.close();
     expect(() => DatabaseFile.open(path, key: k(1)),
         throwsA(isA<CannotUnlockException>()));
-    db = DatabaseFile.open(path, key: k(2));
-    db.cryptoErase();
+    db = await DatabaseFile.open(path, key: k(2));
+    await db.cryptoErase();
     await db.engine.close();
     expect(() => DatabaseFile.open(path, key: k(2)),
         throwsA(isA<CannotUnlockException>()));
@@ -914,15 +920,15 @@ void lockTests() {
       () async {
     Uint8List k(int b) => Uint8List(32)..fillRange(0, 32, b);
     final path = tmp('f144');
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: k(1), kdf: Keyslot.kdfRaw, profile: Profile.desktop);
     final e = db.engine;
     final snap = e.snapshot();
     await e.put(2, CBytes(Uint8List.fromList([0x30])), Uint8List(4222)); // value log
     await e.put(2, CBytes(Uint8List.fromList([0x30])), Uint8List(41));
-    db.decrypt(confirmRemoveEncryption: true);
+    await db.decrypt(confirmRemoveEncryption: true);
     var steps = 0;
-    while (db.convertStep()) {
+    while (await db.convertStep()) {
       expect(++steps, lessThan(10),
           reason: '${db.conversion().remaining} objects never convert');
     }
@@ -934,7 +940,7 @@ void lockTests() {
       'F-146: no page the durable superblock names is overwritten before the next publish',
       () async {
     final path = tmp('f146');
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: Uint8List(32),
         kdf: Keyslot.kdfRaw,
         profile: Profile.desktop);
@@ -946,7 +952,7 @@ void lockTests() {
     // The pages commit N names, read through a copy of the file.
     final copy = '$path.n';
     File(path).copySync(copy);
-    final n = DatabaseFile.open(copy, key: Uint8List(32)).engine;
+    final n = (await DatabaseFile.open(copy, key: Uint8List(32))).engine;
     final live = <int>{
       for (final t in [
         n.manifest.tree,
@@ -987,15 +993,15 @@ void lockTests() {
   test('F-145: decrypt finishes when a value-log entry has expired', () async {
     Uint8List k(int b) => Uint8List(32)..fillRange(0, 32, b);
     final path = tmp('f145');
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: k(1), kdf: Keyslot.kdfRaw, profile: Profile.desktop);
     final e = db.engine..nowMs = 1000;
     await e.put(1, CBytes(Uint8List.fromList([0x31])), Uint8List(7887),
         expiryMs: 2000); // value log
     e.nowMs = 3000;
-    db.decrypt(confirmRemoveEncryption: true);
+    await db.decrypt(confirmRemoveEncryption: true);
     var steps = 0;
-    while (db.convertStep()) {
+    while (await db.convertStep()) {
       expect(++steps, lessThan(10),
           reason: '${db.conversion().remaining} objects never convert');
     }
@@ -1005,16 +1011,16 @@ void lockTests() {
   test('F-094/F-096: conversions of a small database stay small', () async {
     Uint8List k(int b) => Uint8List(32)..fillRange(0, 32, b);
     final path = tmp('f096');
-    final db = DatabaseFile.create(path,
+    final db = await DatabaseFile.create(path,
         credential: k(1), kdf: Keyslot.kdfRaw, profile: Profile.desktop);
-    final c = db.createCollection('c');
+    final c = await db.createCollection('c');
     for (var round = 0; round < 3; round++) {
       await c.put(CStr('a$round'), CDoc({'v': CStr('x' * 5000)})); // value log
-      db.decrypt(confirmRemoveEncryption: true);
-      while (db.convertStep()) {}
+      await db.decrypt(confirmRemoveEncryption: true);
+      while (await db.convertStep()) {}
       await c.put(CStr('b$round'), CDoc({'v': CStr('y' * 5000)}));
-      db.encrypt(k(1), kdf: Keyslot.kdfRaw);
-      while (db.convertStep()) {}
+      await db.encrypt(k(1), kdf: Keyslot.kdfRaw);
+      while (await db.convertStep()) {}
     }
     await db.engine.compact();
     for (var round = 0; round < 3; round++) {
@@ -1030,20 +1036,20 @@ void lockTests() {
       () async {
     Uint8List k(int b) => Uint8List(32)..fillRange(0, 32, b);
     final path = tmp('f143');
-    var db = DatabaseFile.create(path,
+    var db = await DatabaseFile.create(path,
         credential: k(1), kdf: Keyslot.kdfRaw, profile: Profile.desktop);
-    final c = db.createCollection('c');
+    final c = await db.createCollection('c');
     for (var i = 0; i < 50; i++) {
       await c.put(CStr('k$i'), CDoc({'i': CStr('v$i')}));
     }
     await db.engine.commit();
-    db.decrypt(confirmRemoveEncryption: true);
-    while (db.convertStep()) {}
-    db.encrypt(k(2), kdf: Keyslot.kdfRaw); // a new master key
-    while (db.convertStep()) {}
-    db = DatabaseFile.rotateMasterKey(db, k(3), kdf: Keyslot.kdfRaw);
+    await db.decrypt(confirmRemoveEncryption: true);
+    while (await db.convertStep()) {}
+    await db.encrypt(k(2), kdf: Keyslot.kdfRaw); // a new master key
+    while (await db.convertStep()) {}
+    db = await DatabaseFile.rotateMasterKey(db, k(3), kdf: Keyslot.kdfRaw);
     await db.engine.close();
-    db = DatabaseFile.open(path, key: k(3));
+    db = await DatabaseFile.open(path, key: k(3));
     for (var i = 0; i < 50; i++) {
       expect(db.collection('c')!.get(CStr('k$i')), CDoc({'i': CStr('v$i')}));
     }
@@ -1053,9 +1059,9 @@ void lockTests() {
   test('F-072: rotateMasterKey re-seals pages and value-log records', () async {
     Uint8List k(int b) => Uint8List(32)..fillRange(0, 32, b);
     final path = tmp('rotate');
-    var db = DatabaseFile.create(path,
+    var db = await DatabaseFile.create(path,
         credential: k(1), kdf: Keyslot.kdfRaw, profile: Profile.desktop);
-    final c = db.createCollection('c');
+    final c = await db.createCollection('c');
     CDoc doc(int i, int n) => CDoc({'i': CStr('${'x' * n}$i')});
     for (var i = 0; i < 300; i++) {
       await c.put(CStr('k$i'), doc(i, i.isEven ? 3000 : 10)); // even: value log
@@ -1066,12 +1072,12 @@ void lockTests() {
     }
     await db.engine.commit();
     final before = File(path).readAsBytesSync();
-    db = DatabaseFile.rotateMasterKey(db, k(2), kdf: Keyslot.kdfRaw);
+    db = await DatabaseFile.rotateMasterKey(db, k(2), kdf: Keyslot.kdfRaw);
     await db.engine.close();
     expect(File('$path.rotate').existsSync(), isFalse);
     expect(() => DatabaseFile.open(path, key: k(1)),
         throwsA(isA<CannotUnlockException>()));
-    db = DatabaseFile.open(path, key: k(2));
+    db = await DatabaseFile.open(path, key: k(2));
     final back = db.collection('c')!;
     for (var i = 0; i < 300; i++) {
       final n = i % 3 == 0 ? 20 : (i.isEven ? 3000 : 10);
@@ -1097,10 +1103,10 @@ void lockTests() {
     File('../../conformance/files/v1.0-security-converting.cryptand')
         .copySync(path);
     final key = [for (var b = 1; b <= 32; b++) b];
-    var db = DatabaseFile.open(path, key: key);
-    await db.createCollection('more').put(const CStr('k'), CDoc(const {}));
+    var db = await DatabaseFile.open(path, key: key);
+    await (await db.createCollection('more')).put(const CStr('k'), CDoc(const {}));
     await db.engine.close();
-    db = DatabaseFile.open(path, key: [for (var b = 1; b <= 32; b++) b]);
+    db = await DatabaseFile.open(path, key: [for (var b = 1; b <= 32; b++) b]);
     expect(db.engine.superblock!.featuresOptional & (1 << Feature.converting),
         isNot(0));
     expect(db.engine.verifyStructure().findings, isEmpty);
@@ -1110,8 +1116,10 @@ void lockTests() {
   test('F-072: encrypt and decrypt in place, interrupted and resumed', () async {
     Uint8List k() => Uint8List(32)..fillRange(0, 32, 7);
     final path = tmp('convert');
-    DatabaseFile.save(Database(engine: Engine())..createCollection('c'), path);
-    var db = DatabaseFile.open(path);
+    final seedDb = Database(engine: Engine());
+    await seedDb.createCollection('c');
+    await DatabaseFile.save(seedDb, path);
+    var db = await DatabaseFile.open(path);
     CDoc doc(int i) => CDoc({'i': CStr('${'v' * (i.isEven ? 2000 : 8)}$i')});
     for (var i = 0; i < 400; i++) {
       await db.collection('c')!.put(CStr('k$i'), doc(i));
@@ -1125,37 +1133,37 @@ void lockTests() {
       expect(d.engine.verifyStructure().findings, isEmpty);
     }
 
-    db = DatabaseFile.open(path);
-    db.encrypt(k(), kdf: Keyslot.kdfRaw);
+    db = await DatabaseFile.open(path);
+    await db.encrypt(k(), kdf: Keyslot.kdfRaw);
     expect(db.fullyEncrypted, isFalse);
     expect(db.conversion().done, isFalse);
-    expect(db.convertStep(), isTrue);
+    expect(await db.convertStep(), isTrue);
     await db.engine.close(); // interrupted: a valid, half-converted file
     expect(
         () => DatabaseFile.open(path), throwsA(isA<CannotUnlockException>()));
-    db = DatabaseFile.open(path, key: k());
+    db = await DatabaseFile.open(path, key: k());
     expect(db.engine.featuresOptional & (1 << Feature.converting), isNot(0));
     check(db);
     var steps = 0;
-    while (db.convertStep()) {
+    while (await db.convertStep()) {
       expect(++steps, lessThan(10));
     }
     expect(db.fullyEncrypted, isTrue);
     expect(db.conversion().fraction, 1.0);
     await db.engine.close();
-    db = DatabaseFile.open(path, key: k());
+    db = await DatabaseFile.open(path, key: k());
     expect(db.engine.featuresOptional & (1 << Feature.converting), 0);
     expect(db.engine.store.strict, isTrue);
     check(db);
 
     expect(() => db.decrypt(), throwsA(isA<InvalidArgumentException>()));
-    db.decrypt(confirmRemoveEncryption: true);
+    await db.decrypt(confirmRemoveEncryption: true);
     steps = 0;
-    while (db.convertStep()) {
+    while (await db.convertStep()) {
       expect(++steps, lessThan(10));
     }
     await db.engine.close();
-    db = DatabaseFile.open(path); // no key: plaintext again
+    db = await DatabaseFile.open(path); // no key: plaintext again
     expect(db.engine.superblock!.cipher, 0);
     check(db);
     await db.engine.close();

@@ -15,9 +15,9 @@ import 'dart:io';
 
 import 'package:cryptand/cryptand.dart';
 
-void main(List<String> args) {
+void main(List<String> args) async {
   try {
-    DatabaseFile.open(args[0]);
+    await DatabaseFile.open(args[0]);
     stdout.writeln('opened');
   } on LockedException {
     stdout.writeln('locked');

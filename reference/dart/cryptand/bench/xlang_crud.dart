@@ -171,7 +171,7 @@ Future<void> pass(int n, int mixedOps, List<Uint8List> v0, List<Uint8List> v1) a
   // space, because the page space is in the heap.
   final psw = Stopwatch()..start();
   await e.flush();
-  DatabaseFile.save(db, path);
+  await DatabaseFile.save(db, path);
   psw.stop();
 
   row('persist_ms', (psw.elapsedMicroseconds / 1e3).toStringAsFixed(1), 'ms');

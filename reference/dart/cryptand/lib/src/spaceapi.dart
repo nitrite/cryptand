@@ -44,7 +44,7 @@ extension EngineSpaceApi on Engine {
   /// reports whether more remains. `compact()` on [Engine] is the bulk form,
   /// which `12-profiles.md` §4 exempts from the stall budget because the
   /// caller asked for it.
-  MaintenanceStep compactStep({int? budgetBytes}) {
+  Future<MaintenanceStep> compactStep({int? budgetBytes}) async {
     final budget = budgetBytes ?? compactionStepBytes;
     final before = _totalMerged(this);
     flushSync();
@@ -55,7 +55,7 @@ extension EngineSpaceApi on Engine {
   }
 
   /// `collect()`, §5 — a value-log GC pass (`04-segments.md` §6.8).
-  MaintenanceStep collect() {
+  Future<MaintenanceStep> collect() async {
     final before = vlog.allocatedBytes;
     vlog
       ..sealOpen()
@@ -66,7 +66,7 @@ extension EngineSpaceApi on Engine {
 
   /// `cluster()`, §5 — drive `locality_debt` back under its bound
   /// (`04-segments.md` §6.9).
-  MaintenanceStep cluster() {
+  Future<MaintenanceStep> cluster() async {
     final before = vlog.localityDebt;
     collectWhileOverDebt(maxPasses: 1);
     return MaintenanceStep(
@@ -80,7 +80,7 @@ extension EngineSpaceApi on Engine {
   /// On a file, the bytes cut off its end (F-154). In memory there is no
   /// file to truncate; the number is the orphaned page count the free tree
   /// would own.
-  MaintenanceStep shrink() => MaintenanceStep(
+  Future<MaintenanceStep> shrink() async => MaintenanceStep(
         done: true,
         bytesProcessed: store.file == null
             ? store.freedPages * store.pageSize
@@ -89,7 +89,7 @@ extension EngineSpaceApi on Engine {
 
   /// `add_key()`, §5 and `14-security.md` §3.3 — one superblock write, no data
   /// touched.
-  Keyslot addKey({
+  Future<Keyslot> addKey({
     required Uint8List masterKey,
     required Uint8List kek,
     required int slotIndex,
@@ -100,7 +100,7 @@ extension EngineSpaceApi on Engine {
     int mCostKib = 65536,
     int parallelism = 1,
     String label = 'password',
-  }) =>
+  }) async =>
       wrapMasterKey(
         masterKey: masterKey,
         kek: kek,

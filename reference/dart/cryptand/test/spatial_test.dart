@@ -196,8 +196,8 @@ void main() {
     CDoc at(Geometry g) => CDoc({'loc': CGeometry(encodeWkb(g))});
 
     setUp(() async {
-      c = Database().createCollection('c');
-      t = c.createSpatialIndex('loc');
+      c = await Database().createCollection('c');
+      t = await c.createSpatialIndex('loc');
       // A diagonal line of points.
       for (var i = 0; i < 50; i++) {
         await c.put(CNitriteId(i), at(point(i.toDouble(), i.toDouble())));
@@ -220,8 +220,8 @@ void main() {
       // EXACT union of its children.
       await c.db.engine.commit();
       expect(t.tree.verify(), isEmpty);
-      final many = Database().createCollection('m');
-      final ix = many.createSpatialIndex('loc');
+      final many = await Database().createCollection('m');
+      final ix = await many.createSpatialIndex('loc');
       for (var i = 0; i < 500; i++) {
         await many.put(CNitriteId(i),
             at(point((i * 37 % 500).toDouble(), (i * 91 % 500).toDouble())));
@@ -285,8 +285,8 @@ void main() {
       expect(t.size, 50);
     });
 
-    test('an empty tree answers every query without failing', () {
-      final e = Database().createCollection('e').createSpatialIndex('loc');
+    test('an empty tree answers every query without failing', () async {
+      final e = await (await Database().createCollection('e')).createSpatialIndex('loc');
       expect(e.intersects(point(0, 0)), isEmpty);
       expect(e.nearestK(const Coord(0, 0), 5), isEmpty);
       expect(e.tree.verify(), isEmpty);

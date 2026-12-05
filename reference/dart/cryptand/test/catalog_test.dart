@@ -141,12 +141,12 @@ void main() {
 
   group('enumerations, section 11', () {
     late Database db;
-    setUp(() {
+    setUp(() async {
       db = Database();
-      db.createCollection('orders');
-      db.createCollection('orders|2026+eu');
-      db.createRepository('org.dizitart.no2.Employee');
-      db.createRepository('org.dizitart.no2.Employee', key: 'archive');
+      await db.createCollection('orders');
+      await db.createCollection('orders|2026+eu');
+      await db.createRepository('org.dizitart.no2.Employee');
+      await db.createRepository('org.dizitart.no2.Employee', key: 'archive');
     });
 
     test('collections, repositories and keyed repositories are one scan', () {
@@ -167,16 +167,16 @@ void main() {
           'org.dizitart.no2.Employee+archive')));
     });
 
-    test('indexes of a collection are found by owner', () {
+    test('indexes of a collection are found by owner', () async {
       final c = db.collection('orders')!;
-      c.createIndex(['custCityName']);
+      await c.createIndex(['custCityName']);
       expect(db.catalog.indexesOf('orders').length, 1);
       expect(db.catalog.indexesOf('orders|2026+eu'), isEmpty);
     });
 
-    test('a stale index is found by its stale_from field', () {
+    test('a stale index is found by its stale_from field', () async {
       final c = db.collection('orders')!;
-      final idx = c.createIndex(['custCityName']);
+      final idx = await c.createIndex(['custCityName']);
       expect(db.catalog.staleTrees, isEmpty);
       final name = db.catalog.nameOf(idx.treeId)!;
       db.catalog.put(name, idx.with_({'stale_from': CInt.of(NumType.u64, 7)}));

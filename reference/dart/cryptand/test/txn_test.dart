@@ -263,7 +263,7 @@ void main() {
       await a.put(tree, encodeKeyOf(1), Uint8List.fromList([1]));
       await e.put(tree, const CNitriteId(99), Uint8List.fromList([2]));
       await e.flush();
-      expect(a.commit, returnsNormally);
+      await a.commit();
     });
 
     test('serializable also validates the read set', () async {
@@ -290,7 +290,7 @@ void main() {
       await t.put(tree, encodeKeyOf(2), Uint8List.fromList([9]));
       await e.put(tree, const CNitriteId(1), Uint8List.fromList([5]));
       await e.flush();
-      expect(t.commit, returnsNormally);
+      await t.commit();
     });
 
     test('a read-only transaction cannot write and never conflicts', () async {
@@ -300,7 +300,7 @@ void main() {
           throwsA(isA<InvalidArgumentException>()));
       await e.put(tree, const CNitriteId(1), Uint8List.fromList([1]));
       await e.flush();
-      expect(t.commit, returnsNormally);
+      await t.commit();
     });
   });
 

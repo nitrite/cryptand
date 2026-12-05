@@ -29,7 +29,7 @@ void main() async {
     // The default memtable holds 20 000 entries, well above anything written
     // here, so nothing flushes and every read below is served from pending
     // writes — which is the whole point.
-    final c = db.createCollection('docs');
+    final c = await db.createCollection('docs');
     for (var i = 0; i < n; i++) {
       await c.put(CNitriteId(i), CDoc({'body': CStr('row $i')}));
     }

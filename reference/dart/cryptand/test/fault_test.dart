@@ -157,12 +157,12 @@ final class Faults implements FileHook {
   }
 }
 
-Database _create(String path, bool encrypted) {
+Future<Database> _create(String path, bool encrypted) async {
   if (encrypted) {
-    return DatabaseFile.create(path,
+    return await DatabaseFile.create(path,
         credential: Uint8List.fromList(_key), kdf: Keyslot.kdfRaw, memtableEntries: 64);
   }
-  DatabaseFile.save(
+  await DatabaseFile.save(
       Database(
           engine: Engine(
               pageSize: Profile.desktop.pageSize,
@@ -171,7 +171,7 @@ Database _create(String path, bool encrypted) {
               vlogSegmentBytes: Profile.desktop.vlogSegmentBytes)
             ..setProfile(Profile.desktop)),
       path);
-  return DatabaseFile.open(path);
+  return await DatabaseFile.open(path);
 }
 
 /// The process dies: no close, no flush. Only the handle (and lock) goes.
@@ -249,7 +249,7 @@ Future<String?> _one(Directory dir, String name, int seed,
   final rng = [seed * 31 + 1];
 
   final dry = '${dir.path}/dry-$name-$seed.cryptand';
-  final d = _create(dry, encrypted);
+  final d = await _create(dry, encrypted);
   Faults.arm(dry, Plan());
   await _workload(d.engine, seed);
   final counts = Faults.counts(dry);
@@ -257,7 +257,7 @@ Future<String?> _one(Directory dir, String name, int seed,
   _abandon(d);
 
   final p = '${dir.path}/$name-$seed.cryptand';
-  final live = _create(p, encrypted);
+  final live = await _create(p, encrypted);
   final plan = planOf(counts, rng);
   Faults.arm(p, plan);
   final run = await _workload(live.engine, seed);
@@ -267,7 +267,7 @@ Future<String?> _one(Directory dir, String name, int seed,
 
   final Database back;
   try {
-    back = DatabaseFile.open(p, key: encrypted ? Uint8List.fromList(_key) : null);
+    back = await DatabaseFile.open(p, key: encrypted ? Uint8List.fromList(_key) : null);
   } on Object catch (x) {
     return '$ctx: open refused: $x';
   }
@@ -356,7 +356,7 @@ void _f095() {
   test('a failed publish does not skip a commit id', () async {
     final dir = Directory.systemTemp.createTempSync('f095-');
     final path = '${dir.path}/db.cryptand';
-    final db = _create(path, false);
+    final db = await _create(path, false);
     final e = db.engine;
     try {
       await e.put(_tree, _k(1), Uint8List(8));

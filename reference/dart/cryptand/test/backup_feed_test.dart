@@ -248,7 +248,7 @@ void main() {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
       var steps = 0;
-      while (!e.compactStep().done && steps < 1000) {
+      while (!(await e.compactStep()).done && steps < 1000) {
         steps++;
       }
       expect(steps, greaterThan(0), reason: 'it really took several steps');
@@ -262,13 +262,13 @@ void main() {
         await e.put(tree, CNitriteId(i % 40), doc(dict, i));
       }
       await e.compact();
-      expect(e.collect().done, isTrue);
-      final c = e.cluster();
+      expect((await e.collect()).done, isTrue);
+      final c = await e.cluster();
       expect(c.done, isTrue,
           reason: 'locality_debt is inside its bound after a compaction');
     });
 
-    test('remove_key refuses to remove the last slot of an encrypted file', () {
+    test('remove_key refuses to remove the last slot of an encrypted file', () async {
       // Section 5 and spec/14-security.md section 3.3: "An implementation MUST
       // refuse to remove the LAST occupied slot while cipher != 0 -- that is
       // crypto-erase, and it MUST be asked for by name."
@@ -293,7 +293,7 @@ void main() {
       expect(() => e.removeKey(area, 0, encrypted: false), returnsNormally);
     });
 
-    test('crypto_erase zeroes every slot, irreversibly', () {
+    test('crypto_erase zeroes every slot, irreversibly', () async {
       final e = Engine();
       final area = Uint8List(Keyslot.size * 4)..fillRange(0, 64, 0xAB);
       final erased = e.cryptoErase(area);

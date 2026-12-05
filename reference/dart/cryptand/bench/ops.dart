@@ -51,8 +51,8 @@ String tmpPath(String tag) {
 /// Fills a database and returns `(logical bytes, elapsed seconds, index)`.
 Future<({int logical, double secs, TreeDescriptor? index})> fill(
     Database db, int n, bool withIndex) async {
-  final c = db.createCollection('orders');
-  final idx = withIndex ? c.createIndex(['ordStatusTxt']) : null;
+  final c = await db.createCollection('orders');
+  final idx = withIndex ? await c.createIndex(['ordStatusTxt']) : null;
   var logical = 0;
   final sw = Stopwatch()..start();
   for (var i = 0; i < n; i++) {
@@ -89,7 +89,7 @@ void main(List<String> args) async {
       levels: LevelPolicy.desktop));
   final r = await fill(db, n, true);
   db.engine.drainCompaction();
-  DatabaseFile.save(db, path);
+  await DatabaseFile.save(db, path);
 
   // **This implementation's write path differs, and the row says so rather
   // than pretending otherwise.** Dart's `Database` writes into a page store and
@@ -109,7 +109,7 @@ void main(List<String> args) async {
   // in-memory `Database` would report 0 page reads, which is a true statement
   // about a page list and a false one about a database.
   // ------------------------------------------------------------------
-  final reopened = DatabaseFile.open(path);
+  final reopened = await DatabaseFile.open(path);
   final c = reopened.collection('orders')!;
   var seed = 0x51EDC0DE;
   int next() {
@@ -195,7 +195,7 @@ void main(List<String> args) async {
   db2.engine.store.pageCodec = Codec.lz4;
   await fill(db2, n, true);
   db2.engine.drainCompaction();
-  DatabaseFile.save(db2, path2);
+  await DatabaseFile.save(db2, path2);
   final bytesOn = File(path2).lengthSync();
   row('codec_bytes_on', bytesOn, 'bytes', primary: true);
   row('codec_bytes_off', bytesOff, 'bytes', primary: true);
@@ -206,10 +206,10 @@ void main(List<String> args) async {
   // ------------------------------------------------------------------
   final path3 = tmpPath('enc');
   final key = List<int>.filled(32, 7);
-  final db3 = DatabaseFile.create(path3,
+  final db3 = await DatabaseFile.create(path3,
       credential: key, kdf: Keyslot.kdfRaw, profile: Profile.desktop);
   final enc = await fill(db3, n, true);
-  DatabaseFile.save(db3, path3);
+  await DatabaseFile.save(db3, path3);
   row('cipher_write_ratio', f(enc.secs / r.secs, 3), 'ratio', primary: false);
 
   stdout.writeln('# done');

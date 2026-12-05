@@ -64,8 +64,8 @@ class Interop {
 
   Engine get e => db.engine;
 
-  static Interop open(String path) {
-    final db = DatabaseFile.open(path, key: keyArg);
+  static Future<Interop> open(String path) async {
+    final db = await DatabaseFile.open(path, key: keyArg);
     final data = db.catalog.get(collectionName)?.treeId;
     final dictTree = db.catalog.get(nameDictName)?.treeId;
     if (data == null || dictTree == null) {
@@ -154,7 +154,7 @@ Future<void> cmdWrite(String path) async {
   if (f.existsSync()) f.deleteSync();
   final db = keyArg == null
       ? Database(engine: Engine(memtableEntries: 120, vlogMin: 256))
-      : DatabaseFile.create(path,
+      : await DatabaseFile.create(path,
           credential: keyArg!,
           kdf: passwordArg ? Keyslot.kdfArgon2id : Keyslot.kdfRaw,
           tCost: 2,
@@ -190,12 +190,12 @@ Future<void> cmdWrite(String path) async {
     if (i % 120 == 119) await db.engine.flush();
   }
   await db.engine.flush();
-  DatabaseFile.save(db, path, writerId: 'cryptand-dart/1.0.0');
+  await DatabaseFile.save(db, path, writerId: 'cryptand-dart/1.0.0');
   stdout.writeln('wrote $n documents to $path');
 }
 
-void cmdRead(String path) {
-  final io = Interop.open(path);
+Future<void> cmdRead(String path) async {
+  final io = await Interop.open(path);
   final rows = io.rows();
   stdout
     ..writeln('docs=${rows.length}')
@@ -216,7 +216,7 @@ void cmdRead(String path) {
 }
 
 Future<void> cmdMutate(String path, String tag) async {
-  final io = Interop.open(path);
+  final io = await Interop.open(path);
   var updated = 0;
   var deleted = 0;
   for (var i = 0; i < n; i++) {
@@ -247,14 +247,14 @@ Future<void> cmdMutate(String path, String tag) async {
   // dictionary tree before failing".
   await io.intern('touched_by_$tag');
   await io.e.flush();
-  DatabaseFile.save(io.db, path, writerId: 'cryptand-dart/1.0.0');
+  await DatabaseFile.save(io.db, path, writerId: 'cryptand-dart/1.0.0');
   stdout.writeln('mutated by $tag: $updated updated, $deleted deleted, '
       '50 inserted');
 }
 
-int cmdVerify(String path) {
+Future<int> cmdVerify(String path) async {
   // Any file, not only the gate's orders fixture (F-079: Java's indexed file).
-  final db = DatabaseFile.open(path, key: keyArg);
+  final db = await DatabaseFile.open(path, key: keyArg);
   final e = db.engine;
   final findings = e.verify();
   final structure = e.verifyStructure(claims: db.indexClaims());
@@ -312,13 +312,13 @@ CDoc textDoc(int id, int n, String body) => CDoc({
     });
 
 Future<void> cmdWriteText(String path) async {
-  DatabaseFile.save(Database(engine: Engine()), path);
-  final db = DatabaseFile.open(path);
-  final c = db.createCollection('notes');
+  await DatabaseFile.save(Database(engine: Engine()), path);
+  final db = await DatabaseFile.open(path);
+  final c = await db.createCollection('notes');
   for (var n = 0; n < 100; n++) {
     await c.put(CNitriteId(n + 1), textDoc(n + 1, n, textBody(n)));
   }
-  c.createFullTextIndex(['body'], analyzer: Analyzer(stopwords: ['the']));
+  await c.createFullTextIndex(['body'], analyzer: Analyzer(stopwords: ['the']));
   for (var n = 100; n < textDocs; n++) {
     await c.put(CNitriteId(n + 1), textDoc(n + 1, n, textBody(n)));
   }
@@ -337,7 +337,7 @@ Map<int, (int, String)> textLive(Collection c) => {
     };
 
 Future<void> cmdMutateText(String path, String tag) async {
-  final db = DatabaseFile.open(path, key: keyArg);
+  final db = await DatabaseFile.open(path, key: keyArg);
   final c = db.collection('notes')!;
   var maxId = 0, maxN = 0;
   for (final MapEntry(key: id, value: (n, _)) in textLive(c).entries) {
@@ -357,7 +357,7 @@ Future<void> cmdMutateText(String path, String tag) async {
 }
 
 Future<int> cmdCheckText(String path) async {
-  final db = DatabaseFile.open(path, key: keyArg);
+  final db = await DatabaseFile.open(path, key: keyArg);
   final c = db.collection('notes')!;
   final live = textLive(c);
   final post = [for (final (_, d) in db.catalog.indexesOf('notes')) if (d.kind == TreeKind.postings) d].single;
@@ -420,7 +420,7 @@ void main(List<String> args) async {
       case 'write':
         await cmdWrite(args[1]);
       case 'read':
-        cmdRead(args[1]);
+        await cmdRead(args[1]);
       case 'mutate':
         if (args.length < 3) {
           stderr.writeln('mutate needs a tag');
@@ -428,7 +428,7 @@ void main(List<String> args) async {
         }
         await cmdMutate(args[1], args[2]);
       case 'verify':
-        exit(cmdVerify(args[1]));
+        exit(await cmdVerify(args[1]));
       case 'write-indexed':
         await cmdWriteIndexed(args[1]);
       case 'check-indexed':
@@ -444,34 +444,33 @@ void main(List<String> args) async {
       case 'encrypt':
         // F-072, gate step 7: `--key` is the new raw key; `--half` stops
         // right after the switch, nothing rewritten yet.
-        final db = DatabaseFile.open(args[1])
-          ..encrypt(keyArg!, kdf: Keyslot.kdfRaw);
+        final db = await DatabaseFile.open(args[1]);
+        await db.encrypt(keyArg!, kdf: Keyslot.kdfRaw);
         if (!halfArg) {
-          while (db.convertStep()) {}
+          while (await db.convertStep()) {}
         }
         await db.engine.close();
       case 'decrypt':
         // Gate step 8: `--half` stops after one conversion step.
-        final db = DatabaseFile.open(args[1], key: keyArg)
-          ..decrypt(confirmRemoveEncryption: true);
+        final db = await DatabaseFile.open(args[1], key: keyArg);
+        await db.decrypt(confirmRemoveEncryption: true);
         if (halfArg) {
-          db.convertStep();
+          await db.convertStep();
         } else {
-          while (db.convertStep()) {}
+          while (await db.convertStep()) {}
         }
         await db.engine.close();
       case 'rotate':
         // F-072: copy-and-swap to the raw key args[2] (gate step 9).
         final hex = args[2];
-        await DatabaseFile.rotateMasterKey(
-                DatabaseFile.open(args[1], key: keyArg),
-                [
-                  for (var i = 0; i + 1 < hex.length; i += 2)
-                    int.parse(hex.substring(i, i + 2), radix: 16)
-                ],
-                kdf: Keyslot.kdfRaw)
-            .engine
-            .close();
+        final rotated = await DatabaseFile.rotateMasterKey(
+            await DatabaseFile.open(args[1], key: keyArg),
+            [
+              for (var i = 0; i + 1 < hex.length; i += 2)
+                int.parse(hex.substring(i, i + 2), radix: 16)
+            ],
+            kdf: Keyslot.kdfRaw);
+        await rotated.engine.close();
       default:
         stderr.writeln('unknown command ${args[0]}');
         exit(2);
@@ -502,11 +501,11 @@ CDoc indexedDoc(int id, int n) => CDoc({
     });
 
 Future<void> cmdWriteIndexed(String path) async {
-  DatabaseFile.save(Database(engine: Engine()), path);
-  final db = DatabaseFile.open(path);
-  final c = db.createCollection('places');
-  c.createSpatialIndex('at');
-  c.createVectorIndex('embedding', dim: 4, initialSlots: 16);
+  await DatabaseFile.save(Database(engine: Engine()), path);
+  final db = await DatabaseFile.open(path);
+  final c = await db.createCollection('places');
+  await c.createSpatialIndex('at');
+  await c.createVectorIndex('embedding', dim: 4, initialSlots: 16);
   for (var n = 0; n < indexedCount; n++) {
     await c.put(CNitriteId(n + 1), indexedDoc(n + 1, n));
   }
@@ -523,7 +522,7 @@ Map<int, int> indexedLive(Collection c) => {
     };
 
 Future<int> cmdCheckIndexed(String path) async {
-  final db = DatabaseFile.open(path, key: keyArg);
+  final db = await DatabaseFile.open(path, key: keyArg);
   final c = db.collection('places')!;
   final live = indexedLive(c);
   final sp = c.spatialIndexes.single;
@@ -549,7 +548,7 @@ Future<int> cmdCheckIndexed(String path) async {
 }
 
 Future<void> cmdMutateIndexed(String path) async {
-  final db = DatabaseFile.open(path, key: keyArg);
+  final db = await DatabaseFile.open(path, key: keyArg);
   final c = db.collection('places')!;
   final live = indexedLive(c);
   var maxId = 0, maxN = 0;
