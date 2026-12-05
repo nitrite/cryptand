@@ -129,15 +129,16 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. M9.4 still open. F-245 (2807fb7) fixed the main Dart cost at P2 39.6M: segment-cache misses rebuilt the
-   filter layout (every filter page crc'd per probe, 58 % of writer). 39.6M JIT profile after (`runs/p2prof40b/`):
-   overwrite ~83 s per 1.98M batch (was ~380 s AOT on 7cbd25d; R ~25 s), so ~3.3x R, PASS needs <= 2x.
-   Writer now: stepCompaction 45 %, vlog append 18 %, commit 15 %, `Engine.bounds` 13 % (`localityDebt` sorts
-   all cold segments per paced step). Next: relaunch AOT D P2 (`~/p2d.sh`) on 2807fb7 for the real number,
-   then decide on caching bounds/localityDebt (human: refresh per flush vs exact). Check F-245 in R and J
-   (layout cached on the segment object; does eviction lose it?).
+1. M9.4 still open. D P2 on 2807fb7 (F-245) died at 51.5M overwrites: ENOSPC on remote (108 GB free), file
+   155 GB vs R's 83.5 GB at the end of its run (`runs/p2h/stopped-dart-2807fb7/`). Speed was fine: first 21
+   batches avg 77 s (R 92 s with its stalls; R steady ~25-35 s), longest 138 s, no stall. So Dart now loses
+   on space: vlog not reclaimed as fast as R (earlier note: D vlog ~1.86x live). Find why before relaunching;
+   compare D vs R space job pacing (`_spaceStep`, F-241) at the same point.
+   F-246 (9c17aab): bounds' locality_debt refreshed per flush (13 % of writer); not yet measured at P2.
+   Check F-245/F-246 in R and J.
 
 ## Log
+- 12-05: D P2 on 2807fb7: overwrite ~5x faster (avg 77 s/batch, no stall) but ENOSPC at 51.5M overwrites, file 155 GB vs R 83.5 GB. F-246 bounds debt cache, gate green.
 - 12-05: 39.6M profile: real cost was filter-layout rebuild on segment-cache miss (58 %), not localityDebt. F-245 fixed (D), gate quick green; rerun profile: overwrite ~4.5x faster, ~3.3x R.
 - 12-05: M9.4 D P2 on 7cbd25d FAIL (overwrite ~14x R), stopped; 6M VM-service CPU profile: bounds+localityDebt 27 % of writer, scale-dependent suspect; 39.6M profile running.
 - 12-05: M9.3 fast path: the touched-key set is cleared when a scan starts (was only at a commit with no job pending, so never under load: every survivor took the lookup). 6M probe: ~99 % of moves fast, writer move time about halved. Gate green, 1000 kills 0 failures. D P2 restarted on it.
