@@ -271,6 +271,15 @@ void main() {
           reason: 'debt ${r.engine.vlog.localityDebt}');
     });
 
+    test('F-246: the locality_debt bound is the debt as of the last flush',
+        () async {
+      final e = (await age(const LocalityPolicy())).engine;
+      num bound() =>
+          e.bounds.firstWhere((b) => b.name == 'locality_debt').current;
+      await e.flush();
+      expect(bound(), e.vlog.localityDebt * 100);
+    });
+
     test('with the mechanisms off it degrades, which is what makes the test '
         'meaningful', () async {
       // The two bounds have two different mechanisms under them, and the

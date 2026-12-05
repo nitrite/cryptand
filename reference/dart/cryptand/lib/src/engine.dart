@@ -1478,7 +1478,8 @@ final class Engine {
             memtableEntries * 2),
         Bound('vlog_space_amplification', vlog.spaceAmplification,
             vlogSpaceTargetPct / 100, 2 * vlogSpaceTargetPct / 100),
-        Bound('locality_debt', vlog.localityDebt * 100, localityDebtPct,
+        Bound('locality_debt', (_boundsDebt ??= vlog.localityDebt) * 100,
+            localityDebtPct,
             2 * localityDebtPct),
       ];
 
@@ -1486,9 +1487,17 @@ final class Engine {
   /// bound that caused it (`13-operations.md` §6).
   Backpressure get backpressure => Backpressure.compute(bounds);
 
+  /// F-246: [bounds]' `locality_debt`, refreshed at a flush, a finished
+  /// compaction or move job. [ValueLog.localityDebt] sorts every cold segment
+  /// and [bounds] runs once per paced step: 13 % of the writer at P2 39.6M.
+  /// ponytail: lags by at most one memtable; the debt checks that start or
+  /// stop a pass read [ValueLog.localityDebt] fresh.
+  double? _boundsDebt;
+
   /// Turns the memtable into an L0 segment, §2.3, and publishes it.
   void _flushS() {
     if (_memtable.isEmpty) return;
+    _boundsDebt = null;
     // Already in `compareKeys` order: the memtable is a SplayTreeMap. Iterate
     // its **values**, not its keys — this took the keys and then looked each
     // one up again, which is an O(log n) splay per entry with a byte-array
@@ -2313,6 +2322,7 @@ final class Engine {
   /// Publishes the rewrites, then frees the victims no cell names any more
   /// (F-055: the counters alone are not proof).
   void _finishCollection() {
+    _boundsDebt = null;
     _flushS();
     vlog.reclaimEmpty(referenced: referencedVlogSegments);
   }
@@ -2722,6 +2732,7 @@ final class Engine {
 
   /// Publishes a finished job: retire the inputs, add the outputs, §5 and §5.2.
   void finishCompaction(CompactionJob job) {
+    _boundsDebt = null;
     if (!_committing && publisher != null) _publishDue = true;
     _rotate(job);
     for (final r in job.inputs) {
