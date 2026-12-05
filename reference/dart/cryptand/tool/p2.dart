@@ -68,7 +68,9 @@ void main(List<String> args) async {
     if (rss > maxRss) maxRss = rss;
     stdout.writeln('phase=$phase ops=$ops rss_mb=$rss '
         'max_rss_mb=${ProcessInfo.maxRss >> 20} '
-        'file=${File(path).lengthSync()} secs=${sw.elapsed.inSeconds}');
+        'file=${File(path).lengthSync()} secs=${sw.elapsed.inSeconds} '
+        'valloc=${e.vlog.allocatedBytes} vlive=${e.vlog.liveBytes} '
+        'vsegs=${e.vlog.segments.length} freed=${e.store.freedPages}');
   }
 
   stdout.writeln('# p2 engine=cryptand-dart n=$n value_bytes=$vlen '

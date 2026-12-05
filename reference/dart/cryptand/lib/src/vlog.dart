@@ -572,7 +572,10 @@ final class ValueLog {
       _nextHot[heat] = min(segmentBytes, 2 * next);
     } else if (nextColdBytes > 0) {
       want = min(want, max(nextColdBytes, need));
-      nextColdBytes = 0;
+      // F-248: a rollover is sized for what the move has left, not a full
+      // extent: a promoted 64 MiB hot segment is ~67 MB of cold records, and
+      // its last ~3 MB took a fresh 64 MiB extent.
+      nextColdBytes = max(0, nextColdBytes - want);
     }
     seg = VlogSegment(
       id: _nextId++,

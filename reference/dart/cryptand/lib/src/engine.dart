@@ -2351,6 +2351,7 @@ final class Engine {
     if (j.fast && !j.scanned) {
       j.scanned = true;
       vlog.sealCold();
+      _sizeColdFor(j);
     }
     var spent = 0;
     while (!j.scanned) {
@@ -2364,6 +2365,7 @@ final class Engine {
         j.scanned = true;
         j.live.sort((a, b) => compareKeys(a.$2, b.$2));
         vlog.sealCold();
+        _sizeColdFor(j);
         break;
       }
       final (ptr, treeId, key, value) = w.current;
@@ -2371,9 +2373,12 @@ final class Engine {
       final uk = userKeyPrefix(treeId, key);
       if (_isLive(ptr, uk)) j.live.add((ptr, uk, value, null));
     }
+    // F-248: between steps a compaction resets the sizing; restate it.
+    vlog.nextColdBytes = j.coldLeft;
     while (j.next < j.live.length) {
       if (spent >= budget) return false;
       final (ptr, uk, value, expiryMs) = j.live[j.next++];
+      j.coldLeft -= value.length + 32;
       if (j.fast
           ? _applyMoved(ptr, uk, value, expiryMs)
           : _moveIfLive(ptr, uk, value)) {
@@ -2381,8 +2386,21 @@ final class Engine {
       }
     }
     vlog.sealCold();
+    vlog.nextColdBytes = 0; // F-248: what the job did not use
     _remoteDone(j);
     return true;
+  }
+
+  /// F-248: the cold runs [j] opens are sized for its survivors, as Rust's
+  /// `next_cold_bytes` per move job (F-094); 32 bytes per record of framing.
+  /// A full extent per open left each promoted run's rollover ~5 % used:
+  /// P2 6M load, 12.4 GB reserved for 6.2 GB.
+  void _sizeColdFor(_MoveJob j) {
+    var bytes = 0;
+    for (final r in j.live) {
+      bytes += r.$3.length + 32;
+    }
+    j.coldLeft = bytes;
   }
 
   /// §6.3 (F-237): sealed hot segments a last-level compaction has passed.
@@ -3664,6 +3682,9 @@ final class _MoveJob {
   Iterator<(VlogPointer, int, Uint8List, Uint8List)>? walk;
   bool scanned = false;
   final live = <_Survivor>[];
+
+  /// F-248: cold bytes this job still has to write.
+  int coldLeft = 0;
   int next = 0;
 
   /// M9.3: scanned by the worker ([Engine._offload]); [fast] once its
