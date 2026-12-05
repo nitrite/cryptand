@@ -107,7 +107,10 @@ class _Run {
     }
   }
 
-  void record() => history[e.nextSeq - 1] = _copy(model);
+  /// [seq] is the write's own: `nextSeq` before it. After it, `nextSeq` also
+  /// counts value-log moves the call made, and a flush between the write and
+  /// those moves publishes only up to the write.
+  void record(int seq) => history[seq] = _copy(model);
 
   List<(Uint8List, Uint8List)> modelScan(Model m, int t, Uint8List? lo, Uint8List? hi) => [
         for (final en in (m[t] ?? Tree(_memcmp)).entries)
@@ -182,21 +185,25 @@ class _Run {
   Future<void> step(Map<String, dynamic> j) async {
     switch (j['op']) {
       case 'put' || 'del':
+        final seq = e.nextSeq;
         await write(j);
-        record();
+        record(seq);
       case 'range_del':
         final t = j['t'] as int;
         final lo = _unhex(j['lo'] as String), hi = _unhex(j['hi'] as String);
         tree(t).removeWhere((k, _) => _memcmp(k, lo) >= 0 && _memcmp(k, hi) < 0);
+        final seq = e.nextSeq;
         await e.removeRange(t, CBytes(lo), CBytes(hi));
-        record();
+        record(seq);
       case 'batch':
-        // ponytail: sequential writes; `visibleSeq` moves only at commit, so
-        // no snapshot can split them.
+        // ponytail: sequential writes, not one transaction as in Rust and
+        // Java. A flush inside the batch (a value-log job finishing) moves
+        // `visibleSeq` into it, so each write is recorded at its own seq.
         for (final w in j['ops'] as List) {
+          final seq = e.nextSeq;
           await write(w as Map<String, dynamic>);
+          record(seq);
         }
-        record();
       case 'get':
         final t = j['t'] as int;
         final k = _unhex(j['k'] as String);

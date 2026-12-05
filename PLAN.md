@@ -25,7 +25,7 @@ interop gate 12/12 directions plaintext+encrypted.
 | M7 | Platforms, Flutter on device, API freeze, dry runs | all | 10-26 | todo |
 | M8 | Freeze 10-27 → RC → final tags 10-30 | all | 10-30 | todo |
 | A1 | Audit 11-11: findings F-215..F-219 | all | before M7 | in progress (F-215, F-216, F-217 fixed 11-11; F-218 fixed, CI 26/26 green 11-12 (run 43116666856); F-219 wired R+J+D 11-11, A1.5; F-220, F-221 fixed; review 11-12: F-222, F-223 fixed, F-212 re-fixed, CI read: 7/26 red, fixes pending a run) |
-| M9 | Dart async write API + background maintenance isolate | B | after P2 | in progress (9.1 approved 12-05; 9.2 data write path async 12-05, 9.2b file/admin/maintenance ops async 12-05; 9.3 next) |
+| M9 | Dart async write API + background maintenance isolate | B | after P2 | in progress (9.1 approved 12-05; 9.2 data write path async 12-05, 9.2b file/admin/maintenance ops async 12-05; 9.3 isolate worker 12-05: gate green, 1000 kills 0 failures, 3000 fault seeds clean; 9.4 next) |
 
 Tracks can run as parallel sessions, each in its own git worktree on its own
 branch, merged into `packaging/v1.0.0`: **A** correctness+security

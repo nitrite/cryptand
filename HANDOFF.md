@@ -135,10 +135,10 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    Already in p2h: R PASS on 1140ebb (load 859 s); J PASS on 14751a1 (load 678 s). Stopped D runs:
    `stopped-dart-b6f66fd/` (load 3084 s; 13.9M overwrites in 10.5 ks, one 2163 s gap), `stopped-dart-2018e7a/` (load 1883 s no gaps; overwrite 1.98M in 1460 s then 732 s = F-243),
    `stopped-dart-fd2a06f/`, `stopped-dart-14751a1/`. Then RESULTS §9, FINDINGS F-235..F-243. Open: F-234.
-2. M9.3 verify, then commit: worker done (see Log); remote gate quick `~/bisect/m93.log` (worktree `~/bisect/w-m93`),
-   then `CRYPTAND_FAULT_SEEDS=0..3000` Dart fault test and `tools/torture.py dart 0 1000` there. Then 9.4: relaunch D P2.
+2. M9.4: relaunch D P2 on the M9.3 build (remote `~/p2d.sh`), PASS = no gap over 60 s, each 1.98M overwrite batch at most 2x R.
 
 ## Log
+- 12-05: M9.3 verified (gate green, `torture.py dart 0 1000` 0 failures, 3000 fault seeds). Seed 843 had failed on a harness gap: Dart replayed `batch` as plain writes recorded once, and a flush inside it (a job finishing) put `visibleSeq` mid-batch; now each write is recorded at its own seq.
 - 12-05: M9.3 Dart value-log moves scanned in an isolate (`DatabaseFile._scanIn`: read-only open pinned by its sidecar slot) for plaintext file writers; job waits for the next commit, keys written since go through the full lookup, compact/close/debt loop stay inline. 786 tests.
 - 12-05: M9.2b file/admin/maintenance write ops async (DatabaseFile, KeyApi, ConvertApi, create*, EngineSpaceApi, createCheckpoint); returnsNormally on async commits replaced by await. 785 tests.
 - 12-05: M9.1 approved; M9.2 data write path async only (Engine, Collection, Transaction; EngineSync for lib internals; lints discarded/unawaited futures + avoid_void_async caught fire-and-forget helpers in tests and interop tools). 785 tests, gate quick green before commit.
