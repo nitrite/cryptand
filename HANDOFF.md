@@ -131,12 +131,18 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 1. M9.4 still open. Space: F-249 (D) fixed overwrite growth (6M final file 26.8 -> ~19.8 GB, flat; R ~15 GB).
    Its cost: inline space scans on the writer. F-250 (key-ordered liveness) cut 6M 970 -> 819 s, late
-   1.2M-op batches ~108 -> ~70 s; pre-F-249 was 562 s with ~30 s batches (`runs/p2space8/`, profile
-   `runs/p2prof6/`). Next: re-profile late batches on F-250; candidates: a sequential merge of the sorted
-   victim against the key index instead of point lookups, or a bigger desktop page cache. Then P2 at 39.6M.
+   1.2M-op batches ~108 -> ~70 s; pre-F-249 was 562 s with ~30 s batches.
+   F-250 profile (`runs/p2prof6b/`, late batches): space step 55 % of writer, `_isLive`/`_winnerAt` 37 %,
+   `seekCeiling` 20 %, page reads 20 %, CRC 25 %. Page-cache probe (12-07, 512 MB vs desktop 64 MB, harness-only
+   `P2_CACHE_MB`, not committed, `runs/p2cache/`): 819 -> 699 s, late batches ~70 -> ~51 s, peak RSS 933 MB.
+   So cache misses are ~1/4 of it; per-record searches are the rest, and 64 MB is the spec'd desktop budget.
+   **Next: implement the merge in Dart `_moveStep` (and worker `_liveSurvivors`)**: walk the key-sorted
+   `pending` victim records with one forward cursor per level instead of `_isLive` point lookups; test
+   against the current lookup (same survivors). Then 6M space run (`~/p2space3.sh` pattern) + gate, then P2 at 39.6M.
    Also open: cold segments reserve ~1.8x written. Check F-245/F-246/F-248/F-250 in R and J.
 
 ## Log
+- 12-07: F-250 re-profiled; 512 MB page cache probe 819 -> 699 s (late batches ~51 s); merge chosen as next step.
 - 12-06: F-250 (D): move-job liveness in key order; 6M 970 -> 819 s, space unchanged. Gate green.
 - 12-06: F-249 (D): space pass starved by one-move-job-per-commit; space jobs fall back inline, promotion yields to a queued pass. 6M file 26.8 -> 19.4 GB flat, run 562 -> 970 s. Gate green.
 - 12-06: F-248 (D) cold rollover sizing: 6M final file 39.3 -> 26.8 GB; vlog dead bytes still unreclaimed in overwrite (valloc 3.5x live).
