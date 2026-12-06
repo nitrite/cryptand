@@ -1994,6 +1994,7 @@ final class Engine {
     if (_promoteDue.isNotEmpty || _promoting != null) {
       while (_promoteDue.isNotEmpty || _promoting != null) {
         _promoteStep();
+        _spaceStep(); // F-249: promotion waits for a queued pass
       }
       _compactAll();
     }
@@ -2344,8 +2345,14 @@ final class Engine {
     }
     if (j.remote && !j.fast) {
       // M9.3: the worker has not answered; a synchronous caller redoes the
-      // scan inline.
-      if (!_inlineOnly && budget < 1 << 50) return false;
+      // scan inline. F-249: so does a job whose scan has waited one segment's
+      // worth of steps for a commit to start it: one job per commit starved
+      // the space pass under large transactions (P2 commits every 100k puts:
+      // vlog 3.3x live at 1M).
+      final starved = identical(j, _spacing) &&
+          identical(_awaitCommit, j) &&
+          (j.waited += budget) >= vlog.segmentBytes;
+      if (!_inlineOnly && budget < 1 << 50 && !starved) return false;
       _unremote(j);
     }
     if (j.fast && !j.scanned) {
@@ -2432,6 +2439,10 @@ final class Engine {
     // cut each other's runs.
     if (_spacing != null || _clustering != null) return;
     var j = _promoting;
+    // F-249: a queued space pass goes first. Promotion is due again the
+    // moment a victim's job ends, so it took the slot back every time and a
+    // pass starved (P2 6M: one pass, 73 MB moved, vlog 2.6x live).
+    if (j == null && _spaceDue.isNotEmpty) return;
     while (j == null) {
       if (_promoteDue.isEmpty) return;
       final v = vlog.segments[_promoteDue.removeLast()];
@@ -3691,6 +3702,9 @@ final class _MoveJob {
   /// survivors are here.
   bool remote = false, fast = false;
   Object? token;
+
+  /// F-249: step budget spent waiting for the commit that starts the scan.
+  int waited = 0;
 }
 
 /// M9.2: the synchronous write path, for this package's own code (catalog,

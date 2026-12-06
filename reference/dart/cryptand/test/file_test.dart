@@ -343,6 +343,56 @@ void main() {
     expect(back.engine.cacheEvictions, greaterThan(0));
   });
 
+  test('F-249: a space pass is not held to one move job per commit', () async {
+    // Before the fix an offloaded move job scanned only at the next commit,
+    // so under large transactions Dart ran one move job per commit and the
+    // space pass starved behind promotion (P2, 100k puts a commit: vlog 3.3x
+    // live at 1M; Rust ~2x). One commit per round here. At this size the
+    // ratio does not separate the two, so the test checks the mechanism; P2
+    // checks the space.
+    final path = tmp('f249');
+    final seed = Database(
+        engine: Engine(
+            pageSize: 4096,
+            memtableEntries: 500,
+            vlogMin: 256,
+            vlogSegmentBytes: 1 << 20,
+            levels: const LevelPolicy(levelCount: 2)));
+    await DatabaseFile.save(seed, path);
+    final db = await DatabaseFile.open(path);
+    final e = db.engine..compactionStepBytes = 64 << 10;
+    const n = 10000;
+    final last = List.filled(n, 0);
+    for (var i = 0; i < n; i++) {
+      await e.put(t, CNitriteId(i), Uint8List(1024));
+    }
+    await e.commit();
+    // Uniform random overwrites, as P2: old segments end part live, victims
+    // that must be moved rather than retired.
+    var rng = 0x51EDC0DE;
+    for (var round = 1; round <= 6; round++) {
+      for (var op = 0; op < n; op++) {
+        rng = (rng * 1103515245 + 12345) & 0x7fffffff;
+        final k = rng % n;
+        last[k] = round;
+        await e.put(
+            t, CNitriteId(k), Uint8List(1024)..fillRange(0, 1024, round));
+      }
+      await e.commit();
+    }
+    // Space jobs ran inline once they had waited a segment's worth of steps;
+    // before the fix each waited for the round's commit.
+    expect(e.workerFallbacks, greaterThan(0),
+        reason: 'every space job waited for a commit');
+    for (var k = 0; k < n; k++) {
+      expect(
+          e.get(t, CNitriteId(k)), Uint8List(1024)..fillRange(0, 1024, last[k]),
+          reason: 'key $k');
+    }
+    expect(e.verifyStructure().isSound, isTrue);
+    await e.close();
+  });
+
   test('F-245: an evicted segment keeps its filter layout', () async {
     final path = tmp('evict-filter');
     final db = fresh();

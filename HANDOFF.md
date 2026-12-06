@@ -129,16 +129,17 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. M9.4 still open: D loses on space. D P2 on 2807fb7 died ENOSPC at 51.5M overwrites (file 155 GB vs R
-   83.5 GB, `runs/p2h/stopped-dart-2807fb7/`); speed was fine (avg 77 s/batch, no stall).
-   F-248 (5b8d369): cold rollovers sized for what the move job has left. 6M space curve (`runs/p2space3/`):
-   load file 13.5 -> 10.3 GB (R 6.9), final 39.3 -> 26.8 GB (R flat ~15). Still open: during overwrites
-   D valloc grows 6.3 -> 22.5 GB while vlive stays ~6.5-7 GB: dead value-log bytes are not reclaimed.
-   Next: find why D's space job does not keep valloc near R's (R holds ~2x live); compare `_spaceStep`
-   trigger/pacing with R at the same point. Cold segments also still reserve ~1.8x what they hold
-   (other cold-open paths untraced). Check F-245/F-246/F-248 in R and J.
+1. M9.4 still open. Space: F-249 (D) fixed the overwrite growth: 6M final file 26.8 -> 19.4 GB, flat
+   from 10.8M overwrites (R ~15 GB), vlog 2.25x live (`runs/p2space7/`). Cause: an offloaded move job
+   scans only at the next commit, so Dart ran one move job per commit (P2 commits every 100k puts).
+   Speed cost: 6M run 562 -> 970 s, late 1.2M-op batches ~108 s vs ~30 s early (inline space scans on
+   the writer). Next: profile the late overwrite batches at 6M; check whether the inline space scan
+   (per-record liveness lookups) or the commit-gated promotion is the cost, before rerunning P2 at 39.6M.
+   Also open: cold segments reserve ~1.8x written; R ~2x is reserved pages, D counts written bytes.
+   Check F-245/F-246/F-248 in R and J.
 
 ## Log
+- 12-06: F-249 (D): space pass starved by one-move-job-per-commit; space jobs fall back inline, promotion yields to a queued pass. 6M file 26.8 -> 19.4 GB flat, run 562 -> 970 s. Gate green.
 - 12-06: F-248 (D) cold rollover sizing: 6M final file 39.3 -> 26.8 GB; vlog dead bytes still unreclaimed in overwrite (valloc 3.5x live).
 - 12-05: D P2 on 2807fb7: overwrite ~5x faster (avg 77 s/batch, no stall) but ENOSPC at 51.5M overwrites, file 155 GB vs R 83.5 GB. F-246 bounds debt cache, gate green.
 - 12-05: 39.6M profile: real cost was filter-layout rebuild on segment-cache miss (58 %), not localityDebt. F-245 fixed (D), gate quick green; rerun profile: overwrite ~4.5x faster, ~3.3x R.
