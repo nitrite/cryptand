@@ -129,16 +129,15 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. M9.4 still open. Space: F-249 (D) fixed the overwrite growth: 6M final file 26.8 -> 19.4 GB, flat
-   from 10.8M overwrites (R ~15 GB), vlog 2.25x live (`runs/p2space7/`). Cause: an offloaded move job
-   scans only at the next commit, so Dart ran one move job per commit (P2 commits every 100k puts).
-   Speed cost: 6M run 562 -> 970 s, late 1.2M-op batches ~108 s vs ~30 s early (inline space scans on
-   the writer). Next: profile the late overwrite batches at 6M; check whether the inline space scan
-   (per-record liveness lookups) or the commit-gated promotion is the cost, before rerunning P2 at 39.6M.
-   Also open: cold segments reserve ~1.8x written; R ~2x is reserved pages, D counts written bytes.
-   Check F-245/F-246/F-248 in R and J.
+1. M9.4 still open. Space: F-249 (D) fixed overwrite growth (6M final file 26.8 -> ~19.8 GB, flat; R ~15 GB).
+   Its cost: inline space scans on the writer. F-250 (key-ordered liveness) cut 6M 970 -> 819 s, late
+   1.2M-op batches ~108 -> ~70 s; pre-F-249 was 562 s with ~30 s batches (`runs/p2space8/`, profile
+   `runs/p2prof6/`). Next: re-profile late batches on F-250; candidates: a sequential merge of the sorted
+   victim against the key index instead of point lookups, or a bigger desktop page cache. Then P2 at 39.6M.
+   Also open: cold segments reserve ~1.8x written. Check F-245/F-246/F-248/F-250 in R and J.
 
 ## Log
+- 12-06: F-250 (D): move-job liveness in key order; 6M 970 -> 819 s, space unchanged. Gate green.
 - 12-06: F-249 (D): space pass starved by one-move-job-per-commit; space jobs fall back inline, promotion yields to a queued pass. 6M file 26.8 -> 19.4 GB flat, run 562 -> 970 s. Gate green.
 - 12-06: F-248 (D) cold rollover sizing: 6M final file 39.3 -> 26.8 GB; vlog dead bytes still unreclaimed in overwrite (valloc 3.5x live).
 - 12-05: D P2 on 2807fb7: overwrite ~5x faster (avg 77 s/batch, no stall) but ENOSPC at 51.5M overwrites, file 155 GB vs R 83.5 GB. F-246 bounds debt cache, gate green.

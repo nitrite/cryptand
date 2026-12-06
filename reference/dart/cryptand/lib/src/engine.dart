@@ -2300,16 +2300,20 @@ final class Engine {
       final seg = vlog.segments[id];
       if (seg == null || !seg.sealed) return null;
       for (final (ptr, treeId, key, value) in seg.scan(crypto: vlog.crypto)) {
-        final uk = userKeyPrefix(treeId, key);
-        final cur = _winnerAt(uk, null, expiry: false);
-        if (cur == null || cur.valueKind != ValueKind.vlog) continue;
-        final p = VlogPointer.decode(cur.value);
-        if (p.segmentId != ptr.segmentId || p.offset != ptr.offset) continue;
-        out.add((ptr, uk, value, cur.expiryMs));
+        out.add((ptr, userKeyPrefix(treeId, key), value, null));
       }
     }
+    // F-250: liveness in key order, as the inline scan.
     out.sort((a, b) => compareKeys(a.$2, b.$2));
-    return out;
+    final live = <_Survivor>[];
+    for (final (ptr, uk, value, _) in out) {
+      final cur = _winnerAt(uk, null, expiry: false);
+      if (cur == null || cur.valueKind != ValueKind.vlog) continue;
+      final p = VlogPointer.decode(cur.value);
+      if (p.segmentId != ptr.segmentId || p.offset != ptr.offset) continue;
+      live.add((ptr, uk, value, cur.expiryMs));
+    }
+    return live;
   }
 
   /// §6.8 invariant 1: the current entry for [uk] names exactly [ptr].
@@ -2361,7 +2365,11 @@ final class Engine {
       _sizeColdFor(j);
     }
     var spent = 0;
-    while (!j.scanned) {
+    // F-250: read the victims whole, then decide liveness in key order.
+    // In segment order each lookup landed on cold index pages (P2 6M: 49 %
+    // of the writer, a third of it page CRCs); in key order consecutive
+    // lookups share them.
+    while (!j.scanned && !j.read) {
       if (spent >= budget) return false;
       final w = j.walk;
       if (w == null || !w.moveNext()) {
@@ -2369,16 +2377,27 @@ final class Engine {
           j.walk = j.runs[j.run++].scan(crypto: vlog.crypto).iterator;
           continue;
         }
-        j.scanned = true;
-        j.live.sort((a, b) => compareKeys(a.$2, b.$2));
-        vlog.sealCold();
-        _sizeColdFor(j);
+        j.read = true;
+        j.walk = null;
+        j.pending.sort((a, b) => compareKeys(a.$2, b.$2));
         break;
       }
       final (ptr, treeId, key, value) = w.current;
       spent += ptr.len;
-      final uk = userKeyPrefix(treeId, key);
-      if (_isLive(ptr, uk)) j.live.add((ptr, uk, value, null));
+      j.pending.add((ptr, userKeyPrefix(treeId, key), value, null));
+    }
+    while (!j.scanned) {
+      if (spent >= budget) return false;
+      if (j.checked == j.pending.length) {
+        j.scanned = true;
+        j.pending.clear();
+        vlog.sealCold();
+        _sizeColdFor(j);
+        break;
+      }
+      final r = j.pending[j.checked++];
+      spent += r.$1.len;
+      if (_isLive(r.$1, r.$2)) j.live.add(r);
     }
     // F-248: between steps a compaction resets the sizing; restate it.
     vlog.nextColdBytes = j.coldLeft;
@@ -3693,6 +3712,12 @@ final class _MoveJob {
   Iterator<(VlogPointer, int, Uint8List, Uint8List)>? walk;
   bool scanned = false;
   final live = <_Survivor>[];
+
+  /// F-250: the victims' records, read whole and sorted by key, and how
+  /// many of them liveness has been decided for.
+  bool read = false;
+  final pending = <_Survivor>[];
+  int checked = 0;
 
   /// F-248: cold bytes this job still has to write.
   int coldLeft = 0;
