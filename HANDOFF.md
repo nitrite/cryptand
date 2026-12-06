@@ -129,15 +129,17 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. M9.4 still open. D P2 on 2807fb7 (F-245) died at 51.5M overwrites: ENOSPC on remote (108 GB free), file
-   155 GB vs R's 83.5 GB at the end of its run (`runs/p2h/stopped-dart-2807fb7/`). Speed was fine: first 21
-   batches avg 77 s (R 92 s with its stalls; R steady ~25-35 s), longest 138 s, no stall. So Dart now loses
-   on space: vlog not reclaimed as fast as R (earlier note: D vlog ~1.86x live). Find why before relaunching;
-   compare D vs R space job pacing (`_spaceStep`, F-241) at the same point.
-   F-246 (9c17aab): bounds' locality_debt refreshed per flush (13 % of writer); not yet measured at P2.
-   Check F-245/F-246 in R and J.
+1. M9.4 still open: D loses on space. D P2 on 2807fb7 died ENOSPC at 51.5M overwrites (file 155 GB vs R
+   83.5 GB, `runs/p2h/stopped-dart-2807fb7/`); speed was fine (avg 77 s/batch, no stall).
+   F-248 (5b8d369): cold rollovers sized for what the move job has left. 6M space curve (`runs/p2space3/`):
+   load file 13.5 -> 10.3 GB (R 6.9), final 39.3 -> 26.8 GB (R flat ~15). Still open: during overwrites
+   D valloc grows 6.3 -> 22.5 GB while vlive stays ~6.5-7 GB: dead value-log bytes are not reclaimed.
+   Next: find why D's space job does not keep valloc near R's (R holds ~2x live); compare `_spaceStep`
+   trigger/pacing with R at the same point. Cold segments also still reserve ~1.8x what they hold
+   (other cold-open paths untraced). Check F-245/F-246/F-248 in R and J.
 
 ## Log
+- 12-06: F-248 (D) cold rollover sizing: 6M final file 39.3 -> 26.8 GB; vlog dead bytes still unreclaimed in overwrite (valloc 3.5x live).
 - 12-05: D P2 on 2807fb7: overwrite ~5x faster (avg 77 s/batch, no stall) but ENOSPC at 51.5M overwrites, file 155 GB vs R 83.5 GB. F-246 bounds debt cache, gate green.
 - 12-05: 39.6M profile: real cost was filter-layout rebuild on segment-cache miss (58 %), not localityDebt. F-245 fixed (D), gate quick green; rerun profile: overwrite ~4.5x faster, ~3.3x R.
 - 12-05: M9.4 D P2 on 7cbd25d FAIL (overwrite ~14x R), stopped; 6M VM-service CPU profile: bounds+localityDebt 27 % of writer, scale-dependent suspect; 39.6M profile running.
