@@ -136,12 +136,13 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    `seekCeiling` 20 %, page reads 20 %, CRC 25 %. Page-cache probe (12-07, 512 MB vs desktop 64 MB, harness-only
    `P2_CACHE_MB`, not committed, `runs/p2cache/`): 819 -> 699 s, late batches ~70 -> ~51 s, peak RSS 933 MB.
    So cache misses are ~1/4 of it; per-record searches are the rest, and 64 MB is the spec'd desktop budget.
-   **Next: implement the merge in Dart `_moveStep` (and worker `_liveSurvivors`)**: walk the key-sorted
-   `pending` victim records with one forward cursor per level instead of `_isLive` point lookups; test
-   against the current lookup (same survivors). Then 6M space run (`~/p2space3.sh` pattern) + gate, then P2 at 39.6M.
+   F-251 (12-08): forward cursors per segment in the liveness loop gave nothing (819 -> 823 s, RSS 560 -> 699 MB),
+   reverted. **Next: cut lookups, not their cost**: one sorted walk per level over the victims' key range,
+   test against `_isLive` (same survivors), then 6M space run (`~/p2space3.sh` pattern) + gate, then P2 at 39.6M.
    Also open: cold segments reserve ~1.8x written. Check F-245/F-246/F-248/F-250 in R and J.
 
 ## Log
+- 12-08: F-251 forward-cursor liveness tried, 6M 819 -> 823 s, no gain; reverted and logged.
 - 12-07: F-250 re-profiled; 512 MB page cache probe 819 -> 699 s (late batches ~51 s); merge chosen as next step.
 - 12-06: F-250 (D): move-job liveness in key order; 6M 970 -> 819 s, space unchanged. Gate green.
 - 12-06: F-249 (D): space pass starved by one-move-job-per-commit; space jobs fall back inline, promotion yields to a queued pass. 6M file 26.8 -> 19.4 GB flat, run 562 -> 970 s. Gate green.
