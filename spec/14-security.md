@@ -714,6 +714,15 @@ remain — that is the one place where a reassuring answer is a dangerous one.
 `reprofile()`-style forcing is `compact()`: a full compaction rewrites every
 page and completes the conversion.
 
+**The value-log side of `encrypt()` / `decrypt()` (CFF 2.0, normative order).**
+(a) seal every open value-log segment; (b) force one step-D flush
+(`10-transactions.md` §2), so the census sees every entry; (c) move every
+record still in the old mode — live, and in retired segments a live snapshot
+still pins — into new segments in the new mode, as collection moves are
+(`04-segments.md` §6.8: conditional, no credit, move commits never force
+step D); (d) the final publish forces one step-D flush, as a collection
+publish does. A forced flush of an empty memtable writes no segment.
+
 ### 8.4 Conversion is resumable
 
 Like every other maintenance operation (`13-operations.md` §5), encryption

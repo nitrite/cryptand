@@ -202,7 +202,7 @@ An implementation MUST expose, and all MUST be incremental and resumable
 |---|---|
 | `compact(range?)` | full or ranged compaction to the last level, then `collect()` (`10-transactions.md` §6.2) |
 | `collect()` | seal open value-log segments, then run collection jobs (`04-segments.md` §6.8) until no sealed segment has dead bytes (`10-transactions.md` §6.2) |
-| `shrink()` | relocate live extents downward and truncate the file |
+| `shrink()` | seal open value-log segments (`10-transactions.md` §6.2), then relocate live extents downward and truncate the file |
 | `reprofile()` | convert to the current profile's constants (`12-profiles.md` §6) |
 | `encrypt()` / `decrypt()` | convert the file's pages to or from encrypted, page by page (`14-security.md` §8.3) |
 | `add_key()` / `remove_key()` | add or drop a keyslot — one superblock write, no data touched |

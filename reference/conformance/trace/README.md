@@ -22,6 +22,14 @@ collected), by id: durable bytes and live bytes. Decimal integers, one space
 between items, `\n` after each line. A runner prints exactly this; the gate
 compares bytes.
 
+## Op meanings (all three harnesses)
+
+- `commit`: an engine commit at the line's durability, no explicit flush
+  (step D runs only as 10 §2.1.1 says: over budget, or forced by `sync`/`full`).
+- `checkpoint`: flush + full commit.
+- `reopen`: sync commit, close (10 §10), open.
+- `gc`: `collect()`; skipped while a snapshot is open.
+
 ## Runners
 
 `oplog_check --trace LOG` in Rust, `OplogCheckTest --trace LOG` in Java,
