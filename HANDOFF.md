@@ -43,11 +43,12 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N0.1: read remote `bench/runs/n0/{rust,java,dart}.log` (`~/p2n0.sh`, 4M x 1000 B, 3x,
-   R then J then D, `/usr/bin/time -l` for peak RSS; `ALL_DONE` when finished), write
-   RESULTS §10 (WA, file/live, peak RSS, wall), tick N0. N0.2 DIVERGENCE.md done.
+1. N1: draft the spec v2 diff (spec 04/12/10/01, pseudocode, CFF 2.0) for human approval.
+   Note from N0: Dart inline steady WA 10.3 vs R/J 6.45 (RESULTS §10), a key-index
+   compaction difference not yet in DIVERGENCE.md.
 
 ## Log
+- 12-08: N0 done. RESULTS §10 baseline 4 GB: steady WA R 6.45, J 6.46, D 10.32; file/live ~2.8 all; RSS R 274 MB, J 3.4 GB, D 208 MB.
 - 12-08: N0.1 P2 tools aligned (8554b67: logical/device/wa in J+D); 4 GB baseline running on remote. N0.2 `reference/DIVERGENCE.md` written (all F-226..F-251 placed).
 - 12-08: human: encrypted databases never compress.
 - 12-08: human chose 1.5x file bound with compression (GC sim: uniform 1.5x WA ~2.0 uncompressed); PLAN updated.

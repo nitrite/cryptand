@@ -358,6 +358,27 @@ run took 2.6x as long as inline, from repeated 15-22 min commit stalls
 (F-235 promotion reads, F-236 GC holding every live record). The default
 `vlog_min` stays until both are fixed; changing it is a spec 12 decision.
 
+## 10. Cryptand 2 baseline (PLAN N0.1), 12-08
+
+Remote M1 16 GB, internal SSD, at 9e383ae. Same P2 workload and output lines
+in all three (`p2`, Java `bench.P2`, Dart `tool/p2.dart`): 4M keys x 1000 B
+loaded in order, then 12M uniform-random overwrites (3x), commit every 10^5,
+desktop profile, default `vlog_min` (values inline), `Durability::Os`. Device
+bytes: whole-disk `ioreg` counter (box idle). Peak RSS: `/usr/bin/time -l`.
+Live = 4M x 1009 B = 4.04 GB. Script `~/p2n0.sh`, logs remote `bench/runs/n0`.
+
+| engine | total WA | steady WA | file | file/live | peak RSS | wall |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust | 5.41 | 6.45 | 11.26 GB | 2.79 | 274 MB | 252 s |
+| Java | 5.21 | 6.46 | 11.16 GB | 2.76 | 3.41 GB (heap 2.67 GB at end) | 308 s |
+| Dart | 9.02 | 10.32 | 11.29 GB | 2.80 | 208 MB | 788 s |
+
+R and J agree on WA; Dart writes 1.6x their device bytes for the same file
+size, on the inline path (no value log in play), so the gap is in key-index
+compaction, not in the vlog machinery DIVERGENCE.md lists. Java's RSS is the
+JVM heap default, not engine state. G1 (WA 1.x) and G2 (file <= 1.5x live)
+are missed by all three at this baseline.
+
 ## Running it
 
 ```bash
