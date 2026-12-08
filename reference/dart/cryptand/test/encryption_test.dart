@@ -161,6 +161,8 @@ void main() {
           segmentId: 5,
           recordOffset: 4096,
           treeId: 17,
+          seq: 5,
+          rflags: 0,
           nonceCounter: 11,
           body: body);
       expect(
@@ -169,6 +171,8 @@ void main() {
               segmentId: 5,
               recordOffset: 4096,
               treeId: 17,
+              seq: 5,
+              rflags: 0,
               nonceCounter: 11,
               ciphertext: r.ciphertext,
               tag: r.tag),
@@ -185,6 +189,8 @@ void main() {
                 segmentId: wrong.$1,
                 recordOffset: wrong.$2,
                 treeId: wrong.$3,
+                seq: 5,
+                rflags: 0,
                 nonceCounter: 11,
                 ciphertext: r.ciphertext,
                 tag: r.tag),
@@ -204,6 +210,8 @@ void main() {
             segmentId: 5,
             recordOffset: i * 512,
             treeId: 17,
+            seq: 5,
+            rflags: 0,
             nonceCounter: 100 + i,
             body: bodies[i]));
       }
@@ -214,6 +222,8 @@ void main() {
               segmentId: 5,
               recordOffset: 2 * 512,
               treeId: 17,
+              seq: 5,
+              rflags: 0,
               nonceCounter: 102,
               ciphertext: sealed[2].ciphertext,
               tag: sealed[2].tag),

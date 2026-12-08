@@ -681,12 +681,15 @@ Uint8List encryptExtentChunk({
 /// ```
 /// nonce = 2 || counter || vlog_segment_id || record_offset
 /// aad   = u64le(vlog_segment_id) || u64le(record_offset) || u32le(tree_id)
+///         || u64le(seq) || u8(rflags)        (CFF 2.0)
 /// ```
 ({Uint8List ciphertext, Uint8List tag}) encryptVlogRecord({
   required KeyRing keys,
   required int segmentId,
   required int recordOffset,
   required int treeId,
+  required int seq,
+  required int rflags,
   required int nonceCounter,
   required List<int> body,
 }) =>
@@ -695,7 +698,7 @@ Uint8List encryptExtentChunk({
       nonce24:
           buildNonce(NonceDomain.vlogRecord, nonceCounter, segmentId, recordOffset),
       plaintext: body,
-      aad: vlogAad(segmentId, recordOffset, treeId),
+      aad: vlogAad(segmentId, recordOffset, treeId, seq, rflags),
     );
 
 Uint8List? decryptVlogRecord({
@@ -703,6 +706,8 @@ Uint8List? decryptVlogRecord({
   required int segmentId,
   required int recordOffset,
   required int treeId,
+  required int seq,
+  required int rflags,
   required int nonceCounter,
   required List<int> ciphertext,
   required List<int> tag,
@@ -713,16 +718,19 @@ Uint8List? decryptVlogRecord({
           buildNonce(NonceDomain.vlogRecord, nonceCounter, segmentId, recordOffset),
       ciphertext: ciphertext,
       tag: tag,
-      aad: vlogAad(segmentId, recordOffset, treeId),
+      aad: vlogAad(segmentId, recordOffset, treeId, seq, rflags),
     );
 
-Uint8List vlogAad(int segmentId, int recordOffset, int treeId) {
-  final out = Uint8List(20);
+Uint8List vlogAad(
+    int segmentId, int recordOffset, int treeId, int seq, int rflags) {
+  final out = Uint8List(29);
   final bd = ByteData.view(out.buffer);
   bd
     ..setUint64(0, segmentId, Endian.little)
     ..setUint64(8, recordOffset, Endian.little)
-    ..setUint32(16, treeId, Endian.little);
+    ..setUint32(16, treeId, Endian.little)
+    ..setUint64(20, seq, Endian.little)
+    ..setUint8(28, rflags);
   return out;
 }
 

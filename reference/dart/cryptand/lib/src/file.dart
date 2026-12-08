@@ -671,11 +671,15 @@ abstract final class DatabaseFile {
           if (crc32c(raw, body, crcAt) != bd.getUint32(crcAt, Endian.little)) {
             final counter = bd.getUint64(body, Endian.little);
             final treeId = bd.getUint32(body + 8, Endian.little);
+            final seq = bd.getUint64(body + 12, Endian.little);
+            final rflags = raw[body + 20];
             final pt = decryptVlogRecord(
                 keys: old,
                 segmentId: v.id,
                 recordOffset: off,
                 treeId: treeId,
+                seq: seq,
+                rflags: rflags,
                 nonceCounter: counter,
                 ciphertext: Uint8List.sublistView(raw, body + 21, crcAt - 16), // 04 §6.2: + seq, rflags
                 tag: Uint8List.sublistView(raw, crcAt - 16, crcAt));
@@ -688,6 +692,8 @@ abstract final class DatabaseFile {
                 segmentId: v.id,
                 recordOffset: off,
                 treeId: treeId,
+                seq: seq,
+                rflags: rflags,
                 nonceCounter: counter,
                 body: pt);
             raw

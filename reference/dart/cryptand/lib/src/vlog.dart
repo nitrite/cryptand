@@ -300,16 +300,15 @@ final class VlogSegment {
     // [rflags] >= 0 is a GC move: the stored bytes are copied unchanged.
     if (rflags < 0) {
       rflags = 0;
-      if (crypto == null && codec != 0) {
-        final block = compressPayload(codec, value);
-        if (block != null) {
-          final w = ByteWriter(block.length + 10)
-            ..uvar(value.length)
-            ..bytes(block);
-          if (w.length < value.length) {
-            value = w.takeBytes();
-            rflags = rflagCompressed;
-          }
+      if (crypto == null && codec == Codec.lz4) {
+        // 01 §7: the normative encoder; stored iff uvar(raw_len) + block < raw.
+        final block = lz4EncodeVlog(value);
+        final w = ByteWriter(block.length + 10)
+          ..uvar(value.length)
+          ..bytes(block);
+        if (w.length < value.length) {
+          value = w.takeBytes();
+          rflags = rflagCompressed;
         }
       }
     }
@@ -335,6 +334,8 @@ final class VlogSegment {
         segmentId: id,
         recordOffset: dataOffset + bytes,
         treeId: treeId,
+        seq: seq,
+        rflags: 0,
         nonceCounter: counter,
         body: pt.view,
       );
@@ -476,6 +477,8 @@ final class VlogSegment {
       segmentId: id,
       recordOffset: ptr.offset,
       treeId: treeId,
+      seq: seq,
+      rflags: 0,
       nonceCounter: counter,
       ciphertext: Uint8List.sublistView(sealed, 0, sealed.length - 16),
       tag: Uint8List.sublistView(sealed, sealed.length - 16),
