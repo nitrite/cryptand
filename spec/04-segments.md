@@ -883,6 +883,13 @@ referenced. A crash leaves debris above `bytes`, which nothing references.
 **A writer MUST NOT append to a value-log segment it did not open in the current
 session**; on open every unsealed segment is sealed at its `bytes` watermark
 (`10-transactions.md` §4). Encrypted, re-appending would reuse a nonce.
+**Sealing frees the unused tail** (CFF 2.0): whenever a segment is sealed
+(full, at close, or on open), the whole pages of its extent past
+`data_offset + bytes` are freed (`01-container.md` §6) in the same commit and
+its tree-7 `pages` is lowered to match; `capacity` in the head page is not
+rewritten (it is identity), and a reader bounds records by tree 7, never by
+`capacity`. On an encrypted segment the freed tail held only debris whose
+nonces are never reused: the segment is sealed and its counter is not.
 
 **Open segments.** At most one open segment per stream. When an append would not
 fit the open segment's `capacity`, the segment is sealed and a new one opened
@@ -958,7 +965,9 @@ which for a compressed record is the `uvar raw_len` at the start of its value:
 an overwrite reads those first bytes of the old record (usually a cached page)
 rather than widening the pointer (human decision 12-08). `live_key_bytes`
 counts, per live index entry, `len(CKE key)` plus its inline value length (0
-for a `VLOG` pointer or a tombstone), the same unit. Compaction never
+for a `VLOG` pointer), the same unit. A tombstone or range delete is not a live
+entry and counts 0 in total: a delete subtracts the key's previous entry and
+adds nothing, so compaction dropping the tombstone leaves the counter exact. Compaction never
 changes the counters, with one
 exception: an expired entry (§9) that compaction drops while it is still the
 newest version of its key is subtracted then, because no write superseded it.
@@ -1213,7 +1222,7 @@ answers. (An earlier draft named a `bulk_threshold` that no chapter defined.)
    durable `bytes` watermark in tree 7 (§6.2).
 8b. Every value-log segment's head page holds only immutable identity, and every
    mutable field for it exists in tree 7. A head page and a tree-7 entry that
-   disagree on `segment_id`, `stream` or `created_seq` is corruption.
+   disagree on `segment_id` or `stream` is corruption.
 9. Every `VLOG` pointer's record carries the entry's `seq` (§6.8 invariant 1);
    no encrypted segment holds a record with `rflags.COMPRESSED`.
 10. Every segment's `live_bytes`, `live_raw` and `live_records` in tree 7 equal

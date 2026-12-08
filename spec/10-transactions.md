@@ -111,9 +111,10 @@ these two profile constants are not independent: the one that gives is this one.
 The consequence for durability is stated where it belongs, in §7 and §8: a value
 of at most `inline_max` bytes lives nowhere but the memtable until step D runs, so a mode
 that acknowledges only after the write is on the device MUST force the flush
-rather than wait for the budget: a commit in `sync` or `full` mode, and a
+rather than wait for the budget: a user commit in `sync` or `full` mode, and a
 checkpoint, run step D whatever the memtable holds; `none` and `os` never force
-it. A forced flush is an ordinary flush (ids from `next_segment_id`); it adds
+it. Maintenance publishes (a flush, a compaction, a GC move step) never force
+it in any mode, except a collection job's final publish (04 §6.8). A forced flush is an ordinary flush (ids from `next_segment_id`); it adds
 no credit beyond the batch's own and `maintain()` runs after step G as usual. `none` and `os` acknowledge in the writer,
 before the committer has run at all, and §7's table says what that means.
 
