@@ -230,8 +230,22 @@ There is no insertion path into a segment, and therefore no split algorithm, no
 rebalancing, and no in-place page update anywhere in the format. Every write to
 the device is sequential.
 
-A writer MAY leave leaves partially full. A reader MUST accept any fill factor
-from one cell upward.
+**Packing is normative in CFF 2.0** (greedy fill), because segment sizes in
+pages drive the compaction pick (§5.4) and so the trace vectors:
+
+- A leaf takes the next cell of the stream if the page, with `prefix`
+  recomputed as the longest common prefix of the internal keys of all its cells
+  including the new one, still fits its payload; otherwise the leaf is emitted
+  and the cell starts the next leaf. Internal pages are filled the same way,
+  level by level, from their children in order.
+- A separator is the shortest prefix of the right child's least internal key
+  that is greater than the left child's greatest internal key (the SHOULD of
+  §2.2 is a MUST in a segment).
+- The filter and segment header pages follow from the entries (§2.1, §2.4), so
+  a segment's `pages` is a function of its entry stream alone.
+
+A reader MUST still accept any fill factor from one cell upward (CFF 1.x files,
+and copy-on-write trees, whose packing is not normative).
 
 ### 2.4 Filter
 
@@ -847,8 +861,9 @@ u32   crc32c              -- over tree_id … tag, as stored
 
 When `rflags.COMPRESSED` is set, the value bytes are one block in the segment's
 `codec`, preceded by `uvar raw_len` (the decompressed length) inside the
-`value_len` bytes. A writer compresses every value and stores it raw (bit clear)
-when the block would not be shorter than the raw value. **An encrypted segment
+`value_len` bytes. A writer compresses every value with the normative encoder
+(`01-container.md` §7) and stores it raw (bit clear) unless
+`len(uvar raw_len) + len(block) < raw_len`. **An encrypted segment
 MUST NOT hold a compressed record** (`14-security.md` §7: compressed lengths leak
 content); its `codec` is 0.
 
@@ -996,8 +1011,9 @@ job.move_step(budget):                             -- writes at most `budget` by
           rflags unchanged; re-encrypted under a fresh nonce if encrypted)
     batch.vlog_move(e.tree_id, e.key, expect = (e.seq, victim.id, e.offset), to = new, seq = s')
     budget −= e.len
-  commit(batch)                                     -- through the ordinary commit path
-  if all entries moved: free(victim)                -- §6.8 step 5 below
+  commit(batch)                                     -- ordinary commit path; adds no
+                                                    --  credit, no nested maintain()
+  if all entries moved: job.done = true             -- the loop's publish frees victim
 ```
 
 **`vlog_move` is a conditional write.** At apply time, under the same
@@ -1009,7 +1025,7 @@ record, and the counters move (§6.7). A GC move therefore never
 shadows a newer write, whatever ran between scan and move.
 
 **Freeing.** The victim's extent is freed (`01-container.md` §6) in the commit
-after its last move step, and becomes allocatable only once no live snapshot
+after its last move step — the job's publish in `10-transactions.md` §6.2 — and becomes allocatable only once no live snapshot
 predates that commit (`min_retained_commit`). A snapshot reading an old version
 through an old pointer keeps working until then.
 

@@ -427,9 +427,15 @@ ciphertext = XChaCha20-Poly1305-Encrypt(
 ciphertext = XChaCha20-Poly1305-Encrypt(
     key   = subkey("vlog"),
     nonce = 2 || counter || vlog_segment_id || record_offset,
-    aad   = u64le(vlog_segment_id) || u64le(record_offset) || u32le(tree_id),
+    aad   = u64le(vlog_segment_id) || u64le(record_offset) || u32le(tree_id)
+            || u64le(seq) || u8(rflags),
     pt    = `key_len || key || value_len || value` )
 ```
+
+`seq` and `rflags` are in the clear (a keyless walker reads them) and bound by
+the AAD (CFF 2.0): `seq` decides GC liveness (`04-segments.md` §6.8 invariant 1),
+so an edited `seq` that passed the tag could make a live record look dead and
+lose its value.
 
 `record_len`, the `counter`, and the trailing `crc32c` stay in the clear so that
 a segment can be walked, and its damage bounded, without the key. The `crc32c`
