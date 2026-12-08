@@ -238,15 +238,14 @@ pub fn bounds_of(engine: &mut Engine) -> Result<Vec<Bound>> {
         // F-189: runs (groups used), not segments: a run is many capped segments.
         worst_tier = worst_tier.max(engine.groups_at(level)?.len() as f64);
     }
-    let (mem, mem_limit) = engine.memtable_pressure();
-    let debt = engine.locality_debt() * 100.0;
-    let debt_pct = engine.sb.locality_debt_pct as f64;
+    // 10 §6.1 memtable bytes against the profile's total budget.
+    let (mem, mem_limit) = (engine.memtable_cell_bytes() as usize, engine.profile.memtable_bytes);
     let tier_width = engine.policy.tier_width.max(1) as f64;
-    let vlog_live: u64 = engine.vlog_stats.values().map(|s| s.live_bytes).sum();
-    let vlog_alloc: u64 =
-        engine.vlog_stats.values().map(|s| s.pages as u64 * engine.page_size() as u64).sum();
-    let amp = if vlog_live == 0 { 100.0 } else { vlog_alloc as f64 * 100.0 / vlog_live as f64 };
-    let target = engine.sb.vlog_space_target_pct as f64;
+    // 10 §6 space row: used / max(L, space_floor), as a percentage (04 §6.7).
+    let (used, live) = engine.space_used_and_live();
+    let floor = 4 * engine.sb.vlog_segment_bytes as u64 + 4 * engine.sb.segment_target_bytes as u64;
+    let space = used as f64 * 100.0 / live.max(floor).max(1) as f64;
+    let target = engine.sb.space_budget_pct as f64;
     Ok(vec![
         Bound { name: "l0_segments", current: l0, soft: l0_trigger, hard: l0_trigger * 4.0 },
         Bound { name: "tier_segments", current: worst_tier, soft: tier_width, hard: tier_width * 2.0 },
@@ -256,7 +255,6 @@ pub fn bounds_of(engine: &mut Engine) -> Result<Vec<Bound>> {
             soft: mem_limit as f64,
             hard: mem_limit as f64 * 2.0,
         },
-        Bound { name: "vlog_space", current: amp, soft: target, hard: target * 2.0 },
-        Bound { name: "locality_debt", current: debt, soft: debt_pct, hard: debt_pct * 2.0 },
+        Bound { name: "file_space", current: space, soft: target - 10.0, hard: target },
     ])
 }

@@ -245,6 +245,7 @@ impl ConvertApi for Engine {
         let slot = make_keyslot(&master, &self.sb.database_uuid, 0, credential, kdf, t_cost, m_cost_kib, lanes, "keyslot 0")?;
         self.sb.keyslots[..keyslot::SIZE].copy_from_slice(&slot.encode());
         self.sb.cipher = 1;
+        self.sb.value_codec = crate::codec::NONE;
         self.sb.set_feature(feature::CIPHER, true);
         self.sb.set_feature(feature::CONVERTING, false);
         self.refresh_strict();
@@ -354,6 +355,7 @@ impl ConvertApi for Engine {
             // carrying keyslots (14 §6.1). Twice, so neither slot keeps them.
             self.sb.keyslots.fill(0);
             self.sb.cipher = 0;
+            self.sb.value_codec = self.profile.value_codec;
             self.sb.features_required &= !feature::bit(feature::CIPHER);
             self.sb.features_optional &= !(feature::bit(feature::CIPHER) | feature::bit(feature::CONVERTING));
             // Key dropped first: with `cipher = 0`, `sb_mac` is written as

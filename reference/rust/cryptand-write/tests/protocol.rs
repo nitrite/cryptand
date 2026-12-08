@@ -228,10 +228,10 @@ fn only_records_below_the_watermark_are_referenced() {
 }
 
 #[test]
-fn a_value_below_vlog_min_stays_inline() {
+fn a_value_below_inline_max_stays_inline() {
     let (e, _d) = engine(WriteOptions {
         durability: Durability::Os,
-        vlog_min: 256,
+        inline_max: 256,
         ..Default::default()
     });
     let mut b = Batch::default();

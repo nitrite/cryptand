@@ -132,6 +132,11 @@ pub trait Checkpoints {
 
 impl Checkpoints for Engine {
     fn create_checkpoint(&mut self, name: &str, expires: Option<i64>) -> Result<Checkpoint> {
+        // 10 §2: a checkpoint forces step D.
+        if self.memtable_cell_bytes() > 0 {
+            self.flush()?;
+            self.commit(self.durability_achieved)?;
+        }
         let s = self.snapshot()?;
         self.release(&s);
         let c = Checkpoint {

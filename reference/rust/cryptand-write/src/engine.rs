@@ -38,7 +38,7 @@ pub struct WriteOptions {
     pub memtable_shards: usize,
     pub durability: Durability,
     /// `01-container.md` §2 — values at or above this go to the value log.
-    pub vlog_min: usize,
+    pub inline_max: usize,
     pub vlog_capacity: u64,
     /// §2.4 group commit: batches arriving inside one window share the
     /// committer's barriers.
@@ -55,7 +55,7 @@ impl Default for WriteOptions {
         WriteOptions {
             memtable_shards: 8,
             durability: Durability::Sync,
-            vlog_min: 256,
+            inline_max: 256,
             vlog_capacity: 512 * 1024 * 1024,
             commit_window: Duration::from_micros(200),
             committer_work_per_batch: Duration::ZERO,
@@ -211,7 +211,7 @@ impl WriteEngine {
         let mut placed: Vec<(usize, u64, u64)> = Vec::new(); // (op index, rel offset, len)
         for (i, (tree_id, key, value)) in batch.ops.iter().enumerate() {
             let Some(v) = value else { continue };
-            if v.len() < self.shared.options.vlog_min {
+            if v.len() < self.shared.options.inline_max {
                 continue;
             }
             let rec = encode_record(*tree_id, key, v);

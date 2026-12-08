@@ -177,12 +177,7 @@ impl Metrics for Engine {
         );
         m.insert("vlog_live_bytes".into(), Metric::Count(vlog_live));
         m.insert("vlog_allocated_bytes".into(), Metric::Count(vlog_alloc));
-        m.insert("locality_debt".into(), Metric::Ratio(self.locality_debt()));
         m.insert("vlog_live_runs".into(), Metric::Count(vlog::live_runs(&stats)));
-        m.insert(
-            "vlog_ideal_runs".into(),
-            Metric::Count(vlog::ideal_runs(&stats, self.sb.vlog_segment_bytes as u64)),
-        );
         // §6: **not** derivable as `allocated - live`; a live snapshot stops
         // bytes from *becoming* dead, so those bytes never enter that
         // difference and the obvious derivation reads 0.

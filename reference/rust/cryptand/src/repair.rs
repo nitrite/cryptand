@@ -131,7 +131,10 @@ impl EngineRepair for Engine {
             let head = VlogHead::parse(&raw)?;
             let mut off = 0u64;
             let mut records = 0u64;
-            let capacity = pages as u64 * self.pager.page_size as u64 - head.data_offset as u64;
+            // 04 §6.2: a sealed extent may be trimmed and the file cut below
+            // the head's capacity, so records are read no further than the file.
+            let ps = self.pager.page_size as u64;
+            let capacity = (pages as u64).min(self.pager.page_count - page) * ps - head.data_offset as u64;
             loop {
                 let at = page * self.pager.page_size as u64 + head.data_offset as u64 + off;
                 let want = ((capacity - off) as usize).min(1 << 20);
@@ -150,6 +153,9 @@ impl EngineRepair for Engine {
                     Err(_) => break,
                 }
             }
+            // 04 §6.2: a sealed segment's extent ends at data_offset + bytes;
+            // the head's capacity is identity, and its tail may be reused.
+            let pages = (head.data_offset as u64 + off).div_ceil(self.pager.page_size as u64).max(1) as u32;
             found.push((
                 head.segment_id,
                 VlogStats {
@@ -170,6 +176,8 @@ impl EngineRepair for Engine {
                     // compaction lower it.
                     live_bytes: off,
                     live_records: records,
+                    sealed_seq: head.created_seq,
+                    live_raw: 0,
                     tier: head.tier as u8,
                     heat: head.heat as u8,
                     created_seq: head.created_seq,

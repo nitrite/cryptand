@@ -331,6 +331,10 @@ fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> 
     .map_err(|e| format!("create: {e}"))?;
     let trees = h["trees"].as_u64().unwrap_or(1) as u32;
     let seen_visible = e.visible_seq;
+    let mut e = e;
+    // The model's clock starts at 0; the engine's must too, or maintenance
+    // (which drops expired rows) reads the wall clock until the first ttl_advance.
+    e.now_ms = Some(0);
     let mut r = Run { path: path.clone(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false };
     let out = (|| {
         for (n, l) in lines.enumerate() {
@@ -401,6 +405,10 @@ fn hop(log: &str, db: &Path, from: usize, to: usize) -> Result<String, String> {
     e.now_ms = Some(clock);
     let trees = h["trees"].as_u64().unwrap_or(1) as u32;
     let seen_visible = e.visible_seq;
+    let mut e = e;
+    // The model's clock starts at 0; the engine's must too, or maintenance
+    // (which drops expired rows) reads the wall clock until the first ttl_advance.
+    e.now_ms = Some(0);
     let mut r = Run { path: db.to_path_buf(), encrypted, e, committed: model.clone(), model, snaps: HashMap::new(), clock, trees, seen_visible, erased: false };
     let out = (|| {
         r.digest_check().map_err(|e| format!("at open: {e}"))?;
@@ -445,6 +453,10 @@ fn torture_child(log: &str, db: &Path) -> Result<(), String> {
         .map_err(|e| format!("create: {e}"))?;
     println!("created"); // before this, a kill may leave a file that is not yet a database
     let seen_visible = e.visible_seq;
+    let mut e = e;
+    // The model's clock starts at 0; the engine's must too, or maintenance
+    // (which drops expired rows) reads the wall clock until the first ttl_advance.
+    e.now_ms = Some(0);
     let mut r = Run { path: db.to_path_buf(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false };
     for (n, l) in log.lines().enumerate().skip(1) {
         let j: J = serde_json::from_str(l).map_err(|e| format!("line {}: {e}", n + 1))?;
@@ -490,6 +502,10 @@ fn torture_check(log: &str, db: &Path, ack: usize) -> Result<usize, String> {
     }
     let (mut model, mut clock) = (Model::new(), 0);
     let seen_visible = e.visible_seq;
+    let mut e = e;
+    // The model's clock starts at 0; the engine's must too, or maintenance
+    // (which drops expired rows) reads the wall clock until the first ttl_advance.
+    e.now_ms = Some(0);
     let mut r = Run { path: db.to_path_buf(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false };
     let mut last_err = String::new();
     for p in 1..=lines.len() {

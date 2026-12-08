@@ -18,7 +18,7 @@ pub struct ProfileConstants {
     pub memtable_bytes: usize,
     pub memtable_entries: usize,
     pub memtable_shards: u8,
-    pub vlog_min: u32,
+    pub inline_max: u32,
     pub blob_threshold: u32,
     pub l0_trigger: u8,
     pub fanout: u8,
@@ -41,12 +41,14 @@ pub struct ProfileConstants {
     /// a future minor version may write a compressed page and refusing it
     /// turns a readable file into an unreadable one.
     pub page_codec: u8,
+    /// 12 §1 `value_codec`: LZ4 in every profile; 0 when the file is encrypted.
+    pub value_codec: u8,
     pub filter_bits_upper: u8,
     pub filter_bits_last: u8,
-    pub vlog_space_target_pct: u32,
-    pub locality_debt_pct: u8,
+    pub space_budget_pct: u32,
+    pub maint_pace: u8,
     pub readahead_window: u32,
-    pub compaction_threads: u8,
+    pub compaction_jobs: u8,
     pub compaction_step_bytes: u32,
     pub max_foreground_stall_ms: u32,
     pub argon2_t_cost: u32,
@@ -64,11 +66,11 @@ impl ProfileConstants {
                 memtable_bytes: 2 << 20,
                 memtable_entries: 2000,
                 memtable_shards: 1,
-                // §2.1: 1024, not 4096 — `vlog_min` MUST be <= page_size / 4,
+                // §2.1: 1024, not 4096 — `inline_max` MUST be <= page_size / 4,
                 // and mobile uses 4 KiB pages. The earlier 4096 would have sent
                 // every 1–4 KiB value into an overflow chain: two I/Os, exactly
                 // the cost inlining was chosen to avoid.
-                vlog_min: 1024,
+                inline_max: 64,
                 blob_threshold: 65536,
                 l0_trigger: 2,
                 fanout: 4,
@@ -78,12 +80,13 @@ impl ProfileConstants {
                 segment_target_bytes: 2 << 20,
                 vlog_segment_bytes: 4 << 20,
                 page_codec: crate::codec::NONE,
+                value_codec: crate::codec::LZ4,
                 filter_bits_upper: 12,
                 filter_bits_last: 10,
-                vlog_space_target_pct: 120,
-                locality_debt_pct: 20,
+                space_budget_pct: 150,
+                maint_pace: 4,
                 readahead_window: 128,
-                compaction_threads: 1,
+                compaction_jobs: 1,
                 compaction_step_bytes: 256 << 10,
                 max_foreground_stall_ms: 8,
                 argon2_t_cost: 3,
@@ -97,7 +100,7 @@ impl ProfileConstants {
                 memtable_bytes: 8 << 20,
                 memtable_entries: 8000,
                 memtable_shards: 2,
-                vlog_min: 1024,
+                inline_max: 64,
                 blob_threshold: 131072,
                 l0_trigger: 4,
                 fanout: 6,
@@ -107,12 +110,13 @@ impl ProfileConstants {
                 segment_target_bytes: 8 << 20,
                 vlog_segment_bytes: 16 << 20,
                 page_codec: crate::codec::NONE,
+                value_codec: crate::codec::LZ4,
                 filter_bits_upper: 14,
                 filter_bits_last: 10,
-                vlog_space_target_pct: 130,
-                locality_debt_pct: 20,
+                space_budget_pct: 150,
+                maint_pace: 4,
                 readahead_window: 256,
-                compaction_threads: 2,
+                compaction_jobs: 2,
                 compaction_step_bytes: 1 << 20,
                 max_foreground_stall_ms: 8,
                 argon2_t_cost: 3,
@@ -127,7 +131,7 @@ impl ProfileConstants {
                 memtable_entries: 200000,
                 memtable_shards: 32,
                 // `12-profiles.md` §2.5 — a quarter page, as in every profile.
-                vlog_min: 4096,
+                inline_max: 64,
                 blob_threshold: 262144,
                 l0_trigger: 8,
                 fanout: 10,
@@ -137,12 +141,13 @@ impl ProfileConstants {
                 segment_target_bytes: 128 << 20,
                 vlog_segment_bytes: 256 << 20,
                 page_codec: crate::codec::NONE,
+                value_codec: crate::codec::LZ4,
                 filter_bits_upper: 16,
                 filter_bits_last: 10,
-                vlog_space_target_pct: 150,
-                locality_debt_pct: 25,
+                space_budget_pct: 150,
+                maint_pace: 4,
                 readahead_window: 1024,
-                compaction_threads: 8,
+                compaction_jobs: 8,
                 compaction_step_bytes: 32 << 20,
                 max_foreground_stall_ms: 100,
                 argon2_t_cost: 4,
@@ -163,7 +168,7 @@ impl ProfileConstants {
                 // document in the value log: a `pwrite` per write and a second
                 // fetch per read, plus a 64 MiB value-log extent preallocated to
                 // hold what fits in the tree.
-                vlog_min: 2048,
+                inline_max: 64,
                 blob_threshold: 262144,
                 l0_trigger: 4,
                 fanout: 4, // F-231: was 8; inline WA 7.7x -> 4.6x (P2, 4M x 1000 B)
@@ -173,12 +178,13 @@ impl ProfileConstants {
                 segment_target_bytes: 32 << 20,
                 vlog_segment_bytes: 64 << 20,
                 page_codec: crate::codec::NONE,
+                value_codec: crate::codec::LZ4,
                 filter_bits_upper: 16,
                 filter_bits_last: 10,
-                vlog_space_target_pct: 150,
-                locality_debt_pct: 20,
+                space_budget_pct: 150,
+                maint_pace: 4,
                 readahead_window: 256,
-                compaction_threads: 4,
+                compaction_jobs: 4,
                 compaction_step_bytes: 8 << 20,
                 max_foreground_stall_ms: 25,
                 argon2_t_cost: 4,
@@ -194,7 +200,7 @@ impl ProfileConstants {
     pub fn from_superblock(sb: &Superblock) -> ProfileConstants {
         let mut c = ProfileConstants::of(Profile::from_code(sb.profile));
         c.page_size = sb.page_size();
-        c.vlog_min = sb.vlog_min;
+        c.inline_max = sb.inline_max;
         c.blob_threshold = sb.blob_threshold;
         c.l0_trigger = sb.l0_trigger;
         c.fanout = sb.fanout;
@@ -205,10 +211,12 @@ impl ProfileConstants {
         c.segment_target_bytes = sb.segment_target_bytes;
         c.vlog_segment_bytes = sb.vlog_segment_bytes;
         c.page_codec = sb.page_codec;
+        c.value_codec = sb.value_codec;
+        c.compaction_jobs = sb.compaction_jobs;
         c.filter_bits_upper = sb.filter_bits_upper;
         c.filter_bits_last = sb.filter_bits_last;
-        c.vlog_space_target_pct = sb.vlog_space_target_pct;
-        c.locality_debt_pct = sb.locality_debt_pct;
+        c.space_budget_pct = sb.space_budget_pct;
+        c.maint_pace = sb.maint_pace;
         c.readahead_window = sb.readahead_window;
         c
     }
@@ -230,9 +238,9 @@ impl ProfileConstants {
                 self.page_size
             ));
         }
-        crate::limits::check_vlog_min(self.vlog_min, self.page_size)?;
+        crate::limits::check_inline_max(self.inline_max, self.page_size)?;
         sb.profile = self.profile.code();
-        sb.vlog_min = self.vlog_min;
+        sb.inline_max = self.inline_max;
         sb.blob_threshold = self.blob_threshold;
         sb.l0_trigger = self.l0_trigger;
         sb.fanout = self.fanout;
@@ -243,10 +251,12 @@ impl ProfileConstants {
         sb.segment_target_bytes = self.segment_target_bytes;
         sb.vlog_segment_bytes = self.vlog_segment_bytes;
         sb.page_codec = self.page_codec;
+        sb.value_codec = if sb.cipher != 0 { crate::codec::NONE } else { self.value_codec };
+        sb.compaction_jobs = self.compaction_jobs;
         sb.filter_bits_upper = self.filter_bits_upper;
         sb.filter_bits_last = self.filter_bits_last;
-        sb.vlog_space_target_pct = self.vlog_space_target_pct;
-        sb.locality_debt_pct = self.locality_debt_pct;
+        sb.space_budget_pct = self.space_budget_pct;
+        sb.maint_pace = self.maint_pace;
         sb.readahead_window = self.readahead_window;
         Ok(())
     }
@@ -275,11 +285,11 @@ impl HostHints {
         }
     }
 
-    pub fn compaction_threads(&self, c: &ProfileConstants) -> u8 {
+    pub fn compaction_jobs(&self, c: &ProfileConstants) -> u8 {
         if self.thermal_pressure {
             1
         } else {
-            c.compaction_threads
+            c.compaction_jobs
         }
     }
 }

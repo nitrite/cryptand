@@ -172,8 +172,8 @@ pub fn rotate_master_key(
                 let at = DATA_OFFSET as u64 + off;
                 let counter = rec.nonce.unwrap_or(0);
                 let (k, v) = old.decrypt_vlog(id, at, rec.tree_id, counter, &raw)?;
-                let ct = new.encrypt_vlog(id, at, rec.tree_id, counter, &k, &v)?;
-                let out = vlog::encode_record_encrypted(rec.tree_id, counter, &ct);
+                let ct = new.encrypt_vlog(id, at, rec.tree_id, rec.seq, rec.rflags, counter, &k, &v)?;
+                let out = vlog::encode_record_encrypted(rec.tree_id, counter, rec.seq, rec.rflags, &ct);
                 debug_assert_eq!(out.len(), raw.len());
                 f.write_all_at(&out, base + off)?;
                 off += rec.total_len as u64;

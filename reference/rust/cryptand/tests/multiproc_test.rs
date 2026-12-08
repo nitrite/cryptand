@@ -262,7 +262,10 @@ fn f220_a_read_of_reused_pages_fails_loudly() {
     // Rule 3 is as loud: on a slow host (Windows CI) the reader's own beat
     // lands while the slot is released and reports the loss first.
     assert!(
-        r.as_ref().is_err_and(|m| m.contains("reclaimed under") || m.contains("slot was reclaimed")),
+        // CFF 2.0 (04 §6.2): a seal may cut the file below a pinned page.
+        r.as_ref().is_err_and(|m| {
+            m.contains("reclaimed under") || m.contains("slot was reclaimed") || m.contains("past the end of the file")
+        }),
         "read of reused pages returned {r:?}"
     );
     e.close(true).unwrap();

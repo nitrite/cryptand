@@ -60,3 +60,13 @@ pub fn get_ivar(b: &[u8]) -> Result<(i64, usize)> {
     let (u, n) = get_uvar(b)?;
     Ok((((u >> 1) as i64) ^ -((u & 1) as i64), n))
 }
+
+/// Bytes `put_uvar` writes for `v`.
+pub fn uvar_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}

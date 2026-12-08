@@ -280,6 +280,11 @@ impl Pager {
         }
     }
 
+    /// Pages in free extents, reclaimable or not (04 §6.7 `used`).
+    pub fn free_pages(&self) -> u64 {
+        self.free.values().map(|&n| n as u64).sum()
+    }
+
     pub fn free_list(&self) -> Vec<FreeExtent> {
         self.free
             .iter()

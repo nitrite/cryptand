@@ -74,7 +74,7 @@ fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, f64, u64) {
         e.drain_compaction().unwrap();
     }
     if shape.collect {
-        e.collect_while_over_debt(8).unwrap();
+        e.collect().unwrap();
     }
 
     let r0 = e.pager.reads();
@@ -87,7 +87,7 @@ fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, f64, u64) {
     (
         second as f64 / first.max(1) as f64,
         e.counters.value_reads as f64 / e.counters.scanned_rows.max(1) as f64,
-        e.locality_debt() * 100.0,
+        0.0, // CFF 2.0 removed locality debt (04 §6.9)
         vlog::live_runs(&stats),
     )
 }
@@ -113,6 +113,6 @@ fn main() {
     }
     println!(
         "\n§6 of `11-conformance.md` bounds the first column at 1.5x and the second at 0.3,\n\
-         and requires `locality_debt` to be within `locality_debt_pct` (20 %) at the end."
+         and requires `locality_debt` to be within `maint_pace` (20 %) at the end."
     );
 }

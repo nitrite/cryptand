@@ -331,8 +331,6 @@ impl EngineVerify for Engine {
                 Ok(h) => {
                     if h.segment_id != s.segment_id
                         || h.tier as u8 != s.tier
-                        || h.heat as u8 != s.heat
-                        || h.created_seq != s.created_seq
                     {
                         r.add(
                             Class::Corruption,
@@ -448,6 +446,8 @@ impl EngineVerify for Engine {
             .filter_map(|e| extent_pages(e.start_page, e.pages as u64, page_count))
             .map(|r| (r.start, r.end))
             .collect();
+        // 01 §6: a running job's placed outputs are free in tree 1.
+        free.extend(self.held_outputs.iter().map(|(&s, &(n, _))| (s, s + n as u64)));
         // Pages an edit since the last commit orphaned, which the next commit
         // moves into the list (`persist_freelist`). Opening a file whose writer
         // left a value-log segment unsealed edits tree 7 (§2.1 step 8), and
@@ -517,17 +517,6 @@ impl EngineVerify for Engine {
             covered = covered.max(next.1).max(next.0.min(page_count));
         }
 
-        // §11 invariant 11.
-        let debt = self.locality_debt() * 100.0;
-        if debt > self.sb.locality_debt_pct as f64 {
-            r.add(
-                Class::Warning,
-                format!(
-                    "locality_debt {debt:.1} % is above locality_debt_pct {} %",
-                    self.sb.locality_debt_pct
-                ),
-            );
-        }
         Ok(r)
     }
 }

@@ -321,14 +321,25 @@ fn a_document_shaped_page_stores_in_under_half_a_page() {
 // This is what makes §7 portable rather than merely implemented: a fourth SDK
 // checks itself against these bytes with none of the other three present.
 //
-// **Only the decoder is normative.** Any conforming LZ4 block decompresses to
-// the same output whatever produced it, so a reader is checked against these
-// and a writer is not: the three implementations compress the same page to
-// three different lengths and still read each other's files.
+// The decoder is checked against `cases`. Page blocks stay free-form, but a
+// value-log record's block is the normative encoder's (01 §7, CFF 2.0), so the
+// writer is checked against `encoder` byte for byte.
 // ---------------------------------------------------------------------------
 
 #[path = "support_v/mod.rs"]
 mod support;
+
+#[test]
+fn the_normative_encoder_reproduces_every_recorded_block() {
+    let v = support::load("codec/lz4");
+    let cases = v["encoder"]["cases"].as_array().unwrap();
+    assert!(cases.len() > 8, "a vector file that shrank silently measures nothing");
+    for c in cases {
+        let plain = support::unhex(c["plain"].as_str().unwrap());
+        let want = support::unhex(c["lz4"].as_str().unwrap());
+        assert_eq!(cryptand::codec::lz4_encode(&plain), want, "plain {}", c["plain"]);
+    }
+}
 
 #[test]
 fn every_recorded_block_decodes_to_its_recorded_plaintext() {

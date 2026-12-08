@@ -88,7 +88,7 @@ impl Gen {
         let n = if p < self.c.big / 50.0 {
             300 * 1024 + self.r.below(1024) // past every profile's blob_threshold
         } else if p < self.c.big {
-            4096 + self.r.below(4096) // past every profile's vlog_min
+            4096 + self.r.below(4096) // past every profile's inline_max
         } else {
             self.r.below(257) // includes the empty value
         };

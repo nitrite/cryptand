@@ -77,7 +77,7 @@ fn populated(dir: &Path, name: &str) -> PathBuf {
                 ("_id".into(), Value::NitriteId(i)),
                 ("city".into(), Value::Str(if i % 2 == 0 { "delhi" } else { "kolkata" }.into())),
                 ("age".into(), Value::int(NumType::I64, (20 + i % 50) as i128)),
-                // Past `vlog_min` on desktop (256 B), so the value log is
+                // Past `inline_max` on desktop (256 B), so the value log is
                 // exercised too and `dump`'s liveness section has something to
                 // report.
                 ("bio".into(), Value::Str("x".repeat(400))),
@@ -192,7 +192,7 @@ fn verify_reports_a_clean_database_and_says_what_it_checked() {
     let dir = tmp("verify");
     let path = populated(&dir, "db.cryptand");
     let o = run(&["verify", path.to_str().unwrap()]);
-    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    assert!(o.status.success(), "stderr: {} stdout: {}", stderr(&o), stdout(&o));
     let out = stdout(&o);
     assert!(out.contains("segments"), "{out}");
     assert!(out.contains("entries"), "{out}");

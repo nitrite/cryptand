@@ -8,7 +8,7 @@ use crate::hash::crc32c;
 pub const SUPERBLOCK_BYTES: usize = 4096;
 pub const PAGE_HEADER_BYTES: usize = 40;
 pub const MAGIC: &[u8; 8] = b"CRYPTAND";
-pub const VERSION_MAJOR: u16 = 1;
+pub const VERSION_MAJOR: u16 = 2;
 pub const VERSION_MINOR: u16 = 0;
 
 /// §2's field table, by offset. Named so a test can check the table rather
@@ -46,17 +46,19 @@ pub mod sb {
     pub const L0_TRIGGER: usize = 181;
     pub const TIER_WIDTH: usize = 182;
     pub const MEMTABLE_SHARDS: usize = 183;
-    pub const VLOG_MIN: usize = 184;
+    pub const INLINE_MAX: usize = 184;
     pub const BLOB_THRESHOLD: usize = 188;
     pub const VLOG_SEGMENT_BYTES: usize = 192;
-    pub const VLOG_SPACE_TARGET_PCT: usize = 196;
+    pub const SPACE_BUDGET_PCT: usize = 196;
     pub const LIVE_KEY_BYTES: usize = 200;
     pub const LIVE_VALUE_BYTES: usize = 208;
     pub const PROFILE: usize = 216;
     pub const OVERLAP_BOUND: usize = 217;
-    pub const LOCALITY_DEBT_PCT: usize = 218;
+    pub const MAINT_PACE: usize = 218;
     pub const FILTER_BITS_UPPER: usize = 219;
     pub const FILTER_BITS_LAST: usize = 220;
+    pub const VALUE_CODEC: usize = 221;
+    pub const COMPACTION_JOBS: usize = 222;
     pub const READAHEAD_WINDOW: usize = 224;
     pub const SEGMENT_TARGET_BYTES: usize = 228;
     pub const CHECKPOINT_ROOT: usize = 232;
@@ -277,17 +279,21 @@ pub struct Superblock {
     pub l0_trigger: u8,
     pub tier_width: u8,
     pub memtable_shards: u8,
-    pub vlog_min: u32,
+    pub inline_max: u32,
     pub blob_threshold: u32,
     pub vlog_segment_bytes: u32,
-    pub vlog_space_target_pct: u32,
+    pub space_budget_pct: u32,
     pub live_key_bytes: u64,
     pub live_value_bytes: u64,
     pub profile: u8,
     pub overlap_bound: u8,
-    pub locality_debt_pct: u8,
+    pub maint_pace: u8,
     pub filter_bits_upper: u8,
     pub filter_bits_last: u8,
+    /// 221: value-log record codec (04 §6.2); 0 when `cipher != 0`.
+    pub value_codec: u8,
+    /// 222: 04 §5.1, compaction jobs picked and run together.
+    pub compaction_jobs: u8,
     pub readahead_window: u32,
     pub segment_target_bytes: u32,
     pub checkpoint_root: u64,
@@ -338,17 +344,19 @@ impl Default for Superblock {
             l0_trigger: 4,
             tier_width: 4,
             memtable_shards: 8,
-            vlog_min: 2048,
+            inline_max: 2048,
             blob_threshold: 262144,
             vlog_segment_bytes: 64 << 20,
-            vlog_space_target_pct: 150,
+            space_budget_pct: 150,
             live_key_bytes: 0,
             live_value_bytes: 0,
             profile: Profile::Desktop.code(),
             overlap_bound: 2,
-            locality_debt_pct: 20,
+            maint_pace: 20,
             filter_bits_upper: 16,
             filter_bits_last: 10,
+            value_codec: 1,
+            compaction_jobs: 4,
             readahead_window: 256,
             segment_target_bytes: 32 << 20,
             checkpoint_root: 0,
@@ -368,7 +376,7 @@ impl Superblock {
         1usize << self.page_size_log2
     }
 
-    /// §2.1 steps 2, 5 and `00-conventions.md` §8's `vlog_min` cap, which a
+    /// §2.1 steps 2, 5 and `00-conventions.md` §8's `inline_max` cap, which a
     /// reader MUST treat as corruption rather than as a tuning mistake.
     pub fn parse(b: &[u8]) -> Result<Superblock> {
         if b.len() < SUPERBLOCK_BYTES {
@@ -391,9 +399,13 @@ impl Superblock {
             return corrupt(format!("page_size_log2 {log2} outside 12..16"));
         }
         let page_size = 1u32 << log2;
-        let vlog_min = u32le(b, sb::VLOG_MIN);
-        if vlog_min > page_size / 4 {
-            return corrupt("vlog_min above page_size / 4");
+        let inline_max = u32le(b, sb::INLINE_MAX);
+        if inline_max > page_size / 4 {
+            return corrupt("inline_max above page_size / 4");
+        }
+        // 01 §2 offset 221: an encrypted file never compresses (14 §7).
+        if b[sb::CIPHER] != 0 && b[sb::VALUE_CODEC] != 0 {
+            return corrupt("value_codec must be 0 when cipher != 0");
         }
         let mut keyslots = [0u8; 576];
         keyslots.copy_from_slice(&b[sb::KEYSLOTS..sb::KEYSLOTS + 576]);
@@ -429,17 +441,19 @@ impl Superblock {
             l0_trigger: b[sb::L0_TRIGGER],
             tier_width: b[sb::TIER_WIDTH],
             memtable_shards: b[sb::MEMTABLE_SHARDS],
-            vlog_min,
+            inline_max,
             blob_threshold: u32le(b, sb::BLOB_THRESHOLD),
             vlog_segment_bytes: u32le(b, sb::VLOG_SEGMENT_BYTES),
-            vlog_space_target_pct: u32le(b, sb::VLOG_SPACE_TARGET_PCT),
+            space_budget_pct: u32le(b, sb::SPACE_BUDGET_PCT),
             live_key_bytes: u64le(b, sb::LIVE_KEY_BYTES),
             live_value_bytes: u64le(b, sb::LIVE_VALUE_BYTES),
             profile: b[sb::PROFILE],
             overlap_bound: b[sb::OVERLAP_BOUND],
-            locality_debt_pct: b[sb::LOCALITY_DEBT_PCT],
+            maint_pace: b[sb::MAINT_PACE],
             filter_bits_upper: b[sb::FILTER_BITS_UPPER],
             filter_bits_last: b[sb::FILTER_BITS_LAST],
+            value_codec: b[sb::VALUE_CODEC],
+            compaction_jobs: b[sb::COMPACTION_JOBS],
             readahead_window: u32le(b, sb::READAHEAD_WINDOW),
             segment_target_bytes: u32le(b, sb::SEGMENT_TARGET_BYTES),
             checkpoint_root: u64le(b, sb::CHECKPOINT_ROOT),
@@ -452,7 +466,7 @@ impl Superblock {
             root_nonces: std::array::from_fn(|i| u64le(b, sb::ROOT_NONCES + 8 * i)),
             keyslots,
             reserved: vec![
-                (221, b[221..224].to_vec()),
+                (223, b[223..224].to_vec()),
                 (248, b[248..256].to_vec()),
                 (384, b[384..3512].to_vec()),
                 (4088, b[4088..4092].to_vec()),
@@ -497,17 +511,20 @@ impl Superblock {
         b[sb::L0_TRIGGER] = self.l0_trigger;
         b[sb::TIER_WIDTH] = self.tier_width;
         b[sb::MEMTABLE_SHARDS] = self.memtable_shards;
-        put_u32(&mut b, sb::VLOG_MIN, self.vlog_min);
+        put_u32(&mut b, sb::INLINE_MAX, self.inline_max);
         put_u32(&mut b, sb::BLOB_THRESHOLD, self.blob_threshold);
         put_u32(&mut b, sb::VLOG_SEGMENT_BYTES, self.vlog_segment_bytes);
-        put_u32(&mut b, sb::VLOG_SPACE_TARGET_PCT, self.vlog_space_target_pct);
+        put_u32(&mut b, sb::SPACE_BUDGET_PCT, self.space_budget_pct);
         put_u64(&mut b, sb::LIVE_KEY_BYTES, self.live_key_bytes);
         put_u64(&mut b, sb::LIVE_VALUE_BYTES, self.live_value_bytes);
         b[sb::PROFILE] = self.profile;
         b[sb::OVERLAP_BOUND] = self.overlap_bound;
-        b[sb::LOCALITY_DEBT_PCT] = self.locality_debt_pct;
+        b[sb::MAINT_PACE] = self.maint_pace;
         b[sb::FILTER_BITS_UPPER] = self.filter_bits_upper;
         b[sb::FILTER_BITS_LAST] = self.filter_bits_last;
+        // 01 §2: 0 whenever the file is encrypted.
+        b[sb::VALUE_CODEC] = if self.cipher != 0 { 0 } else { self.value_codec };
+        b[sb::COMPACTION_JOBS] = self.compaction_jobs;
         put_u32(&mut b, sb::READAHEAD_WINDOW, self.readahead_window);
         put_u32(&mut b, sb::SEGMENT_TARGET_BYTES, self.segment_target_bytes);
         put_u64(&mut b, sb::CHECKPOINT_ROOT, self.checkpoint_root);

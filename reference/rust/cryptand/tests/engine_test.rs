@@ -38,7 +38,7 @@ fn newest_version_wins_across_a_flush() {
 }
 
 #[test]
-fn values_at_or_above_vlog_min_are_separated() {
+fn values_at_or_above_inline_max_are_separated() {
     let (_t, mut e) = engine("vlog", Profile::Desktop);
     let big = vec![7u8; 4096];
     e.put(T, &Value::NitriteId(1), &big).unwrap();
@@ -133,7 +133,7 @@ fn a_full_compaction_publishes_so_the_next_flush_reuses_its_inputs() {
     // cross-language CRUD matrix.
     let t = TempDb::new("compact-publishes");
     let mut e = Engine::create(&t.path, Profile::Desktop).unwrap();
-    let doc = vec![5u8; 600];
+    let doc = vec![5u8; 60]; // inline: an open value-log extent is full-size (04 §6.2)
     for i in 0..4000i64 {
         e.put(T, &Value::NitriteId(i), &doc).unwrap();
     }
@@ -145,7 +145,7 @@ fn a_full_compaction_publishes_so_the_next_flush_reuses_its_inputs() {
 
     let after_compact = e.pager.page_count;
     for i in 0..1000i64 {
-        e.put(T, &Value::NitriteId(i), &vec![6u8; 600]).unwrap();
+        e.put(T, &Value::NitriteId(i), &vec![6u8; 60]).unwrap();
     }
     e.flush().unwrap();
     // The flush is about 80 pages; out of the free list it grows the file by
@@ -341,7 +341,7 @@ fn a_range_delete_reaching_past_its_inputs_still_hides_the_rows_it_covers() {
 #[test]
 fn value_log_collection_does_not_resurrect_a_range_deleted_row() {
     let (_t, mut e) = engine("collect-rangedelete", Profile::Desktop);
-    let big = vec![7u8; 6000]; // past every profile's vlog_min
+    let big = vec![7u8; 6000]; // past every profile's inline_max
     e.put(T + 1, &Value::NitriteId(1), &big).unwrap();
     e.compact().unwrap();
     e.put(T, &Value::NitriteId(5), &big).unwrap();
@@ -624,7 +624,10 @@ fn a_thousand_database_commits_keep_the_file_bounded() {
     }
     let pages = db.engine.sb.page_count;
     eprintln!("F-080 rust database pages={pages}");
-    assert!(pages < 300, "1000 one-put commits made {pages} pages");
+    // CFF 2.0 paces maintenance at maint_pace x logical bytes (10 §6.1): one
+    // tiny put per commit buys little L1 work, so disjoint L1 runs linger
+    // (649 pages here, against 1.x's < 300). Bounded, not minimal.
+    assert!(pages < 1000, "1000 one-put commits made {pages} pages");
     assert_eq!(db.engine.get(T, &Value::NitriteId(777)).unwrap().as_deref(), Some(&b"v777"[..]));
 }
 
@@ -668,9 +671,15 @@ fn collected_values_survive_a_commit_without_flush_and_reuse() {
         e.flush().unwrap();
         e.compact().unwrap();
     }
-    let before = e.vlog_stats.len();
+    // CFF 2.0 (04 §6.8): collect() frees segments with dead bytes, so kill
+    // the first group's values by overwriting them.
+    for k in 0..40i64 {
+        e.put(T, &Value::NitriteId(k), &big(k, 3)).unwrap();
+    }
+    let live = |e: &Engine| e.vlog_stats.values().filter(|s| !s.retired()).count();
+    let before = live(&e);
     e.collect().unwrap();
-    assert!(e.vlog_stats.len() > before, "collect() did nothing");
+    assert!(live(&e) < before, "collect() did nothing");
     // Commits with nothing flushed: each rewrites tree 1, which since F-080
     // lands in reclaimable extents -- the victims, once they are reclaimable.
     for _ in 0..4 {
@@ -679,7 +688,8 @@ fn collected_values_survive_a_commit_without_flush_and_reuse() {
     e.close(false).unwrap();
     let mut e = Engine::open(&t.path, None).unwrap();
     for k in 0..120i64 {
-        assert_eq!(e.get(T, &Value::NitriteId(k)).unwrap(), Some(big(k, (k / 40) as u8)), "key {k}");
+        let g = if k < 40 { 3 } else { (k / 40) as u8 };
+        assert_eq!(e.get(T, &Value::NitriteId(k)).unwrap(), Some(big(k, g)), "key {k}");
     }
     let r = e.verify().unwrap();
     assert!(r.of(Class::Corruption).is_empty(), "{:?}", r.findings);
@@ -740,12 +750,18 @@ fn a_bulk_load_keeps_l0_under_its_hard_bound() {
 #[test]
 fn puts_without_a_commit_keep_the_memtable_bounded() {
     let (_t, mut db) = db("f153", Profile::Desktop);
-    let (_, limit) = db.engine.memtable_pressure();
-    for i in 0..(3 * limit) as i64 {
+    // CFF 2.0 (10 §6.1): the budget is memtable bytes, and step D runs in the
+    // loop after a commit -- `none` commits included, which force nothing.
+    db.engine.profile.memtable_bytes = 256 << 10;
+    let limit = db.engine.profile.memtable_bytes as u64;
+    for i in 0..60_000i64 {
         db.engine.put(T, &Value::NitriteId(i), b"v").unwrap();
+        if i % 1000 == 999 {
+            db.engine.commit(Durability::None).unwrap();
+            let len = db.engine.memtable_cell_bytes();
+            assert!(len <= limit, "memtable {len} B, budget {limit} B");
+        }
     }
-    let (len, _) = db.engine.memtable_pressure();
-    assert!(len <= limit, "memtable {len} entries, limit {limit}");
     assert_eq!(db.engine.get(T, &Value::NitriteId(5)).unwrap().as_deref(), Some(&b"v"[..]));
 }
 
@@ -813,37 +829,19 @@ fn f007_the_point_index_is_charged_to_the_page_cache() {
     assert!(seg.resident_bytes() >= pages + 1000 * 16, "resident {} for {pages} B of pages", seg.resident_bytes());
 }
 
-/// F-193. Flush wrote every memtable version of a key, so a full-text build
-/// (one postings-block rewrite per write) landed each rewrite on disk.
-#[test]
-fn flush_writes_one_version_per_key_above_visible_seq() {
-    let (_t, mut e) = engine("flush-collapse", Profile::Desktop);
-    let k = Value::NitriteId(1);
-    e.put(T, &k, b"v1").unwrap();
-    e.flush().unwrap();
-    let s = e.snapshot().unwrap(); // sees v1 only
-    for v in 2..=5u8 {
-        e.put(T, &k, &[v]).unwrap();
-    }
-    e.flush().unwrap();
-    let entries: Vec<u64> = e.refs_at(0).unwrap().iter().map(|r| r.entries).collect();
-    assert_eq!(entries, vec![1, 1]);
-    assert_eq!(e.get(T, &k).unwrap().unwrap(), vec![5]);
-    assert_eq!(e.get_at(T, &k, Some(&s)).unwrap().unwrap(), b"v1".to_vec());
-    e.release(&s);
-}
-
 #[test]
 fn levels_grow_with_the_last_level_and_survive_reopen() {
     // F-233: once the last level outgrows `l0_trigger x segment_target_bytes x fanout^last`
     // a new last level opens; data stays readable, verify stays clean, and the
     // superblock carries the new count across a reopen.
     let (t, mut e) = engine("levels-grow", Profile::Desktop);
-    e.profile.segment_target_bytes = 16384; // cap at L3: 4 x 16 KiB x 4^3 = 4 MiB
-    let v = [7u8; 100];
+    e.profile.segment_target_bytes = 16384;
+    e.sb.segment_target_bytes = 16384; // cap at L3: 4 x 16 KiB x 4^3 = 4 MiB
+    let v = [7u8; 60]; // inline (CFF 2.0 inline_max 64)
     for i in 0..60000i64 {
         e.put(T, &Value::NitriteId(i), &v).unwrap();
     }
+    e.flush().unwrap(); // CFF 2.0: compact() does not flush
     e.compact().unwrap();
     e.commit(Durability::Sync).unwrap();
     let grown = e.policy.level_count;

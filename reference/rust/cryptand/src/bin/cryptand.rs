@@ -106,9 +106,9 @@ fn dump(path: &str) -> cryptand::Result<ExitCode> {
     let sb = e.sb.clone();
     println!("format {}.{}  write_version {}", sb.version_major, sb.version_minor, sb.write_version_minor);
     println!("page_size {}  pages {}  commit {}", sb.page_size(), sb.page_count, sb.commit_id);
-    println!("profile {}  vlog_min {}  l0_trigger {}  tier_width {}  overlap_bound {}",
+    println!("profile {}  inline_max {}  l0_trigger {}  tier_width {}  overlap_bound {}",
         cryptand::container::Profile::from_code(sb.profile).name(),
-        sb.vlog_min, sb.l0_trigger, sb.tier_width, sb.overlap_bound);
+        sb.inline_max, sb.l0_trigger, sb.tier_width, sb.overlap_bound);
     println!("writer {:?}  uuid {}", sb.writer_id, cryptand::metrics::hex(&sb.database_uuid));
     print!("features_required");
     for b in 0..64 {
@@ -141,11 +141,10 @@ fn dump(path: &str) -> cryptand::Result<ExitCode> {
     println!("\nvalue log:");
     for (id, s) in &e.vlog_stats {
         println!(
-            "  vseg {:<5} tier {} heat {}  {:>10} B  live {:>10} B  sealed {}  clustered {}",
-            id, s.tier, s.heat, s.bytes, s.live_bytes, s.sealed, s.clustered
+            "  vseg {:<5} stream {}  {:>10} B  live {:>10} B  raw {:>10} B  sealed {}",
+            id, s.tier, s.bytes, s.live_bytes, s.live_raw, s.sealed
         );
     }
-    println!("\nlocality_debt {:.3}", e.locality_debt());
     Ok(ExitCode::SUCCESS)
 }
 
