@@ -1,5 +1,6 @@
-/// PLAN 6.8 / F-236: the Rust `cryptand-compare` `p2` workload in Dart, for
-/// memory, not device bytes (no disk counter here; read WA from Rust's run).
+/// PLAN 6.8 / N0.1: the Rust `cryptand-compare` `p2` workload in Dart, same
+/// output lines. Device bytes = whole-disk `ioreg` counter (macOS; box idle),
+/// as Rust's F-232 reader. Peak RSS: run under `/usr/bin/time -l`.
 ///
 /// ```
 /// dart compile exe tool/p2.dart -o p2
@@ -7,7 +8,7 @@
 /// ```
 ///
 /// Loads N keys in order, then N x MULT uniform-random overwrites, a commit
-/// every 10^5 ops. Prints `phase=... ops=... rss_mb=... max_rss_mb=...`.
+/// every 10^5 ops. Prints `phase= ops= logical= device= wa= secs= file= ...`.
 library;
 
 import 'dart:io';
@@ -18,6 +19,17 @@ import 'package:cryptand/cryptand.dart';
 import '../bench/harness.dart';
 
 const barrier = 100000;
+
+/// Whole-disk bytes written; `settle` syncs first (as Rust `device_written`).
+int deviceWritten(bool settle) {
+  if (settle) Process.runSync('sync', []);
+  final out = Process.runSync(
+          'ioreg', ['-c', 'IOBlockStorageDriver', '-r', '-k', 'Statistics'])
+      .stdout as String;
+  return RegExp(r'"Bytes \(Write\)"=(\d+)')
+      .allMatches(out)
+      .fold(0, (a, m) => a + int.parse(m[1]!));
+}
 
 int next(int s) {
   s ^= s << 13;
@@ -61,14 +73,16 @@ void main(List<String> args) async {
   final e = db.engine;
   final tree = db.collection('c')!.treeId;
   final buf = Uint8List(vlen);
+  final rec = encodeKey(CNitriteId(snowflakeId(0))).length + vlen;
+  var logical = 0;
+  final dev0 = deviceWritten(true);
   final sw = Stopwatch()..start();
-  var maxRss = 0;
   void report(String phase, int ops) {
-    final rss = ProcessInfo.currentRss >> 20;
-    if (rss > maxRss) maxRss = rss;
-    stdout.writeln('phase=$phase ops=$ops rss_mb=$rss '
-        'max_rss_mb=${ProcessInfo.maxRss >> 20} '
-        'file=${File(path).lengthSync()} secs=${sw.elapsed.inSeconds} '
+    final dev = deviceWritten(false) - dev0;
+    stdout.writeln('phase=$phase ops=$ops logical=$logical device=$dev '
+        'wa=${(dev / (logical < 1 ? 1 : logical)).toStringAsFixed(3)} '
+        'secs=${sw.elapsed.inSeconds} file=${File(path).lengthSync()} '
+        'rss_mb=${ProcessInfo.currentRss >> 20} '
         'valloc=${e.vlog.allocatedBytes} vlive=${e.vlog.liveBytes} '
         'vsegs=${e.vlog.segments.length} freed=${e.store.freedPages}');
   }
@@ -78,10 +92,14 @@ void main(List<String> args) async {
   for (var i = 0; i < n; i++) {
     value(i, 0, buf);
     await e.put(tree, CNitriteId(snowflakeId(i)), buf);
+    logical += rec;
     if ((i + 1) % barrier == 0) await e.commit();
     if ((i + 1) % (n ~/ 20).clamp(1, n) == 0) report('load', i + 1);
   }
   await e.commit();
+  report('load', n);
+  final loadLogical = logical;
+  final loadDev = deviceWritten(true) - dev0;
   final total = n * mult;
   var seed = 0x51EDC0DE;
   for (var op = 0; op < total; op++) {
@@ -89,11 +107,15 @@ void main(List<String> args) async {
     final i = (seed >>> 32) % n;
     value(i, op + 1, buf);
     await e.put(tree, CNitriteId(snowflakeId(i)), buf);
+    logical += rec;
     if ((op + 1) % barrier == 0) await e.commit();
     if ((op + 1) % (total ~/ 60).clamp(1, total) == 0) report('overwrite', op + 1);
   }
   await e.commit();
   report('final', n + total);
   await e.close();
+  final dev = deviceWritten(true) - dev0;
+  stdout.writeln('cryptand-dart_wa_steady='
+      '${((dev - loadDev) / (logical - loadLogical)).toStringAsFixed(3)} unit=ratio');
   stdout.writeln('# done');
 }

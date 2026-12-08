@@ -15,7 +15,9 @@ import java.nio.file.Path;
 /**
  * PLAN 6.8: the Rust {@code cryptand-compare p2} workload in Java, as Dart's
  * {@code tool/p2.dart}: N keys loaded in order, then N x MULT uniform-random
- * overwrites, a commit every 10^5 ops. Memory is sampled outside (vmmap).
+ * overwrites, a commit every 10^5 ops. Same output lines as Rust; device bytes
+ * from the whole-disk {@code ioreg} counter (macOS, box idle), peak RSS from
+ * {@code /usr/bin/time -l}.
  * {@code P2_VLOG_MIN=512 java ... P2 PATH N VALUE_BYTES MULT}.
  */
 public final class P2 {
@@ -49,6 +51,27 @@ public final class P2 {
         return Cke.encode(Value.id(1767225600000L * 4194304L + i * 4096 + 1));
     }
 
+    static long logical;
+    static long dev0;
+    static long loadLogical;
+    static long loadDev;
+
+    /** Whole-disk bytes written; {@code settle} syncs first (as Rust device_written). */
+    static long deviceWritten(boolean settle) throws Exception {
+        if (settle) {
+            new ProcessBuilder("sync").inheritIO().start().waitFor();
+        }
+        Process p = new ProcessBuilder("ioreg", "-c", "IOBlockStorageDriver", "-r", "-k", "Statistics").start();
+        String out = new String(p.getInputStream().readAllBytes());
+        p.waitFor();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"Bytes \\(Write\\)\"=(\\d+)").matcher(out);
+        long sum = 0;
+        while (m.find()) {
+            sum += Long.parseLong(m.group(1));
+        }
+        return sum;
+    }
+
     public static void main(String[] args) throws Exception {
         Path path = Path.of(args[0]);
         long n = Long.parseLong(args[1]);
@@ -66,6 +89,8 @@ public final class P2 {
             Engine e = db.engine();
             int tree = db.collection("c").treeId();
             byte[] buf = new byte[vlen];
+            long rec = key(0).length + vlen;
+            dev0 = deviceWritten(true);
             System.out.printf("# p2 engine=cryptand-java n=%d value_bytes=%d overwrites=%d vlog_min=%s%n",
                     n, vlen, n * mult, vm);
             Engine.Batch b = e.batch();
@@ -74,6 +99,7 @@ public final class P2 {
             for (long i = 0; i < n; i++) {
                 value(i, 0, buf);
                 b.put(tree, key(i), buf.clone());
+                logical += rec;
                 if (++inBatch == BATCH) {
                     b.commit();
                     b = e.batch();
@@ -86,6 +112,15 @@ public final class P2 {
                     report("load", i + 1, path, t0);
                 }
             }
+            if (inBatch > 0) {
+                b.commit();
+                b = e.batch();
+                inBatch = 0;
+            }
+            e.commitNow();
+            report("load", n, path, t0);
+            loadLogical = logical;
+            loadDev = deviceWritten(true) - dev0;
             long total = n * mult;
             long every = Math.max(1, total / 60);
             long seed = 0x51EDC0DEL;
@@ -94,6 +129,7 @@ public final class P2 {
                 long i = Long.remainderUnsigned(seed >>> 32, n);
                 value(i, op + 1, buf);
                 b.put(tree, key(i), buf.clone());
+                logical += rec;
                 if (++inBatch == BATCH) {
                     b.commit();
                     b = e.batch();
@@ -112,14 +148,19 @@ public final class P2 {
             e.commitNow();
             report("final", n + total, path, t0);
         }
+        long dev = deviceWritten(true) - dev0;
+        System.out.printf("cryptand-java_wa_steady=%.3f unit=ratio%n",
+                (double) (dev - loadDev) / (logical - loadLogical));
         System.out.println("# done");
     }
 
     private static void report(String phase, long ops, Path path, long t0) throws Exception {
         Runtime rt = Runtime.getRuntime();
-        System.out.printf("phase=%s ops=%d heap_mb=%d file=%d secs=%d%n", phase, ops,
-                (rt.totalMemory() - rt.freeMemory()) >> 20, Files.size(path),
-                (System.nanoTime() - t0) / 1_000_000_000L);
+        long dev = deviceWritten(false) - dev0;
+        System.out.printf("phase=%s ops=%d logical=%d device=%d wa=%.3f secs=%d file=%d heap_mb=%d%n",
+                phase, ops, logical, dev, (double) dev / Math.max(1, logical),
+                (System.nanoTime() - t0) / 1_000_000_000L, Files.size(path),
+                (rt.totalMemory() - rt.freeMemory()) >> 20);
         System.out.flush();
     }
 }
