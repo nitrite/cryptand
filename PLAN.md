@@ -26,6 +26,9 @@ walks (F-240..F-251), so the three no longer run the same algorithm.
    the GC simulation: uncompressed uniform overwrites at 1.5x cost WA ~2.0,
    skewed ~1.8; compression is the lever that brings it under 1.5).
    `space_budget` stays a profile knob.
+   **Encrypted databases never compress** (human 12-08: no length leak). They
+   hold the same 1.5x bound uncompressed, at WA ~1.8-2.0; G1's incompressible
+   row is their target.
 2. **One value log, two append streams.** Drop the HOT/COLD tiers, promotion,
    heat classes, locality debt (spec 04 §6.3, §6.6, §6.9). New writes append to
    the write stream; GC survivors append, in key order, to the survivor stream.
@@ -121,10 +124,6 @@ language, each in its own worktree)
 ### N7 — Rungs
 - Read rungs at 10^8, patho 10^6, soak 24 h per language. **Verify:** results
   in RESULTS.md, no regression past 1.0's numbers without a written reason.
-
-## Open questions for the human
-- Compression on an **encrypted** database leaks each record's compressibility
-  through its length (01 §7, CRIME/BREACH). Default it off when encrypted, or on?
 
 ## Out of scope
 - Publishing or tagging releases (human).

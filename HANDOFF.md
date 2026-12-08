@@ -39,7 +39,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Open questions for the human
 
-- Compression default on encrypted databases (leaks compressibility via length): off or on? N1 spec diff will need approval.
+- None; N1 spec diff will need approval.
 
 ## Next action
 
@@ -47,6 +47,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    (RESULTS §10). Then N0.2 `reference/DIVERGENCE.md`.
 
 ## Log
+- 12-08: human: encrypted databases never compress.
 - 12-08: human chose 1.5x file bound with compression (GC sim: uniform 1.5x WA ~2.0 uncompressed); PLAN updated.
 - 12-08: human reset goals (WA 1.x, one algorithm); new PLAN.md; remote D P2 stopped.
 - 12-08: human accepted F-250 cost; D P2 39.6M launched (runs/p2i).
