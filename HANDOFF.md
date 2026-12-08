@@ -32,6 +32,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Decisions in force (human)
 
+- 11 §6 aged-scan thresholds (1.5x, 0.3) stay "under review" until N6 measures CFF 2.0 (human 12-08).
+
 - Scope = three engine packages; Dart ships 1.0.0 (go 10-27). Freeze/tag dates
   (10-27/10-30) passed; schedule for 6.6–6.8, M7, M8 to be set by the human.
 - Java `--release 11` on JDK 17. F-072 all of 13 §5 in all three. F-103 value
@@ -40,8 +42,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Open questions for the human
 
-- 11 §6 aged-scan thresholds (1.5x, 0.3 reads/row) were measured with promotion and
-  locality debt, now removed; marked "under review", to be restated from N6.
+- None.
 
 ## Next action
 
@@ -51,6 +52,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    first implementation and cross-checked by the other two.
 
 ## Log
+- 12-08: human: aged-scan thresholds under review until N6.
 - 12-08: N1 approved by the human; 09/11/13/14 swept; spec-v2-draft merged (20b410e).
 - 12-08: N1 draft: human chose deterministic parallel compaction over one job at a time.
 - 12-08: N1 draft on `spec-v2-draft` (4ea337b); model: uniform 1.5x vlog WA 1.70 raw, 1.11 at 0.6 ratio.

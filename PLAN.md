@@ -118,7 +118,7 @@ language, each in its own worktree)
 - **Verify:** `tools/gate.sh full` green, torture 0 failures in R/J/D.
 
 ### N6 — Measure (remote)
-- P2 40 GB, 1000 B and 4096 B, R/J/D, beside RocksDB. **Verify:** G1–G4 met
+- P2 40 GB, 1000 B and 4096 B, R/J/D, beside RocksDB. Also the 11 §6 aged scan; restate its thresholds in the spec (human 12-08). **Verify:** G1–G4 met
   or a finding per miss.
 
 ### N7 — Rungs
