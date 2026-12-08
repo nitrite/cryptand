@@ -42,8 +42,8 @@ Levels 2, 3 and 4 are independent of each other: an implementation may be
 Level 0 conformance includes the write-path requirements of
 `10-transactions.md` §2.2: a sharded memtable, no database-wide lock on the
 write path, reserve-then-`pwrite` value-log appends (which is *not* a value-log
-segment per writer — open segments are bounded by heat class), an off-thread
-committer, and concurrent compaction on disjoint key ranges. An implementation that serializes
+segment per writer — open segments are bounded by the two streams), an off-thread
+committer, and up to `compaction_jobs` concurrent compactions (`04-segments.md` §5.4). An implementation that serializes
 writers is **not** Level 0, because the format's write-throughput properties are
 what it exists for and a serialized writer silently forfeits them.
 Serialized publish (`10-transactions.md` §2.2: steps 4–6 under one lock,
@@ -66,7 +66,7 @@ and writes a restricted subset:
 
 | declaration | may not write | still MUST |
 |---|---|---|
-| `no-vlog` | value-log records — it writes `vlog_min` at its maximum, `page_size / 4`, so every value it writes is inline, an overflow chain, or a blob | read `VLOG` pointers written by others; leave liveness statistics alone |
+| `no-vlog` | value-log records — it writes `inline_max` at its maximum, `page_size / 4`, so every value it writes is inline, an overflow chain, or a blob | read `VLOG` pointers written by others; keep tree-7 counters exact when it supersedes or deletes one (`04-segments.md` §6.7); hold the space bound or refuse writes that would cross it |
 | `no-compaction` | segments above L0 | read every level |
 | `single-writer` | — | produce byte-identical files |
 
@@ -77,25 +77,32 @@ It is safe because of two properties already in the format:
 
 1. `value_kind` is **per cell**, so a database may hold inline and separated
    values side by side with no flag and no conversion. Note that `no-vlog` is
-   `vlog_min = page_size / 4`, not `vlog_min = ∞`: the cap of
+   `inline_max = page_size / 4`, not `inline_max = ∞`: the cap of
    `00-conventions.md` §8 is a format invariant, and a value above it goes to an
    overflow chain or a blob rather than into a leaf cell that cannot hold it.
-2. Value-log liveness statistics **may overstate liveness and must never
-   understate it** (`04-segments.md` §6.7), so an implementation that never
-   updates them is correct — it simply never collects. A fully capable
-   implementation opening the same file later recomputes and collects.
+2. Value-log counters are kept **exact by the committer** (`04-segments.md`
+   §6.7, CFF 2.0), which needs only index lookups, not a value log of its own;
+   so a `no-vlog` writer can keep them, and a fully capable implementation
+   opening the file later collects from them. (CFF 1.x allowed a writer to
+   leave them stale; exact counters are what the space bound rests on.)
 
 A reduced implementation MUST declare its profile in `writer_id` and MUST NOT
 claim unqualified Level 0.
 
-### 1.3 Level policy is not part of conformance
+### 1.3 Level policy is part of writer conformance (CFF 2.0)
 
-`l0_trigger`, `fanout`, `tier_width`, which levels are tiered and which are
-levelled, the compaction picker, the split points of a segment, the value-log
-heat classifier and the GC victim policy are all **implementation choices**.
-Files written under any of them are readable by every conforming
-implementation, because the format records only the level number, key range,
-seq range and liveness statistics — never the policy that produced them.
+A **reader** still MUST NOT depend on the policy: the format records only the
+level number, key range, seq range and value-log counters, and a file written
+under any policy is readable. A **writer** claiming full Level 0 MUST follow the
+normative compaction pick (`04-segments.md` §5.4), the collection victim rule
+and job (§6.8) and the maintenance loop (`10-transactions.md` §6.2), so the same
+operations give the same file layout in every implementation; the trace vectors
+check it. The constants (`l0_trigger`, `fanout`, `tier_width`, …) remain
+superblock fields a writer may set. CFF 1.x left all of this to the
+implementation; the three reference implementations then diverged
+(`reference/DIVERGENCE.md`).
+
+The paragraph below is the CFF 1.x reasoning, kept for history.
 
 This is deliberate. It is where implementations are expected to compete, and it
 is the pressure valve that keeps a frozen format from freezing performance.
@@ -313,28 +320,18 @@ Rules:
 - **An aged-scan test is mandatory.** Load a dataset, scan it, apply 10× its
   size in random updates, then scan again. The second scan MUST cost no more
   than **1.5×** the first, and `value_reads_per_scanned_row` MUST stay below
-  **0.3**. It MUST also assert `locality_debt` is within `locality_debt_pct`
-  at the end, because that is the bound the other two numbers follow from.
+  **0.3**. **CFF 2.0: both thresholds are under review** (N1 approval, 12-08):
+  they were measured with promotion and the locality-debt bound, both removed;
+  scan locality now comes only from collection's key-sorted survivor runs and
+  from readahead (`04-segments.md` §8.1). PLAN N6 measures the aged scan under
+  CFF 2.0 and the numbers here are restated from that measurement.
 
-  **The fixture MUST set `vlog_min` below its own documents.** Every profile
-  now puts `vlog_min` at a quarter page (`12-profiles.md` §2.5), so a
-  document-shaped value is inline, and none of the four mechanisms this test
-  exists to enforce engages for an inline value. A fixture that inherited
-  separation from the old `desktop` constant of 256 keeps passing when the
-  constant moves — with `value_reads_per_scanned_row` at 0.000, zero live
-  value-log runs and a ratio of exactly 1.0. It measures nothing, and it says
-  so only to someone who reads the counters printed beside the assertion.
+  **The fixture MUST use values longer than `inline_max`**, or nothing this
+  test exists to enforce engages.
 
-  This is the test that enforces **four** MUSTs whose violation is invisible to
-  every other check and shows up months later as "the database got slow":
-  clustered promotion (`04-segments.md` §6.3), cold-tier collection (§6.8),
-  the locality-debt bound (§6.9), and value readahead (§8.1). An earlier draft
-  named only three, omitting collection — and the reference implementation
-  found that promotion without collection lands at **2.14×**, failing the test
-  it was supposed to pass.
-
-  The reference implementation measures **1.00×** and 0.100 with all four in
-  force, and **9.62×** and 1.038 with promotion and readahead disabled.
+  This test enforces collection's survivor ordering (`04-segments.md` §6.8) and
+  value readahead (§8.1), whose violation is invisible to every other check and
+  shows up months later as "the database got slow".
 - **A read-tail test is mandatory**, and **its write load is part of the
   test**. Build a database by writing keys in **random order** and then updating
   a substantial fraction of them, with no forced full compaction; then issue

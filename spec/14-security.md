@@ -439,9 +439,9 @@ the Poly1305 tag is what provides integrity, and it is appended before the CRC.
 Each record's `counter` is stored in the clear immediately after `record_len`,
 costing 8 bytes per separated value. That is the price of being able to decrypt
 one record without reading the segment — which is exactly what a point read
-does, and losing it would defeat key–value separation entirely. On `desktop`,
-where `vlog_min` is 256 B, it is ~3 % on the smallest separated value and under
-1 % on a typical document.
+does, and losing it would defeat key–value separation entirely. Encrypted
+files separate every value over `inline_max` (64 B) and never compress, so it is
+~12 % on the smallest separated value and under 1 % on a typical document.
 
 ### 5.4 Extents without page headers
 
@@ -531,7 +531,7 @@ attacker can recompute. Without a MAC, an attacker with write access can:
   falls to a feasible brute force;
 - clear a bit from `features_required`, so a reader silently misinterprets
   structures it should have refused;
-- raise `vlog_min` past its cap, or set `page_size_log2` out of range, steering
+- raise `inline_max` past its cap, or set `page_size_log2` out of range, steering
   a reader into whatever the length checks do not cover;
 - swap in another file's roots.
 
