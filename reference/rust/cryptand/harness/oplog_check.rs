@@ -5,6 +5,7 @@
 //! oplog_check FILE.jsonl                      replay one log
 //! oplog_check --seeds A..B [gen knobs...]     generate + replay seeds A..B-1
 //! oplog_check --shrink FILE.jsonl             print a minimal still-failing log
+//! oplog_check --trace FILE.jsonl              print the layout after each traced op (conformance/trace/README.md)
 //! Exit 1 on the first divergence, with the line number and both answers.
 use cryptand::cke;
 use cryptand::container::{Durability, Profile};
@@ -287,6 +288,27 @@ fn diff_scan(t: u32, want: &[(Vec<u8>, Vec<u8>)], got: &[(Vec<u8>, Vec<u8>)]) ->
 
 /// Replays one log. Ok(digest) or Err("line N: …").
 fn replay(log: &str, dir: &Path) -> Result<String, String> {
+    replay_traced(log, dir, None)
+}
+
+/// Ops after which a trace vector records the layout (`conformance/trace/README.md`).
+const TRACED: [&str; 6] = ["commit", "checkpoint", "compact", "gc", "shrink", "reopen"];
+
+/// One trace line (`conformance/trace/README.md`): the manifest in tree-6 order, then the
+/// value-log segments not yet retired, by id.
+fn layout(e: &mut Engine, line: usize) -> Result<String, String> {
+    let mut s = format!("@{line} lsm");
+    for r in e.manifest.all(&mut e.pager).map_err(|x| format!("manifest: {x}"))? {
+        s += &format!(" {}:{}.{}:{}-{}:{}", r.segment_id, r.level, r.group, hexs(&r.min_key), hexs(&r.max_key), r.entries);
+    }
+    s += " vlog";
+    for (id, v) in e.vlog_stats.iter().filter(|(_, v)| !v.retired()) {
+        s += &format!(" {id}:{}:{}", v.bytes, v.live_bytes);
+    }
+    Ok(s)
+}
+
+fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> Result<String, String> {
     let mut lines = log.lines();
     let h: J = serde_json::from_str(lines.next().ok_or("empty log")?).map_err(|e| format!("line 1: {e}"))?;
     if h["oplog"] != 1 {
@@ -314,6 +336,11 @@ fn replay(log: &str, dir: &Path) -> Result<String, String> {
         for (n, l) in lines.enumerate() {
             let j: J = serde_json::from_str(l).map_err(|e| format!("line {}: {e}", n + 2))?;
             r.step(&j).map_err(|e| format!("line {}: {} — {e}", n + 2, j["op"]))?;
+            if let Some(t) = trace.as_deref_mut() {
+                if TRACED.contains(&j["op"].as_str().unwrap_or("")) {
+                    t.push(layout(&mut r.e, n + 2)?);
+                }
+            }
             if r.erased {
                 return Ok(String::from("erased")); // nothing readable remains
             }
@@ -586,6 +613,14 @@ fn main() {
         let log = std::fs::read_to_string(&args[1]).expect("read log");
         match torture_check(&log, Path::new(&args[2]), args[3].parse().expect("ACK")) {
             Ok(p) => { println!("ok state after line {p}"); 0 }
+            Err(e) => { println!("FAIL {e}"); 1 }
+        }
+    } else if args.first().map(String::as_str) == Some("--trace") {
+        // --trace LOG: print one layout line per traced op (`conformance/trace/README.md`)
+        let log = std::fs::read_to_string(&args[1]).expect("read log");
+        let mut t = Vec::new();
+        match replay_traced(&log, &dir, Some(&mut t)) {
+            Ok(_) => { t.iter().for_each(|l| println!("{l}")); 0 }
             Err(e) => { println!("FAIL {e}"); 1 }
         }
     } else if args.first().map(String::as_str) == Some("--shrink") {

@@ -496,6 +496,26 @@ Future<String> replay(List<String> lines, Directory dir) async {
   }
 }
 
+/// Set by `--trace`: one layout line per traced op
+/// (`reference/conformance/trace/README.md`).
+List<String>? _trace;
+const _traced = {'commit', 'checkpoint', 'compact', 'gc', 'shrink', 'reopen'};
+
+/// The manifest in tree-6 order, then the value-log segments still held, by id.
+String _layout(Engine e, int line) {
+  final s = StringBuffer('@$line lsm');
+  for (final m in e.manifest.all) {
+    s.write(' ${m.segmentId}:${m.level}.${m.group}:${_hex(m.minKey)}-${_hex(m.maxKey)}:${m.entries}');
+  }
+  s.write(' vlog');
+  final ids = e.vlog.segments.keys.toList()..sort();
+  for (final id in ids) {
+    final v = e.vlog.segments[id]!;
+    s.write(' $id:${v.bytes}:${v.liveBytes}');
+  }
+  return s.toString();
+}
+
 Future<String> _replayOn(_Run r, List<String> lines) async {
   for (var n = 1; n < lines.length; n++) {
     if (lines[n].trim().isEmpty) continue;
@@ -508,6 +528,7 @@ Future<String> _replayOn(_Run r, List<String> lines) async {
       if (x is ArgumentError && x.message == 'invalid log') rethrow;
       throw Diverged('line ${n + 1}: ${j['op']} — $x');
     }
+    if (_trace != null && _traced.contains(j['op'])) _trace!.add(_layout(r.e, n + 1));
     if (r.erased) break; // as the child: nothing can open the file again
   }
   try {
@@ -539,7 +560,8 @@ Future<void> _replayAll(List<File> files) async {
 }
 
 /// `dart compile exe test/oplog_check_test.dart` gives the M2.2 child and
-/// checker (`--child LOG DB`, `--after-kill LOG DB ACK`); with no arguments
+/// checker (`--child LOG DB`, `--after-kill LOG DB ACK`) and the trace runner
+/// (`--trace LOG`); with no arguments
 /// it is the test suite.
 Future<void> main([List<String> args = const []]) async {
   if (args.isNotEmpty) {
@@ -548,6 +570,15 @@ Future<void> main([List<String> args = const []]) async {
       if (args[0] == '--child') {
         await _tortureChild(lines, args[2]);
         print('done');
+      } else if (args[0] == '--trace') {
+        _trace = [];
+        final tmp = Directory.systemTemp.createTempSync('oplog_trace');
+        try {
+          await replay(lines, tmp);
+        } finally {
+          tmp.deleteSync(recursive: true);
+        }
+        _trace!.forEach(print);
       } else if (args[0] == '--after-kill') {
         print('ok state after line '
             '${await _tortureCheck(lines, args[2], int.parse(args[3]))}');

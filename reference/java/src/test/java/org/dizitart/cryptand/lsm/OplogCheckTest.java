@@ -446,6 +446,28 @@ class OplogCheckTest {
     }
 
     /** Replays one log; returns the digest or throws Diverged("line N: …"). */
+    /** Set by {@code --trace}: one layout line per traced op ({@code conformance/trace/README.md}). */
+    static List<String> trace;
+    static final java.util.Set<String> TRACED = java.util.Set.of("commit", "checkpoint", "compact", "gc", "shrink", "reopen");
+
+    /** The manifest in tree-6 order, then the value-log segments not yet retired, by id. */
+    static String layout(Engine e, int line) {
+        StringBuilder s = new StringBuilder("@" + line + " lsm");
+        for (SegmentMeta m : e.manifest().all()) {
+            s.append(' ').append(m.segmentId).append(':').append(m.level).append('.').append(m.group).append(':')
+                    .append(hex(m.minKey)).append('-').append(hex(m.maxKey)).append(':').append(m.entryCount);
+        }
+        s.append(" vlog");
+        List<VlogStats> v = new ArrayList<>(e.vlog().allStats());
+        v.sort(java.util.Comparator.comparingLong(x -> x.segmentId));
+        for (VlogStats x : v) {
+            if (x.lastGcSeq == 0) {
+                s.append(' ').append(x.segmentId).append(':').append(x.bytes).append(':').append(x.liveBytes);
+            }
+        }
+        return s.toString();
+    }
+
     static String replay(List<String> lines, Path dir) throws Exception {
         return replay(lines, dir, Boolean.getBoolean("oplog.maintain"));
     }
@@ -481,6 +503,9 @@ class OplogCheckTest {
                         x.printStackTrace();
                     }
                     throw new Diverged("line " + (n + 1) + ": " + j.get("op") + " — " + x);
+                }
+                if (trace != null && TRACED.contains(j.get("op").asText())) {
+                    trace.add(layout(r.e, n + 1));
                 }
                 if (r.erased) {
                     return "erased"; // nothing readable remains
@@ -739,6 +764,17 @@ class OplogCheckTest {
             return;
         }
         Path tmp = Files.createTempDirectory("oplog_check");
+        if (args[0].equals("--trace")) {
+            trace = new ArrayList<>();
+            try {
+                replay(Files.readAllLines(Path.of(args[1])), tmp);
+                trace.forEach(System.out::println);
+            } catch (RuntimeException x) {
+                System.out.println("FAIL " + x.getMessage());
+                System.exit(1);
+            }
+            return;
+        }
         if (args[0].equals("--shrink")) {
             List<String> lines = new ArrayList<>(Files.readAllLines(Path.of(args[1])));
             lines.removeIf(String::isBlank);

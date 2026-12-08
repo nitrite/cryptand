@@ -367,6 +367,9 @@ for w in rust java dart; do
   fi
 done
 
+say "trace vectors (../trace, PLAN N2)"
+"$here/../trace/run.sh" || bad "trace vectors"
+
 say "result"
 if [[ $fail -eq 0 ]]; then
   printf '   \033[32mthe round-trip gate passes in both directions\033[0m\n'
