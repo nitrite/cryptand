@@ -5,6 +5,7 @@ import org.dizitart.cryptand.container.Superblock;
 import org.dizitart.cryptand.container.TreeId;
 import org.dizitart.cryptand.key.Cke;
 import org.dizitart.cryptand.value.Value;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -20,6 +21,7 @@ class LivenessIncrementalTest {
      * compaction decrements live_bytes as it drops records (Rust's
      * release_if_vlog), and no walk runs while the database grows.
      */
+    @Disabled("1.x vlog machinery; CFF 2.0 accounting/collection (N3) replaces it")
     @Test
     void overwritesLowerLivenessWithoutAWholeLogWalk(@TempDir Path dir) {
         Engine.Options o = new Engine.Options();

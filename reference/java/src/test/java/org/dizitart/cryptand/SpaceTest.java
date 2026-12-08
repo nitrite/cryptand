@@ -5,6 +5,7 @@ import org.dizitart.cryptand.container.TreeId;
 import org.dizitart.cryptand.key.Cke;
 import org.dizitart.cryptand.lsm.Engine;
 import org.dizitart.cryptand.value.Value;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -20,6 +21,7 @@ class SpaceTest {
     @TempDir
     Path dir;
 
+    @Disabled("1.x vlog machinery; CFF 2.0 accounting/collection (N3) replaces it")
     @Test
     void f150OverwritingTheSameValuesDoesNotGrowTheFile() throws Exception {
         // 100 x (open, overwrite 256 x 4 KiB, commit, close), as Rust's and

@@ -7,6 +7,8 @@ import org.dizitart.cryptand.crypto.XChaCha20Poly1305;
 import org.dizitart.cryptand.util.ByteReader;
 import org.dizitart.cryptand.util.ByteWriter;
 import org.dizitart.cryptand.util.Crc32c;
+import org.dizitart.cryptand.util.Lz4;
+import org.dizitart.cryptand.container.Superblock;
 
 import java.util.Arrays;
 
@@ -111,17 +113,25 @@ public final class VlogSegment {
      */
     public static final class Record {
         private final int treeId;
+        private final long seq;
         private final byte[] key;
         private final byte[] value;
 
-        public Record(int treeId, byte[] key, byte[] value) {
+        /** {@code value} is always the raw (uncompressed) value. */
+        public Record(int treeId, long seq, byte[] key, byte[] value) {
             this.treeId = treeId;
+            this.seq = seq;
             this.key = key;
             this.value = value;
         }
 
         public int treeId() {
             return treeId;
+        }
+
+        /** The seq of the index entry that points here (04 §6.2, CFF 2.0). */
+        public long seq() {
+            return seq;
         }
 
         public byte[] key() {
@@ -133,47 +143,39 @@ public final class VlogSegment {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof Record)) {
-                return false;
-            }
-            Record that = (Record) o;
-            return treeId == that.treeId
-                    && java.util.Objects.equals(key, that.key)
-                    && java.util.Objects.equals(value, that.value);
-        }
-
-        @Override
-        public int hashCode() {
-            return java.util.Objects.hash(treeId, key, value);
-        }
-
-        @Override
         public String toString() {
-            return "Record[" + "treeId=" + treeId + ", " + "key=" + key + ", " + "value=" + value + "]";
+            return "Record[treeId=" + treeId + ", seq=" + seq + ", key=" + key.length + "B, value="
+                    + value.length + "B]";
         }
 
         /**
-         * Encodes the record in the clear.
+         * Encodes the record in the clear (04 §6.2), compressing the value with
+         * {@code codec} when the block is shorter than the raw value.
          *
          * <pre>
-         *   uvar  record_len   -- bytes that follow, INCLUDING the trailing crc32c
-         *   u32   tree_id
-         *   uvar  key_len
-         *   bytes key_len      -- CKE(key), NOT the internal key: no seq, no op
-         *   uvar  value_len
-         *   bytes value_len
-         *   u32   crc32c       -- over `tree_id ... value`, as STORED
+         *   uvar record_len, u32 tree_id, u64 seq, u8 rflags,
+         *   uvar key_len, key, uvar value_len, stored value, u32 crc32c
          * </pre>
          */
-        public byte[] encode() {
-            ByteWriter body = new ByteWriter(key.length + value.length + 16);
-            body.u32(treeId);
+        public byte[] encode(int codec) {
+            byte[] stored = value;
+            int rflags = 0;
+            if (codec == Superblock.Codec.LZ4 && value.length > 0) {
+                byte[] block = Lz4.compress(value);
+                ByteWriter cw = new ByteWriter(block.length + 5);
+                cw.uvar(value.length).bytes(block);
+                byte[] c = cw.toBytes();
+                if (c.length < value.length) {
+                    stored = c;
+                    rflags = RFLAG_COMPRESSED;
+                }
+            } else if (codec != Superblock.Codec.NONE) {
+                throw new IllegalStateException("value codec " + codec + " is not supported for writing");
+            }
+            ByteWriter body = new ByteWriter(key.length + stored.length + 24);
+            body.u32(treeId).u64(seq).u8(rflags);
             body.uvar(key.length).bytes(key);
-            body.uvar(value.length).bytes(value);
+            body.uvar(stored.length).bytes(stored);
             byte[] b = body.toBytes();
             int crc = Crc32c.of(b, 0, b.length);
             ByteWriter out = new ByteWriter(b.length + 16);
@@ -183,9 +185,28 @@ public final class VlogSegment {
         }
     }
 
-    /** The total on-disk size of a record encoding {@code key} and {@code value}, in the clear. */
-    public static int recordSize(byte[] key, byte[] value) {
-        return new Record(0, key, value).encode().length;
+    /** {@code rflags} bit 0 (04 §6.2). */
+    public static final int RFLAG_COMPRESSED = 1;
+
+    /** The stored value bytes back to the raw value. */
+    static byte[] unpack(int rflags, int codec, byte[] stored) {
+        if ((rflags & ~RFLAG_COMPRESSED) != 0) {
+            throw new CorruptionException("value-log record rflags " + rflags + " sets reserved bits");
+        }
+        if ((rflags & RFLAG_COMPRESSED) == 0) {
+            return stored;
+        }
+        if (codec != Superblock.Codec.LZ4) {
+            throw new CorruptionException("compressed value-log record in a segment with codec " + codec);
+        }
+        ByteReader r = new ByteReader(stored);
+        long raw = r.uvar();
+        // F-138 shape: LZ4 expands at most ~255x, so a larger claim is corruption.
+        if (raw < 0 || raw > 255L * stored.length + 16) {
+            throw new CorruptionException("compressed value-log record claims raw length "
+                    + Long.toUnsignedString(raw) + " from " + stored.length + " stored bytes");
+        }
+        return Lz4.decompress(r.bytes(r.remaining()), (int) raw);
     }
 
     /**
@@ -210,12 +231,12 @@ public final class VlogSegment {
         ByteWriter pt = new ByteWriter(rec.key().length + rec.value().length + 8);
         pt.uvar(rec.key().length).bytes(rec.key());
         pt.uvar(rec.value().length).bytes(rec.value());
-        byte[] ct = cipher.encryptRecord(segmentId, offset, rec.treeId(), pt.toBytes(), counter);
+        byte[] ct = cipher.encryptRecord(segmentId, offset, rec.treeId(), rec.seq(), 0, pt.toBytes(), counter);
         // The CRC covers `tree_id ... tag` and NOT the nonce: §5.3's table puts
         // the nonce between `record_len` and `tree_id`, and names the checksum's
         // scope as starting at `tree_id`.
-        ByteWriter covered = new ByteWriter(ct.length + 4);
-        covered.u32(rec.treeId()).bytes(ct);
+        ByteWriter covered = new ByteWriter(ct.length + 13);
+        covered.u32(rec.treeId()).u64(rec.seq()).u8(0).bytes(ct);
         byte[] c = covered.toBytes();
         int crc = Crc32c.of(c, 0, c.length);
         ByteWriter out = new ByteWriter(c.length + 24);
@@ -231,7 +252,7 @@ public final class VlogSegment {
      */
     public static int encryptedRecordSize(byte[] key, byte[] value) {
         int ptLen = varLen(key.length) + key.length + varLen(value.length) + value.length;
-        int bodyLen = 8 + 4 + ptLen + XChaCha20Poly1305.TAG_BYTES;
+        int bodyLen = 8 + 4 + 8 + 1 + ptLen + XChaCha20Poly1305.TAG_BYTES;
         return varLen(bodyLen + 4) + bodyLen + 4;
     }
 
@@ -248,7 +269,7 @@ public final class VlogSegment {
                                                long segmentId, long offsetInExtent, FileCipher cipher) {
         ByteReader r = new ByteReader(buf, off, limit - off);
         long recordLen = r.uvar();
-        if (recordLen < 13 || recordLen > r.remaining()) {
+        if (recordLen < 22 || recordLen > r.remaining()) {
             throw new CorruptionException("encrypted value-log record declares " + recordLen
                     + " bytes but only " + r.remaining() + " remain");
         }
@@ -266,13 +287,18 @@ public final class VlogSegment {
         }
         long counter = r.u64();
         int treeId = r.u32();
-        byte[] ct = r.bytes(coveredLen - 4);
-        byte[] pt = cipher.decryptRecord(segmentId, offsetInExtent, treeId, ct, counter);
+        long seq = r.u64();
+        int rflags = r.u8();
+        if (rflags != 0) {
+            throw new CorruptionException("encrypted value-log record has rflags " + rflags + "; MUST be 0");
+        }
+        byte[] ct = r.bytes(coveredLen - 13);
+        byte[] pt = cipher.decryptRecord(segmentId, offsetInExtent, treeId, seq, rflags, ct, counter);
         ByteReader pr = new ByteReader(pt);
         int keyLen = pr.uvarLength("value-log record key");
         byte[] key = pr.bytes(keyLen);
         int valueLen = pr.uvarLength("value-log record value");
-        return new Record(treeId, key, pr.bytes(valueLen));
+        return new Record(treeId, seq, key, pr.bytes(valueLen));
     }
 
     /**
@@ -303,32 +329,17 @@ public final class VlogSegment {
      * that needs the value must use {@link #decodeRecord}.
      */
     public static Record decodeRecordKeyOnly(byte[] buf, int off, int limit) {
-        ByteReader r = new ByteReader(buf, off, limit - off);
-        long recordLen = r.uvar();
-        if (recordLen < 5 || recordLen > r.remaining()) {
-            throw new CorruptionException("value-log record declares " + recordLen
-                    + " bytes but only " + r.remaining() + " remain");
-        }
-        int bodyStart = r.position();
-        int bodyLen = (int) recordLen - 4;
-        int crcAt = bodyStart + bodyLen;
-        int stored = (buf[crcAt] & 0xFF) | ((buf[crcAt + 1] & 0xFF) << 8)
-                | ((buf[crcAt + 2] & 0xFF) << 16) | ((buf[crcAt + 3] & 0xFF) << 24);
-        int actual = Crc32c.of(buf, bodyStart, bodyLen);
-        if (stored != actual) {
-            throw new CorruptionException(String.format(
-                    "value-log record checksum mismatch: stored %08x, computed %08x", stored, actual));
-        }
-        int treeId = r.u32();
-        int keyLen = r.uvarLength("value-log record key");
-        byte[] key = r.bytes(keyLen);
-        return new Record(treeId, key, NO_VALUE);
+        return decodeClear(buf, off, limit, Superblock.Codec.NONE, true);
     }
 
-    public static Record decodeRecord(byte[] buf, int off, int limit) {
+    public static Record decodeRecord(byte[] buf, int off, int limit, int codec) {
+        return decodeClear(buf, off, limit, codec, false);
+    }
+
+    private static Record decodeClear(byte[] buf, int off, int limit, int codec, boolean keysOnly) {
         ByteReader r = new ByteReader(buf, off, limit - off);
         long recordLen = r.uvar();
-        if (recordLen < 5 || recordLen > r.remaining()) {
+        if (recordLen < 14 || recordLen > r.remaining()) {
             throw new CorruptionException("value-log record declares " + recordLen
                     + " bytes but only " + r.remaining() + " remain");
         }
@@ -343,10 +354,14 @@ public final class VlogSegment {
                     "value-log record checksum mismatch: stored %08x, computed %08x", stored, actual));
         }
         int treeId = r.u32();
+        long seq = r.u64();
+        int rflags = r.u8();
         int keyLen = r.uvarLength("value-log record key");
         byte[] key = r.bytes(keyLen);
+        if (keysOnly) {
+            return new Record(treeId, seq, key, NO_VALUE);
+        }
         int valueLen = r.uvarLength("value-log record value");
-        byte[] value = r.bytes(valueLen);
-        return new Record(treeId, key, value);
+        return new Record(treeId, seq, key, unpack(rflags, codec, r.bytes(valueLen)));
     }
 }

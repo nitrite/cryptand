@@ -48,7 +48,8 @@ public final class Lz4 {
     private static final int LAST_LITERALS = 5;
 
     private static final int MATCH_END_GUARD = 12;
-    private static final int HASH_BITS = 14;
+    // 01 §7 (CFF 2.0): the value-log encoder is normative: 4096 slots, `i < n - 12`.
+    private static final int HASH_BITS = 12;
 
     /**
      * §7: "a page is stored compressed only if compression saves &ge; 12.5 %".
@@ -141,7 +142,7 @@ public final class Lz4 {
         int d = 0;
         // A match may start no later than twelve bytes before the end.
         int limit = src.length - MATCH_END_GUARD;
-        while (s <= limit) {
+        while (s < limit) {
             int h = hash(src, s);
             int candidate = table[h];
             table[h] = s;

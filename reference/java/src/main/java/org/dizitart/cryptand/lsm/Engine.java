@@ -472,6 +472,7 @@ public final class Engine implements AutoCloseable {
             }
             sb.keyslots = Keyslot.encodeAll(slots);
             sb.cipher = Superblock.Cipher.XCHACHA20_POLY1305;
+            sb.valueCodec = Superblock.Codec.NONE;
             sb.featuresRequired |= Feature.bit(Feature.CIPHER);
             sb.nextNonce = 0;
             installCipher(FileCipher.of(master, sb.databaseUuid, 0));
@@ -769,6 +770,8 @@ public final class Engine implements AutoCloseable {
         changefeedTree = PageTree.load(pager, TreeId.CHANGE_FEED, sb.changefeedRoot, n[6]);
         manifest = new Manifest(manifestTree);
         vlog = new Vlog(pager, vlogStatsTree, sb.vlogSegmentBytes, sb.nextVlogSegmentId);
+        vlog.nextSeq = nextSeq::get;
+        vlog.valueCodec = sb.cipher != 0 ? Superblock.Codec.NONE : sb.valueCodec;
         vlog.setCipher(cipher);
 
         List<Pager.FreeExtent> extents = new ArrayList<>();
@@ -953,7 +956,7 @@ public final class Engine implements AutoCloseable {
     }
 
     /** Step 3 of {@link #commitBatch}: every value to its final location. */
-    private void resolveValues(List<Staged> staged) {
+    private void resolveValues(List<Staged> staged, long base) {
         // Step 3: values. Every record is written to its final location before
         // any sequence number is taken, so a batch that dies here leaves debris
         // that nothing points at - never a dangling pointer.
@@ -962,7 +965,9 @@ public final class Engine implements AutoCloseable {
         // list of fresh `Object[]`s, which for the common single-document batch
         // meant a list, a backing array and a six-element array to carry six
         // fields that were already sitting in the entry it was copying from.
+        long seq = base - 1;
         for (Staged e : staged) {
+            seq++;
             if (e.op == BtreePage.Op.RANGE_DELETE || e.op == BtreePage.Op.DELETE
                     || e.kind == BtreePage.Kind.EMPTY) {
                 continue;
@@ -977,8 +982,10 @@ public final class Engine implements AutoCloseable {
             if ((sb.vlogMin > 0 && value.length >= sb.vlogMin)
                     || (sb.blobThreshold > 0 && value.length >= sb.blobThreshold)) {
                 e.kind = BtreePage.Kind.VLOG;
-                e.value = vlog.append(e.treeId, e.cke, value, VlogSegment.HEAT_FIRST).encode();
-                bytesValue.add(VlogSegment.recordSize(e.cke, value));
+                VlogPointer p = vlog.append(new VlogSegment.Record(e.treeId, seq, e.cke, value),
+                        VlogSegment.HEAT_FIRST);
+                e.value = p.encode();
+                bytesValue.add(p.len());
             } else {
                 e.kind = BtreePage.Kind.INLINE;
             }
@@ -1009,11 +1016,16 @@ public final class Engine implements AutoCloseable {
         // F-093: held from the first value-log append to the memtable publish.
         // A collection walks under the exclusive side, so it never sees a
         // record whose entry is not in the memtable yet and calls it dead.
+        // 10 §2 (CFF 2.0): sequence before values, so each record carries its seq.
+        final long base = nextSeq.getAndAdd(staged.size());
         writeGate.readLock().lock();
         try {
-            resolveValues(staged);
+            resolveValues(staged, base);
         } catch (RuntimeException x) {
             writeGate.readLock().unlock();
+            // The seqs are taken; leave them as an empty completed range, or
+            // visible_seq would stop at the gap forever.
+            completeRange(base, base + staged.size() - 1);
             throw x;
         }
         Runnable hook = afterValuesHook;
@@ -1027,14 +1039,10 @@ public final class Engine implements AutoCloseable {
         if (SINGLE_WRITER) {
             singleWriter.lock();
         }
-        long base;
         long end;
         boolean filled = false;
         boolean acknowledgeHere = options.durability <= Superblock.Durability.OS;
         try {
-            // Step 4: one fetch_add on next_seq.
-            base = nextSeq.getAndAdd(staged.size());
-
             // Step 5: publish into the memtable shards.
             long seq = base;
             for (Staged e : staged) {
@@ -3068,7 +3076,7 @@ public final class Engine implements AutoCloseable {
                     VlogSegment src = vlog.exists(p.segmentId()) ? vlog.segment(p.segmentId()) : null;
                     if (src != null && src.tier == VlogSegment.TIER_HOT) {
                         VlogSegment.Record rec = vlog.read(p);
-                        VlogPointer moved = vlog.appendCold(rec.treeId(), rec.key(), rec.value());
+                        VlogPointer moved = vlog.appendCold(rec);
                         bytesValue.add(p.len());
                         bytesDevice.addAndGet(p.len());
                         out = new BtreePage.Leaf(ik, BtreePage.Kind.VLOG, cell.expiryMs(),
@@ -3768,13 +3776,6 @@ public final class Engine implements AutoCloseable {
                         .thenComparing(s -> s.record().key(), BtreePage::memcmp));
                 vlog.sealCold();
             }
-            if (j.cluster) {
-                long need = 0;
-                for (Survivor sv : survivors) {
-                    need += VlogSegment.encryptedRecordSize(sv.record().key(), sv.record().value()); // the larger framing
-                }
-                vlog.sizeNextCold(need); // F-094
-            }
             if (budget != Long.MAX_VALUE) {
                 return false;
             }
@@ -3794,8 +3795,8 @@ public final class Engine implements AutoCloseable {
             VlogSegment.Record rec = s.record();
             BtreePage.Leaf old = s.entry();
             VlogPointer moved = promote || j.runs.get(0).tier == VlogSegment.TIER_COLD
-                    ? vlog.appendCold(rec.treeId(), rec.key(), rec.value())
-                    : vlog.append(rec.treeId(), rec.key(), rec.value(), j.runs.get(0).heat);
+                    ? vlog.appendCold(rec)
+                    : vlog.append(rec, j.runs.get(0).heat);
             bytesGc.addAndGet(moved.len());
             bytesDevice.addAndGet(moved.len());
             spent += moved.len();
@@ -5386,7 +5387,7 @@ public final class Engine implements AutoCloseable {
                         try {
                             // A clear record (a converting file) stays as it is;
                             // a byte-0 head may still be sealed (Dart, F-076).
-                            VlogSegment.decodeRecord(raw, 0, raw.length);
+                            VlogSegment.decodeRecordKeyOnly(raw, 0, raw.length);
                             off += raw.length;
                             continue;
                         } catch (RuntimeException sealed) {
@@ -5554,9 +5555,11 @@ public final class Engine implements AutoCloseable {
                 structure.lock();
                 try {
                     long target = Math.max(visibleSeq, completedThrough());
+                    vlog.sealAll(); // 10 §10: seal (and trim, 04 §6.2), then flush
                     flushShards(target);
-                    vlog.sealAll();
                     publishSuperblock(target);
+                    cutTail(); // 01 §6: other free extents at the tail
+                    pager.truncateFile(); // the file follows page_count (01 §6 SHOULD)
                 } finally {
                     structure.unlock();
                 }

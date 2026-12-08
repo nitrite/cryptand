@@ -350,6 +350,8 @@ class FaultTest {
             }
         }
         long len = java.nio.file.Files.size(path);
-        assertTrue(len < 16 << 20, "file is " + len + " bytes");
+        // CFF 2.0 (04 §6.2): extents are full vlog_segment_bytes and seal trims
+        // their tail, so ten reopens cost at most one extent, never ten.
+        assertTrue(len < (64 << 20) + (16 << 20), "file is " + len + " bytes");
     }
 }

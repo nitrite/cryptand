@@ -714,6 +714,26 @@ public final class Pager {
         }
     }
 
+    /**
+     * 01 §6's exception (CFF 2.0): pages a value-log seal trims are reclaimable
+     * in the same commit, since no snapshot reads past a segment's {@code bytes}.
+     * A trim that ends the file lowers {@code page_count} (tail truncation).
+     */
+    // ponytail: does not coalesce with a free extent ending at the new tail; the close-time cutTail does.
+    public synchronized void freeTrimmed(long startPage, int pages) {
+        if (pages < 1 || startPage >= pageCount) {
+            return;
+        }
+        if (startPage + pages == pageCount) {
+            pageCount = startPage;
+        } else {
+            free.add(new FreeExtent(0, startPage, pages));
+        }
+        for (long p = startPage; p < startPage + pages; p++) {
+            invalidate(p);
+        }
+    }
+
     /** Called by the committer once the superblock naming this commit is durable. */
     public synchronized void publishFrees() {
         free.addAll(pendingFree);

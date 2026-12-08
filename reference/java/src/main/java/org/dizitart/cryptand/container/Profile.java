@@ -243,6 +243,22 @@ public enum Profile {
         }
     }
 
+    /** {@code value_codec} — spec 12 §1: LZ4 in every profile; the writer stores 0 when encrypted. */
+    public int valueCodec() {
+        return Superblock.Codec.LZ4;
+    }
+
+    /** {@code compaction_jobs} — spec 12 §1, 04 §5.4. */
+    public int compactionJobs() {
+        switch (this) {
+            case MOBILE: case CUSTOM: return 1;
+            case TABLET: return 2;
+            case DESKTOP: return 4;
+            case SERVER: return 8;
+            default: throw new AssertionError(this);
+        }
+    }
+
     public static Profile byId(int id) {
         for (Profile p : values()) {
             if (p.id == id) {

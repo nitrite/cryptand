@@ -5,6 +5,7 @@ import org.dizitart.cryptand.container.BtreePage;
 import org.dizitart.cryptand.container.PageHeader;
 import org.dizitart.cryptand.container.PageTree;
 import org.dizitart.cryptand.container.Pager;
+import org.dizitart.cryptand.container.Superblock;
 import org.dizitart.cryptand.crypto.FileCipher;
 import org.dizitart.cryptand.key.Ikey;
 import org.dizitart.cryptand.util.ByteReader;
@@ -140,12 +141,6 @@ public final class Vlog {
     private final AtomicLong nextSegmentId;
     private final Map<Integer, Open> hot = new HashMap<>();
     private Open cold;
-    /** F-094: record bytes the next fresh cold segment is sized for; 0 is a full extent. */
-    private long nextColdBytes;
-    /** F-096: bytes the next fresh hot segment of each heat class asks for. */
-    private final Map<Integer, Long> nextHotBytes = new HashMap<>();
-    /** F-096: a new heat class's first hot segment; each next one doubles, up to {@code segmentBytes}. */
-    static final long FIRST_HOT_BYTES = 256 << 10;
     private final Map<Long, VlogSegment> known = new HashMap<>();
     private long createdSeq;
     /** Whether anything has been appended since the committer's last barrier. */
@@ -181,6 +176,11 @@ public final class Vlog {
         this.writeClear = writeClear;
     }
 
+    /** {@code value_codec} for new segments; set by the engine from the superblock (01 §2). */
+    public volatile int valueCodec = Superblock.Codec.NONE;
+    /** The engine's {@code next_seq}, for {@code created_seq} and {@code sealed_seq}. */
+    public volatile java.util.function.LongSupplier nextSeq = () -> 0;
+
     public Vlog(Pager pager, PageTree statsTree, int segmentBytes, long nextSegmentId) {
         this.pager = pager;
         this.statsTree = statsTree;
@@ -213,6 +213,10 @@ public final class Vlog {
             VlogStats s = VlogStats.fromValue(e.getKey(), Cve.decode(e.getValue()));
             if (!s.sealed) {
                 s.sealed = true;
+                s.sealedSeq = nextSeq.getAsLong();
+                VlogSegment seg = segment(s.segmentId);
+                trimTail(seg, s.bytes);
+                s.pages = seg.pages;
                 statsTree.put(s.key(), Cve.encode(s.toValue()));
             }
         }
@@ -289,8 +293,8 @@ public final class Vlog {
     }
 
     /** Appends one record to the hot tier, routed by heat class. */
-    public VlogPointer append(int treeId, byte[] cke, byte[] value, int heatClass) {
-        return write(reserve(true, heatClass, treeId, cke, value));
+    public VlogPointer append(VlogSegment.Record rec, int heatClass) {
+        return write(reserve(true, heatClass, rec));
     }
 
     /**
@@ -298,8 +302,8 @@ public final class Vlog {
      * (§6.3) and by a bulk writer with a sorted batch (§6.3's last bullet),
      * which may skip the hot tier and the promotion write entirely.
      */
-    public VlogPointer appendCold(int treeId, byte[] cke, byte[] value) {
-        return write(reserve(false, 0, treeId, cke, value));
+    public VlogPointer appendCold(VlogSegment.Record rec) {
+        return write(reserve(false, 0, rec));
     }
 
     /**
@@ -366,19 +370,21 @@ public final class Vlog {
      * {@code allocateNonce} is shared state of its own.
      */
     private synchronized Reservation reserve(
-            boolean hotTier, int heatClass, int treeId, byte[] cke, byte[] value) {
+            boolean hotTier, int heatClass, VlogSegment.Record rec) {
+        int treeId = rec.treeId();
+        byte[] cke = rec.key();
         if ((hotTier ? hot.get(heatClass) == null : cold == null) && awaitPublish()) {
-            return reserve(hotTier, heatClass, treeId, cke, value);
+            return reserve(hotTier, heatClass, rec);
         }
         Open open = hotTier ? openHot(heatClass) : openCold();
-        VlogSegment.Record rec = new VlogSegment.Record(treeId, cke, value);
         // The size has to be known before the reservation, because the
         // reservation fixes the offset and §5.3 puts the offset in the nonce.
         // The segment's own framing, never the key in hand (14 §5.2).
         boolean enc = open.seg.encrypted != 0;
-        int size = !enc
-                ? VlogSegment.recordSize(cke, value)
-                : VlogSegment.encryptedRecordSize(cke, value);
+        // Clear records do not depend on the offset, so they are encoded (and
+        // compressed) before the reservation.
+        byte[] clear = enc ? null : rec.encode(open.seg.codec);
+        int size = !enc ? clear.length : VlogSegment.encryptedRecordSize(cke, rec.value());
         long offset = open.tail.getAndAdd(size);
         long end = offset + size;
         if (end > open.seg.dataOffset + open.seg.capacity) {
@@ -387,7 +393,7 @@ public final class Vlog {
             // contiguous watermark exists to tolerate.
             open.tail.addAndGet(-size);
             if (awaitPublish()) {
-                return reserve(hotTier, heatClass, treeId, cke, value);
+                return reserve(hotTier, heatClass, rec);
             }
             seal(open);
             // F-097: `seal` drains, and draining waits, which lets a second
@@ -397,15 +403,15 @@ public final class Vlog {
             boolean cold = open.seg.tier == VlogSegment.TIER_COLD;
             if (cold) {
                 if (this.cold == open) {
-                    openCold(true);
+                    openCold(true, size);
                 }
             } else if (hot.get(open.seg.heatClass) == open) {
                 openHot(open.seg.heatClass, true, size);
             }
-            return reserve(!cold, open.seg.heatClass, treeId, cke, value);
+            return reserve(!cold, open.seg.heatClass, rec);
         }
         byte[] record = !enc
-                ? rec.encode()
+                ? clear
                 : VlogSegment.encodeEncrypted(rec, open.seg.segmentId, offset, cipher, cipher.allocateNonce());
         if (record.length != size) {
             throw new IllegalStateException("value-log record sized " + size
@@ -460,42 +466,34 @@ public final class Vlog {
     }
 
     private Open openCold(boolean fresh) {
+        return openCold(fresh, 0);
+    }
+
+    private Open openCold(boolean fresh, long need) {
         if (cold == null || fresh) {
-            cold = allocate(VlogSegment.TIER_COLD, VlogSegment.HEAT_FIRST, 0);
+            cold = allocate(VlogSegment.TIER_COLD, VlogSegment.HEAT_FIRST, need);
         }
         return cold;
     }
 
     private Open allocate(int tier, int heatClass, long need) {
         int pageSize = pager.pageSize();
-        long want = segmentBytes;
-        if (tier == VlogSegment.TIER_HOT) {
-            // F-096: a full extent per new hot segment made every encrypt,
-            // decrypt and compaction of a small database cost 64 MiB per heat
-            // class. Grow geometrically instead, from 256 KiB, starting over
-            // at open. At least the record that rolled over, so it fits.
-            long next = nextHotBytes.getOrDefault(heatClass, FIRST_HOT_BYTES);
-            want = Math.min(want, Math.max(next, VlogSegment.DATA_OFFSET + need));
-            nextHotBytes.put(heatClass, Math.min(segmentBytes, 2 * next));
+        // 04 §6.2 (CFF 2.0): ceil(vlog_segment_bytes / page_size) pages, or
+        // enough for the one record that does not fit that.
+        int pages = (int) ((segmentBytes + pageSize - 1) / pageSize);
+        if (need > (long) pages * pageSize - VlogSegment.DATA_OFFSET) {
+            pages = (int) ((need + VlogSegment.DATA_OFFSET + pageSize - 1) / pageSize);
         }
-        if (tier == VlogSegment.TIER_COLD && nextColdBytes > 0) {
-            // F-094: a promotion or merge that moves 36 KB held a whole 4 MiB
-            // extent; on a small device those emptied it. `capacity` is per
-            // segment (04 §6.2) and `vlog_segment_bytes` only a target. Too
-            // small just rolls over into a full one.
-            want = Math.min(want, VlogSegment.DATA_OFFSET + nextColdBytes);
-            nextColdBytes = 0;
-        }
-        int pages = Math.max(2, (int) ((want + pageSize - 1) / pageSize));
         long start = pager.allocate(pages);
         VlogSegment s = new VlogSegment();
         s.segmentId = nextSegmentId.getAndIncrement();
-        s.createdSeq = createdSeq;
+        s.createdSeq = nextSeq.getAsLong();
         s.dataOffset = VlogSegment.DATA_OFFSET;
         s.capacity = (long) pages * pageSize - s.dataOffset;
         s.tier = tier;
         s.heatClass = heatClass;
         s.encrypted = seals() ? 1 : 0;
+        s.codec = seals() ? Superblock.Codec.NONE : valueCodec;
         s.nonceBase = seals() ? cipher.allocateNonce() : 0;
         s.startPage = start;
         s.pages = pages;
@@ -865,14 +863,14 @@ public final class Vlog {
             // record whose CRC fails is tried as encrypted, whose tag is the
             // authority. Drop the fallback once Dart writes the byte (M5).
             try {
-                return VlogSegment.decodeRecord(buf, 0, buf.length);
+                return VlogSegment.decodeRecord(buf, 0, buf.length, seg.codec);
             } catch (RuntimeException clearFailed) {
                 return VlogSegment.decodeEncryptedRecord(buf, 0, buf.length, seg.segmentId, offset, cipher);
             }
         }
         return keysOnly
                 ? VlogSegment.decodeRecordKeyOnly(buf, 0, buf.length)
-                : VlogSegment.decodeRecord(buf, 0, buf.length);
+                : VlogSegment.decodeRecord(buf, 0, buf.length, seg.codec);
     }
 
     private Open openOf(long id) {
@@ -974,8 +972,14 @@ public final class Vlog {
         s.segmentId = o.seg.segmentId;
         s.bytes = o.watermark - o.seg.dataOffset;
         s.records = o.records;
+        if (sealNow && !s.sealed) {
+            s.sealedSeq = nextSeq.getAsLong(); // next_seq when sealed (04 §6.7)
+        }
         s.sealed = sealNow;
         s.startPage = o.seg.startPage;
+        if (sealNow) {
+            trimTail(o.seg, s.bytes); // 04 §6.2: sealing frees the unused tail
+        }
         s.pages = o.seg.pages;
         // The delta since the last publish, not the maximum. Taking the maximum
         // re-raises a count that a compaction has just decremented, which is
@@ -1543,6 +1547,19 @@ public final class Vlog {
         statsTree.put(s.key(), Cve.encode(s.toValue()));
     }
 
+    /**
+     * 04 §6.2 (CFF 2.0): frees the whole pages past {@code data_offset + bytes}
+     * and lowers {@code pages}; the head page's {@code capacity} stays as written.
+     */
+    private void trimTail(VlogSegment seg, long bytes) {
+        int pageSize = pager.pageSize();
+        int used = (int) ((seg.dataOffset + bytes + pageSize - 1) / pageSize);
+        if (used < seg.pages) {
+            pager.freeTrimmed(seg.startPage + used, seg.pages - used);
+            seg.pages = used;
+        }
+    }
+
     private void seal(Open o) {
         publish(o, true);
     }
@@ -1557,19 +1574,10 @@ public final class Vlog {
      * database above §6.9's bound for no reason a collection could fix.
      */
     public synchronized void sealCold() {
-        nextColdBytes = 0;
         if (cold != null) {
             seal(cold);
             cold = null;
         }
-    }
-
-    /**
-     * Sizes the next fresh cold segment for {@code bytes} of records (F-094);
-     * used once. Ignored while a cold segment is open.
-     */
-    public synchronized void sizeNextCold(long bytes) {
-        nextColdBytes = cold == null ? Math.max(0, bytes) : 0;
     }
 
     /** Live record bytes in the hot tier: an upper bound on what one promotion moves. */

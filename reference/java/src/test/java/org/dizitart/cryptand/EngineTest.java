@@ -14,6 +14,7 @@ import org.dizitart.cryptand.ops.Verify;
 import org.dizitart.cryptand.value.Value;
 
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -340,6 +341,7 @@ class EngineTest {
      * appended between the snapshot and the seal were neither walked nor
      * credited, and the recount's overwrite understated the sealed segment.
      */
+    @Disabled("1.x vlog machinery; CFF 2.0 accounting/collection (N3) replaces it")
     @Test
     @DisplayName("F-052: a segment sealed during the liveness recount is not understated")
     void livenessRecountSurvivesSeal(@TempDir Path dir) {

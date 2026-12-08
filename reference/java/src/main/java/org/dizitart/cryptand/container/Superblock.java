@@ -41,7 +41,7 @@ public final class Superblock {
     /** {@code "CRYPTAND"} — exactly 8 ASCII bytes, no padding. */
     public static final byte[] MAGIC = {'C', 'R', 'Y', 'P', 'T', 'A', 'N', 'D'};
 
-    public static final int VERSION_MAJOR = 1;
+    public static final int VERSION_MAJOR = 2;
     public static final int VERSION_MINOR = 0;
 
     /** Offset of the CRC-32C, which covers bytes {@code 0 … 4091}. */
@@ -134,6 +134,10 @@ public final class Superblock {
     public int profile = Profile.CUSTOM.id();
     public int overlapBound;
     public int localityDebtPct;
+    /** Offset 221: value-log record codec, 0 when {@code cipher != 0} (04 §6.2). */
+    public int valueCodec;
+    /** Offset 222: compaction jobs picked together, 1..16 (04 §5.4). */
+    public int compactionJobs = 1;
     public int filterBitsUpper;
     public int filterBitsLast;
     public int readaheadWindow;
@@ -178,6 +182,8 @@ public final class Superblock {
         sb.localityDebtPct = p.localityDebtPct();
         sb.readaheadWindow = p.readaheadWindow();
         sb.pageCodec = p.pageCodec();
+        sb.valueCodec = p.valueCodec();
+        sb.compactionJobs = p.compactionJobs();
         return sb;
     }
 
@@ -214,8 +220,7 @@ public final class Superblock {
         w.u32(vlogMin).u32(blobThreshold).u32(vlogSegmentBytes).u32(vlogSpaceTargetPct);
         w.u64(liveKeyBytes).u64(liveValueBytes);
         w.u8(profile).u8(overlapBound).u8(localityDebtPct).u8(filterBitsUpper).u8(filterBitsLast);
-        // 221..223 reserved
-        w.u8(0).u8(0).u8(0);
+        w.u8(valueCodec).u8(compactionJobs).u8(0); // 223 reserved
         w.u32(readaheadWindow).u32(segmentTargetBytes);
         w.u64(checkpointRoot).u64(changefeedRoot);
         w.u64(0); // 248 reserved
@@ -379,7 +384,9 @@ public final class Superblock {
         sb.localityDebtPct = r.u8();
         sb.filterBitsUpper = r.u8();
         sb.filterBitsLast = r.u8();
-        r.skip(3);
+        sb.valueCodec = r.u8();
+        sb.compactionJobs = r.u8();
+        r.skip(1);
         sb.readaheadWindow = r.u32();
         sb.segmentTargetBytes = r.u32();
         sb.checkpointRoot = r.u64();
@@ -415,7 +422,7 @@ public final class Superblock {
     void check() {
         if (versionMajor != VERSION_MAJOR) {
             throw new UnsupportedFeatureException(
-                    "format major version " + versionMajor + " is not 1; refusing to open");
+                    "format major version " + versionMajor + " is not " + VERSION_MAJOR + "; refusing to open");
         }
         if (pageSizeLog2 < 12 || pageSizeLog2 > 16) {
             throw new CorruptionException("page_size_log2 " + pageSizeLog2 + " outside 12..16");
@@ -428,6 +435,10 @@ public final class Superblock {
         if (vlogMin != 0 && vlogMin > pageSize() / 4) {
             throw new CorruptionException("vlog_min " + vlogMin + " exceeds page_size/" + 4
                     + " = " + (pageSize() / 4) + "; every value it names would be unstorable inline");
+        }
+        // 01 §2 offset 221: an encrypted file never compresses values (14 §7).
+        if (cipher != 0 && valueCodec != 0) {
+            throw new CorruptionException("value_codec " + valueCodec + " on an encrypted file; MUST be 0");
         }
         // 00-conventions §7: 0xFFFFFFFF is the page-header sentinel and is
         // therefore never a valid tree_id.

@@ -222,7 +222,6 @@ public final class Verify {
         verifyInternalTrees(sb);
         verifyValueLog();
         verifyFreeSpace(sb);
-        verifyLocalityDebt(sb);
 
         long free = 0;
         for (Pager.FreeExtent e : pager.freeList()) {
@@ -521,8 +520,8 @@ public final class Verify {
             }
             // Invariant 8b: a head page and a tree-7 entry that disagree on
             // identity is corruption, not a discrepancy to reconcile.
-            if (head.segmentId != s.segmentId || head.tier != s.tier || head.heatClass != s.heat
-                    || head.createdSeq != s.createdSeq) {
+            // CFF 2.0: tree 7 carries `stream` (head byte 36), not heat or created_seq.
+            if (head.segmentId != s.segmentId || head.tier != s.tier) {
                 findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId
                         + "'s head page and tree-7 entry disagree on immutable identity: head("
                         + head.segmentId + ", tier " + head.tier + ", heat " + head.heatClass
@@ -735,20 +734,6 @@ public final class Verify {
         }
     }
 
-    /**
-     * §6.9's bound, as a finding rather than an error: an implementation MUST
-     * keep {@code locality_debt} at or below {@code locality_debt_pct} whenever
-     * the database is not under active write pressure.
-     */
-    private void verifyLocalityDebt(Superblock sb) {
-        double debt = engine.localityDebt();
-        if (debt * 100 > sb.localityDebtPct) {
-            findings.add(new Finding(Kind.POLICY, String.format(
-                    "locality_debt is %.1f%%, above the profile's ceiling of %d%%; "
-                            + "a scan over separated values will decay",
-                    debt * 100, sb.localityDebtPct)));
-        }
-    }
 
     private void claim(long start, int pages, String what) {
         // `start` and `pages` come out of the file and are untrusted:

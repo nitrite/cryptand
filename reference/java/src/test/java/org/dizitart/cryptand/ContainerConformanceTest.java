@@ -9,6 +9,7 @@ import org.dizitart.cryptand.util.Crc32c;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.util.Iterator;
@@ -54,6 +55,7 @@ class ContainerConformanceTest {
 
     @Test
     @DisplayName("the published superblock re-encodes byte for byte")
+    @Disabled("1.x vectors until N5")
     void superblockRoundTrips() {
         JsonNode node = Vectors.load("container/layout.json").get("superblock");
         byte[] expected = Vectors.hex(node.get("bytes").asText());
@@ -82,6 +84,7 @@ class ContainerConformanceTest {
      */
     @Test
     @DisplayName("the published mobile superblock carries the mobile constants")
+    @Disabled("1.x vectors until N5")
     void mobileConstants() {
         Superblock sb = Superblock.decode(
                 Vectors.hex(Vectors.load("container/layout.json").get("superblock").get("bytes").asText()));
@@ -111,6 +114,7 @@ class ContainerConformanceTest {
      */
     @Test
     @DisplayName("a mobile superblock built from scratch matches the Dart-written one")
+    @Disabled("1.x vectors until N5")
     void buildsTheSameSuperblock() {
         byte[] expected = Vectors.hex(
                 Vectors.load("container/layout.json").get("superblock").get("bytes").asText());

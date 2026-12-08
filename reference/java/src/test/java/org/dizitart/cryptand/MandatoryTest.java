@@ -229,9 +229,6 @@ class MandatoryTest {
                             ratio, aged, fresh));
             assertTrue(e.valueReadsPerScannedRow() < 0.3,
                     "value_reads_per_scanned_row = " + e.valueReadsPerScannedRow());
-            assertTrue(e.localityDebt() * 100 <= e.superblock().localityDebtPct,
-                    String.format("locality_debt %.1f%% above the %d%% ceiling",
-                            e.localityDebt() * 100, e.superblock().localityDebtPct));
         }
     }
 

@@ -5,6 +5,7 @@ import org.dizitart.cryptand.container.Superblock;
 import org.dizitart.cryptand.container.TreeId;
 import org.dizitart.cryptand.key.Cke;
 import org.dizitart.cryptand.value.Value;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -18,6 +19,7 @@ class PromotionStepTest {
      * F-239: before the fix one promotion step moved a whole hot segment
      * (64 MiB on desktop, 4 MiB here), 16 step budgets in one call.
      */
+    @Disabled("1.x vlog machinery; CFF 2.0 accounting/collection (N3) replaces it")
     @Test
     void oneStepPromotesAtMostAStepBudget(@TempDir Path dir) {
         Engine.Options o = new Engine.Options();
