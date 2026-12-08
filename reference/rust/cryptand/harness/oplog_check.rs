@@ -198,7 +198,7 @@ impl Run {
                     "sync" => Durability::Sync,
                     _ => Durability::Full,
                 };
-                self.e.flush().map_err(|e| format!("flush: {e}"))?;
+                // 10 §2: the engine forces step D for sync/full only.
                 self.e.commit(d).map_err(|e| format!("commit: {e}"))?;
             }
             "checkpoint" => {
@@ -251,7 +251,6 @@ impl Run {
                 if !self.snaps.is_empty() {
                     return Err(INVALID.into());
                 }
-                self.e.flush().map_err(|e| format!("reopen flush: {e}"))?;
                 self.e.commit(Durability::Sync).map_err(|e| format!("reopen commit: {e}"))?;
                 self.e.close(true).map_err(|e| format!("close: {e}"))?;
                 let key = self.encrypted.then_some(&KEY[..]);

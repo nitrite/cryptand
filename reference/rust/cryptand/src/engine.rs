@@ -3061,9 +3061,7 @@ impl Engine {
     /// place concurrent compactions serialize, and it is microseconds.
     pub fn finish_compaction(&mut self, mut job: CompactionJob) -> Result<()> {
         self.arm()?;
-        if !self.committing {
-            self.publish_due = true;
-        }
+        // CFF 2.0: the maintenance loop publishes each job itself (10 §6.2).
         if let Err(e) = self.rotate_output(&mut job) {
             self.abandon_compaction(job);
             return Err(e);

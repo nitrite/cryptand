@@ -259,9 +259,7 @@ impl Store {
                 }
                 shared.visible_seq.store(e.visible_seq, Ordering::SeqCst);
                 shared.commits.fetch_add(1, Ordering::SeqCst);
-                // Compaction runs here, concurrently with writes and never
-                // behind the write path.
-                let _ = e.maybe_compact(None);
+                // The commit above ran the maintenance loop (10 §6.2).
                 drop(e);
                 shared.woken.notify_all();
             }

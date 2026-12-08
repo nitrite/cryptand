@@ -165,11 +165,10 @@ impl Transaction {
                 },
             }
         }
-        engine.flush()?;
+        // CFF 2.0 (10 §2, §6.2): the commit forces step D only in sync/full,
+        // and runs the maintenance loop itself.
         let id = engine.commit(durability)?;
         engine.release(&self.snapshot);
-        // F-080: as `Database::commit` -- one bounded compaction step.
-        let _ = engine.maybe_compact(None);
         self.committed = true;
         // After the writes, not before: this transaction's own writes have to
         // be recorded for any *other* live transaction to conflict against.
