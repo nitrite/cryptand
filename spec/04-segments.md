@@ -230,8 +230,22 @@ There is no insertion path into a segment, and therefore no split algorithm, no
 rebalancing, and no in-place page update anywhere in the format. Every write to
 the device is sequential.
 
-A writer MAY leave leaves partially full. A reader MUST accept any fill factor
-from one cell upward.
+**Packing is normative in CFF 2.0** (greedy fill), because segment sizes in
+pages drive the compaction pick (§5.4) and so the trace vectors:
+
+- A leaf takes the next cell of the stream if the page, with `prefix`
+  recomputed as the longest common prefix of the internal keys of all its cells
+  including the new one, still fits its payload; otherwise the leaf is emitted
+  and the cell starts the next leaf. Internal pages are filled the same way,
+  level by level, from their children in order.
+- A separator is the shortest prefix of the right child's least internal key
+  that is greater than the left child's greatest internal key (the SHOULD of
+  §2.2 is a MUST in a segment).
+- The filter and segment header pages follow from the entries (§2.1, §2.4), so
+  a segment's `pages` is a function of its entry stream alone.
+
+A reader MUST still accept any fill factor from one cell upward (CFF 1.x files,
+and copy-on-write trees, whose packing is not normative).
 
 ### 2.4 Filter
 

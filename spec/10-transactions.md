@@ -411,7 +411,16 @@ every implementation counts the same:
 - **Credit** is not persisted. It is 0 when a database is created or opened,
   and `maint_pace × logical bytes` of each batch is added after step G, before
   `maintain()` runs. `spent_this_commit` is 0 at each entry to `maintain()`.
-- **`overshoot()`** is true when `x > 0` in §6 for any row of the table.
+- **The collection trigger reads only tree 7**: `V` = Σ `bytes` and `V_live`
+  = Σ `live_bytes` over every value-log segment tree 7 holds. Both follow from
+  the records written, so the trigger is the same in every implementation;
+  `used` (pages) is not, because copy-on-write tree packing is not normative.
+- **`overshoot()`** is true when `x > 0` in §6 for the L0, runs or memtable
+  row, or when `V > (space_budget_pct − 10)/100 × max(V_live, 4 ×
+  vlog_segment_bytes)`. The page-based space row still sets the write delay
+  and its hard MUST still holds (04 §6.7), but it does not enter the schedule:
+  a writer that waits at the hard bound is outside trace determinism, and a
+  conformance vector MUST NOT reach it.
 
 Host hints (`12-profiles.md` §5) may defer non-urgent steps (credit carries
 over); a run with hints is not trace-deterministic, and conformance traces
@@ -431,7 +440,7 @@ maintain():
       publish(flush()) ; continue                  -- §2 step D, ids from next_segment_id
     if running is empty:
       if (set = pick_compaction_set()) ≠ []:       running = set         -- 04 §5.4
-      elif used > (space_budget_pct − 10)/100 × max(L, space_floor):
+      elif V > (space_budget_pct − 10)/100 × max(V_live, 4 × vlog_segment_bytes):
         v = pick_victim()                                              -- 04 §6.8
         if v is none: break
         if v.live_bytes == 0: free(v); continue
