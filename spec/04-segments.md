@@ -935,7 +935,7 @@ value = CVE { "bytes":       U64,   -- durable contiguous watermark (§6.2)
               "start_page":  U64,
               "pages":       U32,
               "live_bytes":  U64,   -- stored bytes of live records
-              "live_raw":    U64,   -- their uncompressed key + value bytes
+              "live_raw":    U64,   -- Σ len(CKE key) + raw value length
               "live_records":U64 }
 ```
 
@@ -944,7 +944,12 @@ supersedes or deletes a key (put, delete, a range delete's covered keys, a GC
 move) MUST look up the key's current entry *before* applying, and if that entry
 is a `VLOG` pointer, subtract the old record from its segment's `live_*`
 counters in the same commit. A new record adds itself to its segment's counters
-in the commit that publishes it. Compaction never changes the counters, with one
+in the commit that publishes it. A record's `live_bytes` share is its pointer's
+`len` (§6.4); its `live_raw` share is `len(CKE key)` plus its raw value length,
+which for a compressed record is the `uvar raw_len` at the start of its value:
+an overwrite reads those first bytes of the old record (usually a cached page)
+rather than widening the pointer (human decision 12-08). Compaction never
+changes the counters, with one
 exception: an expired entry (§9) that compaction drops while it is still the
 newest version of its key is subtracted then, because no write superseded it.
 
