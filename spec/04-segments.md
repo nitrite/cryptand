@@ -750,8 +750,14 @@ job(inputs → target):
   if target == last: add every last-level segment whose user-key range
     overlaps the inputs' span, widened by their range deletes' ends, until
     stable (§3.1.1); then the undersized neighbours (§3.1)
-  outputs: split at user-key boundaries every segment_target_bytes,
-    assigned to the target level's group (§3.1) in key order
+  outputs: before adding an entry whose user key differs from the previous
+    entry's, close the current output if its finished leaf pages ×
+    page_size ≥ segment_target_bytes (the open leaf, internal, filter and
+    header pages are not counted)
+  group (tiered target): the lowest-numbered group of the target level that
+    holds no run; if every group holds one, group 0, and every group-0
+    segment whose user-key range overlaps the inputs' span is added to the
+    inputs (repeat until stable). All outputs of one job go to that group
 
 after a compaction into the last level:               -- levels by size (F-233)
   if bytes(last level) > l0_trigger × segment_target_bytes × fanout^last
@@ -948,7 +954,9 @@ in the commit that publishes it. A record's `live_bytes` share is its pointer's
 `len` (§6.4); its `live_raw` share is `len(CKE key)` plus its raw value length,
 which for a compressed record is the `uvar raw_len` at the start of its value:
 an overwrite reads those first bytes of the old record (usually a cached page)
-rather than widening the pointer (human decision 12-08). Compaction never
+rather than widening the pointer (human decision 12-08). `live_key_bytes`
+counts, per live index entry, `len(CKE key)` plus its inline value length (0
+for a `VLOG` pointer or a tombstone), the same unit. Compaction never
 changes the counters, with one
 exception: an expired entry (§9) that compaction drops while it is still the
 newest version of its key is subtracted then, because no write superseded it.
@@ -1030,7 +1038,13 @@ record, and the counters move (§6.7). A GC move therefore never
 shadows a newer write, whatever ran between scan and move.
 
 **Freeing.** The victim's extent is freed (`01-container.md` §6) in the commit
-after its last move step — the job's publish in `10-transactions.md` §6.2 — and becomes allocatable only once no live snapshot
+after its last move step — the job's publish in `10-transactions.md` §6.2.
+That commit MUST force the step-D flush (`10-transactions.md` §2) before it
+frees the victim, so the moved pointers and the free are published in one
+superblock: freeing while the new pointers live only in the memtable would
+leave a crash pointing into a free, reusable extent. The forced flush is an
+ordinary flush (segment ids from `next_segment_id`) and adds no credit. The
+victim becomes allocatable only once no live snapshot
 predates that commit (`min_retained_commit`). A snapshot reading an old version
 through an old pointer keeps working until then.
 

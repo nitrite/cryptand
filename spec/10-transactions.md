@@ -111,7 +111,10 @@ these two profile constants are not independent: the one that gives is this one.
 The consequence for durability is stated where it belongs, in §7 and §8: a value
 of at most `inline_max` bytes lives nowhere but the memtable until step D runs, so a mode
 that acknowledges only after the write is on the device MUST force the flush
-rather than wait for the budget. `none` and `os` acknowledge in the writer,
+rather than wait for the budget: a commit in `sync` or `full` mode, and a
+checkpoint, run step D whatever the memtable holds; `none` and `os` never force
+it. A forced flush is an ordinary flush (ids from `next_segment_id`); it adds
+no credit beyond the batch's own and `maintain()` runs after step G as usual. `none` and `os` acknowledge in the writer,
 before the committer has run at all, and §7's table says what that means.
 
 **Step B flushes; it does not seal.** An earlier draft called it "seal/flush",
@@ -471,8 +474,15 @@ bounded by the space budget, not by throughput. Tie-breaks are 04 §5.4's and
 §6.8's; nothing in the loop reads a clock, and the thread count of the host
 does not appear in it (`compaction_jobs` is a superblock field).
 
-`compact()` (`13-operations.md` §5) runs the loop with unlimited credit until
-no job is due and no segment has `live_bytes < bytes`.
+`compact()` and `collect()` (`13-operations.md` §5) are not the loop. Both
+first seal every open value-log segment (`sealed_seq = next_seq`). `compact()`
+then runs one compaction job with every segment as input and the last level
+as target (04 §5.4 `job`, ids reserved as for a set), and then collects as
+`collect()` does. `collect()` runs collection jobs one at a time with
+unlimited credit, ignoring the trigger, picking victims by 04 §6.8 among
+sealed segments with `live_bytes < bytes`, until there is none. Each job's
+publish forces the step-D flush (04 §6.8), which is the only way either
+touches the LSM beyond `compact()`'s merge. Neither runs `maintain()`.
 
 ## 7. Durability modes
 
@@ -585,8 +595,9 @@ Events are delivered after durability, never before.
 
 ```
 1. finish or abort in-flight transactions
-2. seal open value-log segments
-3. flush memtables (policy; default: yes)
+2. seal open value-log segments (`sealed_seq = next_seq`)
+3. flush memtables (policy; default: yes): one step-D flush, outside
+   `maintain()`, adding no credit
 4. write a final superblock
 5. release the writer lock; delete the lock sidecar **only if no reader slot in
    it is live** (`13-operations.md` §8) — a reader process still holding a slot
