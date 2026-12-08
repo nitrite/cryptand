@@ -78,7 +78,8 @@ Exactly 4096 bytes, regardless of `page_size`, at offset `0` (slot A) and offset
 | 219 | 1 | `filter_bits_upper` | filter bits/key at L0 and tiered levels |
 | 220 | 1 | `filter_bits_last` | filter bits/key at the last level |
 | 221 | 1 | `value_codec` | codec for value-log records: 0 none, 1 LZ4, 2 Zstd; MUST be 0 when `cipher ≠ 0` (`04-segments.md` §6.2) |
-| 222 | 2 | reserved | |
+| 222 | 1 | `compaction_jobs` | most compaction jobs picked and run together, 1…16 (`04-segments.md` §5.1, §5.4) |
+| 223 | 1 | reserved | |
 | 224 | 4 | `readahead_window` | minimum cursor value-readahead window (`04` §8.1) |
 | 228 | 4 | `segment_target_bytes` | target size of a compaction output segment |
 | 232 | 8 | `checkpoint_root` | tree 8 — named checkpoints (`13-operations.md` §1) |

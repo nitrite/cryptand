@@ -39,6 +39,7 @@ converted to the other by ordinary compaction.
 | filter bits, upper / last | 12 / 10 | 14 / 10 | 16 / 10 | 16 / 10 |
 | **`space_budget_pct`** | 150 | 150 | 150 | 150 |
 | **`maint_pace`** | 4 | 4 | 4 | 4 |
+| **`compaction_jobs`** | 1 | 2 | 4 | 8 |
 | **`readahead_window`** | 128 | 256 | 256 | 1024 |
 | **`compaction_step_bytes`** | 256 KiB | 1 MiB | 8 MiB | 32 MiB |
 | **`max_foreground_stall_ms`** | **8** | 8 | 25 | 100 |
@@ -71,7 +72,7 @@ review; the format allows any value up to `page_size / 4`.
 
 The rest follows from memory and thermals:
 
-- **One memtable shard.** An embedded database on a
+- **One memtable shard, one compaction job.** An embedded database on a
   phone usually shares its execution context with the UI, and on a runtime with
   no shared-memory threads there is nothing to shard *across* — sharding would
   cost memory and buy nothing. (Flutter is the worked example; the constant is
@@ -91,14 +92,14 @@ The rest follows from memory and thermals:
 
 ### 2.2 `tablet` — the same shape, with room
 
-Larger datasets and a bigger battery, so a middle setting: two shards, Zstd at
-the last level. Still
+Larger datasets and a bigger battery, so a middle setting: two shards, two
+compaction jobs, Zstd at the last level. Still
 frame-budget-aware, because tablets run the same Flutter UI.
 
 ### 2.3 `desktop` — the balanced default
 
-The profile the rest of this specification quotes. Eight memtable shards,
-continuous paced maintenance, 8 KiB pages.
+The profile the rest of this specification quotes. Eight memtable shards, up to
+four compaction jobs at once, continuous paced maintenance, 8 KiB pages.
 
 ### 2.4 `server` — throughput
 

@@ -659,10 +659,13 @@ concurrently. Segments are immutable, outputs are new extents, and the only
 shared mutable state is the manifest tree, whose edit is a short critical
 section at publish time (`10-transactions.md` §5).
 
-CFF 2.0: the maintenance loop (`10-transactions.md` §6.2) runs **one job at a
-time**, so the manifest is the same in every implementation. An implementation
-MAY parallelize *within* a job (reading inputs, building output pages) and MUST
-NOT serialize compaction behind the write path.
+CFF 2.0: up to `compaction_jobs` (superblock) compaction jobs run at once, and
+the result MUST NOT depend on which finishes first. The set is picked together
+by a fixed rule (§5.4), each job's segment ids are reserved at pick time, and
+the jobs publish in pick order (`10-transactions.md` §6.2). Jobs MAY run on
+separate threads, and an implementation MAY also parallelize within a job; the
+manifest after each publish is the same in every implementation. Compaction
+MUST NOT be serialized behind the write path.
 
 ### 5.2 Compaction must be interruptible — the mobile requirement
 
@@ -742,8 +745,33 @@ after a compaction into the last level:               -- levels by size (F-233)
     level_count += 1 ; the old last level becomes a one-group tiered level
 ```
 
+**The parallel set.** Two jobs conflict when their level sets (input levels ∪
+target level) intersect. The set is picked at one point of the loop, on one
+manifest:
+
+```
+pick_compaction_set():
+  set = [] ; claimed = {}                            -- levels in use
+  while |set| < compaction_jobs:
+    j = pick_compaction() over the manifest with every level in claimed
+        treated as not due and not available as a target
+    if j is none: break
+    j.ids = reserve(ceil(bytes(j.inputs) / segment_target_bytes) + |j.inputs| + 1)
+                                                     -- from next_segment_id, in order
+    set.append(j) ; claimed ∪= levels(j)
+  return set
+```
+
+A job uses its reserved ids in order for its outputs; unused ids are skipped,
+never reused, so `next_segment_id` and every id are the same in every
+implementation. Levels by size (above) is applied when the job that compacted
+into the last level publishes; since that job claimed the last level, no other
+job in the set can see the change. A job in the set picked against a level
+another job targets is impossible by the conflict rule, so the publish order is
+the only order that matters.
+
 Removal of drop conditions, range-delete handling and tombstone rules are §5's,
-unchanged. A job runs in steps of at most `compaction_step_bytes` (§5.2) and is
+unchanged. Each job runs in steps of at most `compaction_step_bytes` (§5.2) and is
 scheduled only by the maintenance loop (`10-transactions.md` §6.2).
 
 ## 6. The value log

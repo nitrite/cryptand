@@ -386,32 +386,46 @@ run without them.
 
 ### 6.2 The maintenance loop — normative
 
-One loop, one job at a time, run by the committer after step G of §2 (Java's
-background thread, Dart's isolate and Rust's caller thread all run *this*
-loop; an implementation MAY execute a step's I/O elsewhere but MUST publish
-steps in the loop's order):
+One loop, run by the committer after step G of §2. Java's background threads,
+Dart's isolates and Rust's caller thread all run *this* loop. The loop is the
+**logical schedule**: an implementation MAY execute a job's I/O on other
+threads ahead of it, but MUST publish each job at the point the loop says.
 
 ```
 maintain():
   while credit > 0 or (overshoot() and spent_this_commit < compaction_step_bytes):
-    if job is none:
-      if memtable over its budget:            job = flush()            -- §2 step D
-      elif (j = pick_compaction()) is some:   job = j                  -- 04 §5.4
+    if memtable over its budget:                   -- ahead of any running set:
+      publish(flush()) ; continue                  -- §2 step D, ids from next_segment_id
+    if running is empty:
+      if (set = pick_compaction_set()) ≠ []:       running = set         -- 04 §5.4
       elif used > (space_budget_pct − 10)/100 × max(L, space_floor):
-        v = pick_victim()                                            -- 04 §6.8
+        v = pick_victim()                                              -- 04 §6.8
         if v is none: break
         if v.live_bytes == 0: free(v); continue
-        job = collection(v)
+        running = [collection(v)]
       else: break
-    n = job.step(compaction_step_bytes)       -- bytes read + written by the step
-    credit −= n ; spent_this_commit += n
-    if job.done: publish(job) ; job = none    -- an ordinary commit (§5)
+    for job in running, in pick order:             -- one step each, round robin
+      n = job.step(compaction_step_bytes)          -- bytes read + written
+      credit −= n ; spent_this_commit += n
+    while running ≠ [] and running[0].done:
+      publish(running[0]) ; running.pop_front()    -- ordinary commit (§5), pick order
 ```
 
-Priority is fixed: flush, then compaction, then collection. A collection job
-is not interrupted by compaction becoming due: it finishes its victim first
-(at most `vlog_segment_bytes` read and written), so the two never interleave
-outputs. Tie-breaks are §5.4's and §6.8's; nothing in the loop reads a clock.
+A job's step sizes depend only on its inputs, so the iteration at which each
+job is done is fixed; a thread that finishes its job early holds the result
+until the loop reaches it, and a job that finishes late makes the loop wait.
+Jobs publish strictly in pick order: one done ahead of an earlier one waits
+behind it.
+
+Priority is fixed: flush, then compaction, then collection. A flush runs
+whenever the memtable is over budget, even while a set is running: it only adds
+L0 segments, and a running job's inputs were fixed when it was picked, so it
+cannot change any job's result, and a long last-level job never holds writers
+behind a full memtable. A new set is picked only when the running one has fully
+published, so compaction and collection never interleave outputs. Collection runs one job at a time: it is
+bounded by the space budget, not by throughput. Tie-breaks are 04 §5.4's and
+§6.8's; nothing in the loop reads a clock, and the thread count of the host
+does not appear in it (`compaction_jobs` is a superblock field).
 
 `compact()` (`13-operations.md` §5) runs the loop with unlimited credit until
 no job is due and no segment has `live_bytes < bytes`.
