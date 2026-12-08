@@ -9,6 +9,7 @@ names cited there; "not read" means nobody has checked that cell in code yet.
 | write path / threads | `put` on caller; compaction work runs inline from `maybe_compact` (paced with puts) | writer + `cryptand-committer` thread (`awaitVisible`) + background `cryptand-compactor`; `writeGate` parks writers for some walks | async API (M9.2); writer isolate does compaction steps inline; value-log scans may run in a read-only isolate (`DatabaseFile._scanIn`, M9.3) | F-213, F-240, M9 |
 | flush | memtable flush on barrier/commit | committer thread | flush also drives one move/promotion step | F-237, F-239 |
 | compaction pick | levels by size, desktop fanout 4, F-189 last-level hold (`pick_compaction`) | same policy (`Engine`) | same policy (`_pickCompaction`, `_levelCache`) | F-231, F-233 |
+| inline compaction WA (measured, N0) | steady 6.45 at 4 GB | 6.46 | 10.32: cause not found yet | RESULTS §10 |
 | compaction step bound | `compaction_step_bytes`, promoted value bytes counted | background compactor, no step cap on caller (unmeasured, F-235) | `bytesMerged` + `DeadTally.moved` | F-235 |
 | vlog tiers | hot + cold tier, promotion after last-level compaction | same | same | F-237 |
 | promotion | resumable `MoveJob`/`move_step`, one segment per `maybe_compact` | `promoteHot` per `maintain`, skipped under live snapshot | `_promoteStep` from flush and paced put; waits for a commit when its scan is offloaded; yields to a queued space pass | F-237, F-239, F-249 |
