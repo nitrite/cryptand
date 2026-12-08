@@ -176,7 +176,7 @@ project (`research/nitrite-survey.md` §6.3).
 | `page_size` | 4096, 8192, 16384, 32768, or 65536 | fixed at creation, in the superblock |
 | key length (encoded) | `page_size / 4`, and at most 4 KiB | keys above this MUST be rejected. The limit is page-relative because a key must fit in a leaf *with room for peers*; a flat 4 KiB limit is unsatisfiable at `page_size = 4096` |
 | inline value length | `page_size / 4` | above this a value goes to the value log, an overflow chain, or a blob |
-| `vlog_min` | MUST be ≤ `page_size / 4` | otherwise the writer's own inline threshold names values that cannot be stored inline. A writer MUST reject a `vlog_min` above the cap; a reader MUST treat a file whose superblock violates it as corrupt |
+| `inline_max` | MUST be ≤ `page_size / 4` | otherwise the writer's own inline threshold names values that cannot be stored inline. A writer MUST reject an `inline_max` above the cap; a reader MUST treat a file whose superblock violates it as corrupt |
 | vector dimension | `65535 / sizeof(dtype)` | `stride` is a `u16` (`09-vector.md` §2) |
 | document nesting depth | 100 | a decoder MUST enforce this and MUST NOT recurse unboundedly |
 | document field count | 65535 | |

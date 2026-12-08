@@ -10,20 +10,19 @@ in `12-profiles.md`; the defaults quoted are the `desktop` profile's.
               ▼                 ▼                  ▼
           memtable 0        memtable 1   …    memtable S-1
               │                                    │
-              │ keys + 16-byte pointers            │ values ≥ vlog_min
-              ▼ flush: bulk-build a segment        ▼
-   L0   [seg][seg][seg][seg]   overlapping     ┌───────────────────────┐
-   ─────────────────────────────────────       │  HOT value log        │
-   L1   [seg]…[seg]  TIERED, range-partitioned │  churns; most records │
-   L2   [seg]…[seg]  TIERED                    │  die here             │
-   …                                           └──────────┬────────────┘
-   Lmax [seg][seg][seg]  LEVELLED, DISJOINT                │ promotion, in key
-        └── last-level compaction promotes surviving ──────┘ order, during
-            values into the cold log, IN KEY ORDER           compaction
-                          ┌──────────────────────────────┐
-                          │  COLD value log — key-clustered by construction,
-                          │  high liveness, rarely collected             │
-                          └──────────────────────────────┘
+              │ keys + 16-byte pointers            │ values > inline_max,
+              ▼ flush: bulk-build a segment        ▼ compressed, appended once
+   L0   [seg][seg][seg][seg]   overlapping     ┌──────────────────────────┐
+   L1   [seg]…[seg]  TIERED, range-partitioned │ value log, WRITE stream  │
+   L2   [seg]…[seg]  TIERED                    │ (commit order)           │
+   …                                           └────────────┬─────────────┘
+   Lmax [seg][seg][seg]  LEVELLED, DISJOINT                 │ collection: live
+                                                            ▼ records, key order
+                                               ┌──────────────────────────┐
+                                               │ value log, SURVIVOR      │
+                                               │ stream (key-sorted runs) │
+                                               └──────────────────────────┘
+   file ≤ space_budget × live logical bytes, held by collection (§6.7)
 ```
 
 Four decisions carry the design, and each is stated where it is specified:
@@ -34,11 +33,9 @@ Four decisions carry the design, and each is stated where it is specified:
 3. **Lazy levelling with range-partitioned tiers** (§3). Tiered upper levels
    for cheap writes; a disjoint levelled last level for cheap scans; partitioned
    tiers so the read tail stays bounded.
-4. **A two-tier value log with clustered promotion** (§6.5). Surviving values
-   are promoted into the cold log *during last-level compaction, which already
-   runs in key order* — so the cold log is key-clustered **by construction, at no
-   extra cost**. Scan locality is a structural property here, not a background
-   chore that an implementation might skip.
+4. **One value log, two streams, one collector** (§6). New writes and GC
+   survivors append to separate streams; a single deterministic collection job
+   holds the whole file under `space_budget` × live bytes (CFF 2.0).
 
 ---
 
@@ -662,8 +659,10 @@ concurrently. Segments are immutable, outputs are new extents, and the only
 shared mutable state is the manifest tree, whose edit is a short critical
 section at publish time (`10-transactions.md` §5).
 
-An implementation SHOULD run `compaction_threads` jobs (profile-dependent) and
-MUST NOT serialize compaction behind the write path.
+CFF 2.0: the maintenance loop (`10-transactions.md` §6.2) runs **one job at a
+time**, so the manifest is the same in every implementation. An implementation
+MAY parallelize *within* a job (reading inputs, building output pages) and MUST
+NOT serialize compaction behind the write path.
 
 ### 5.2 Compaction must be interruptible — the mobile requirement
 
@@ -688,11 +687,10 @@ see it.
 
 ### 5.3 Compaction pacing
 
-An implementation MUST rate-limit compaction I/O to `compaction_bytes_per_sec`,
-derived from the observed foreground write rate (a common rule: 2–4× the
-trailing foreground rate, clamped by the profile). Unpaced compaction is the
-main cause of write-latency spikes in LSM engines, and it is the difference
-between a p99 that tracks p50 and one that does not.
+Compaction and collection are paced by byte credit, not by time
+(`10-transactions.md` §6.1): unpaced background I/O is the main cause of
+write-latency spikes in LSM engines, and pacing by bytes keeps the schedule
+deterministic.
 
 On `mobile` and `tablet`, an implementation SHOULD additionally accept a host
 hint (`idle`, `charging`, `thermal_pressure`) and defer non-urgent compaction
@@ -700,194 +698,151 @@ accordingly. Compaction is the single largest discretionary consumer of battery
 and thermal headroom in an embedded database; running it while the screen is on
 and the device is warm is the wrong choice, and only the host knows.
 
+### 5.4 The compaction pick — normative (CFF 2.0)
+
+CFF 1.x left the picker to the implementation (`11-conformance.md` §1.3); the
+three implementations then diverged (`reference/DIVERGENCE.md`). It is now
+normative, so the same inputs give the same manifest in every implementation
+(`11-conformance.md`, trace vectors). Sizes are `pages × page_size` from the
+manifest; every comparison is on integers.
+
+```
+pick_compaction():
+  last = level_count − 1
+  best = none                                        -- (num, den, level)
+  for level in 0 … last − 1:
+    refs = segments at level, in manifest order
+    if level == 0:
+      if |refs| < l0_trigger: continue
+      (num, den) = (|refs|, l0_trigger)
+    else:
+      if |groups used at level| < overlap_bound: continue    -- §3.1: due
+      (num, den) = (1, 1)
+    if best is none or num × best.den > best.num × den
+       or (num × best.den == best.num × den and level > best.level):
+      best = (num, den, level)
+  if best is none: return none
+  level = best.level ; refs = segments at level
+  if level == 0: return job(refs → 1 if last ≥ 1 else 0)
+  here  = bytes(refs) ; below = bytes(segments at level + 1)
+  if |groups used at level| ≤ 1 or here × fanout ≥ below:
+    return job(refs → level + 1)                    -- moves down
+  return job(refs → level)                          -- one run, in place (F-189)
+
+job(inputs → target):
+  if target == last: add every last-level segment whose user-key range
+    overlaps the inputs' span, widened by their range deletes' ends, until
+    stable (§3.1.1); then the undersized neighbours (§3.1)
+  outputs: split at user-key boundaries every segment_target_bytes,
+    assigned to the target level's group (§3.1) in key order
+
+after a compaction into the last level:               -- levels by size (F-233)
+  if bytes(last level) > l0_trigger × segment_target_bytes × fanout^last
+     and level_count < 16:
+    level_count += 1 ; the old last level becomes a one-group tiered level
+```
+
+Removal of drop conditions, range-delete handling and tombstone rules are §5's,
+unchanged. A job runs in steps of at most `compaction_step_bytes` (§5.2) and is
+scheduled only by the maintenance loop (`10-transactions.md` §6.2).
+
 ## 6. The value log
 
 ### 6.1 Why, and the shape
 
 Compaction rewrites every byte it merges, several times over a record's life.
-If values are merged with keys, a 500-byte document pays that; if only the key
-and a 16-byte pointer are merged, it does not.
+If values are merged with keys, a 1000-byte document pays that every time; if
+only the key and a 16-byte pointer are merged, it does not. CFF 2.0 therefore
+separates **every value longer than `inline_max`** (§6.5), and the value log is
+the only place such a value is ever written, once on write and again only if
+garbage collection (§6.8) moves it.
 
-The classic cost of that trade is **scan locality**: values adjacent in key
-order end up scattered on disk, and a full scan degrades as data ages. The value
-log here is built in **two tiers** specifically to eliminate that:
+There is **one value log with two append streams**:
 
-| tier | written by | ordered by | liveness | collected |
-|---|---|---|---|---|
-| **HOT** | the write path | insertion | low — most records die or are promoted | often, by liveness |
-| **COLD** | last-level compaction (promotion), bulk writers, and cold GC | **key** | high | rarely |
+| stream | written by | order within a segment |
+|---|---|---|
+| `0` WRITE | the write path (`10-transactions.md` §2) | commit order |
+| `1` SURVIVOR | garbage collection (§6.8) | `(tree_id, CKE(key))`, per collection job |
 
-**Promotion happens during last-level compaction, which already walks keys in
-sorted order.** Appending each surviving value to the cold log as it passes
-therefore produces a key-clustered cold log *by construction* — the ordering is
-free, because the sort had to happen anyway.
+Records that survive a collection are, by construction, the long-lived ones;
+writing them apart from fresh writes keeps short-lived and long-lived data out
+of each other's segments (which is what lowers collection cost under skew) and
+gives a scan key-ordered runs to read. There are no tiers, no promotion, no heat
+classes and no locality bound: CFF 1.x's §6.3, §6.6 and §6.9 are removed. Scan
+locality is a consequence of collection, not a separate MUST (F-235..F-251 are
+the history of what that MUST cost).
 
-Since the last level holds the large majority of the data, the large majority of
-scanned bytes are key-clustered, and a scan's value reads are sequential.
+The value log is collected to keep **the whole file** within `space_budget`
+× live logical bytes (§6.7), continuously, by one deterministic job type (§6.8)
+scheduled by the maintenance loop (`10-transactions.md` §6.2).
 
 ### 6.2 Value-log segments
 
 A value-log segment is a page-aligned extent, head page type `VLOG_SEGMENT`
-(7), `flags.EXTENT_HEAD` set.
-
-**The head page is written once, when the extent is allocated, and is never
-rewritten.** It therefore holds only the segment's *immutable identity*:
+(7), `flags.EXTENT_HEAD` set. **The head page is written once, when the extent
+is allocated, and is never rewritten.** It holds only the segment's immutable
+identity:
 
 | off | size | field |
 |---|---|---|
 | 0 | 8 | `magic` = `43 52 59 5F 56 4C 47 1A` (`"CRY_VLG"` + `0x1A`) |
-| 8 | 8 | `segment_id` — a **separate id space** from tree segments (`00-conventions.md` §7) |
+| 8 | 8 | `segment_id` — a separate id space from tree segments (`00-conventions.md` §7) |
 | 16 | 8 | `created_seq` |
-| 24 | 8 | `capacity` — bytes of record space in this extent, i.e. `extent_pages × page_size − data_offset` |
+| 24 | 8 | `capacity` — bytes of record space, `extent_pages × page_size − data_offset` |
 | 32 | 4 | `data_offset` — bytes from the extent start to the first record |
-| 36 | 1 | `tier` — 0 HOT, 1 COLD |
-| 37 | 1 | `heat_class` — §6.6, HOT tier only |
-| 38 | 1 | `codec` |
-| 39 | 1 | `encrypted` — 0 or 1; per segment, like `flags.ENCRYPTED` is per page |
-| 40 | 8 | `nonce_base` — the segment's allocated nonce counter value, 0 if not encrypted (`14-security.md` §4.2) |
+| 36 | 1 | `stream` — 0 WRITE, 1 SURVIVOR |
+| 37 | 1 | reserved, 0 (was `heat_class`) |
+| 38 | 1 | `codec` — the codec a compressed record in this segment uses (`01-container.md` §7) |
+| 39 | 1 | `encrypted` — 0 or 1 |
+| 40 | 8 | `nonce_base` — 0 if not encrypted (`14-security.md` §4.2) |
 | 48 | 16 | reserved |
 
-Everything about a value-log segment that **changes as it fills** —
-`bytes` (the durable watermark), `records`, `sealed`, `clustered`, `min_key`,
-`max_key`, and the liveness counters — lives in the **value-log stats tree,
-tree 7** (§6.7), which is a copy-on-write B+tree updated by the committer in the
-ordinary commit path.
+Everything that changes as the segment fills or dies lives in tree 7 (§6.7).
+`data_offset` is 104 (40-byte page header plus this 64-byte header, rounded to 8).
 
-This split is not bookkeeping taste; it is what keeps the container's central
-rule true. `01-container.md` §1 says no page a live superblock references is
-ever overwritten. A mutable `byte_len` in the head page would violate that on
-every append, and would leave the page's CRC-32C stale between the append and
-the rewrite — a page that fails its own checksum for most of its life. Putting
-the watermark in tree 7 makes advancing it an ordinary transactional write,
-which is exactly what `10-transactions.md` §2.3 already requires of it.
-
-`data_offset` is the head page's 40-byte page header plus this 64-byte header,
-rounded up to 8 — i.e. 104 — but it is written down so a future minor version
-can grow either header without changing how records are addressed.
-
-`clustered` in tree 7 asserts that the segment's records appear in
-non-decreasing `(tree_id, CKE(key))` order. A reader MAY use tree 7's
-`min_key`/`max_key` to prefetch a whole cold segment when a scan enters its
-range. Both are known only at seal, which is the other reason they cannot live
-in a write-once head page.
-
-Records follow, back to back from `data_offset`. They span page boundaries with
-no interior page headers (`01-container.md` §3):
+Records follow back to back from `data_offset`, spanning page boundaries with no
+interior page headers:
 
 ```
-uvar  record_len          -- count of the bytes that follow this field,
-                          --   INCLUDING the trailing crc32c
-[u64  nonce]              -- present iff the segment is encrypted; in the clear
+uvar  record_len          -- bytes that follow this field, INCLUDING the crc32c
+[u64  nonce]              -- iff the segment is encrypted; in the clear
 u32   tree_id
+u64   seq                 -- the seq of the index entry that points here
+u8    rflags              -- bit 0: COMPRESSED; bits 1-7 MUST be 0
 uvar  key_len             -- ┐
-bytes key_len             -- │ CKE(key), NOT the internal key: no seq, no op
-uvar  value_len           -- │ encrypted as one unit when the segment is
-bytes value_len           -- ┘ encrypted (14-security.md §5.3)
-[u8   tag[16]]            -- present iff encrypted; the Poly1305 tag
-u32   crc32c              -- over `tree_id … tag`, i.e. every byte after
-                          --   record_len except these four, as STORED
+bytes key_len             -- │ CKE(key); encrypted as one unit when the
+uvar  value_len           -- │ segment is encrypted (14-security.md §5.3)
+bytes value_len           -- ┘ value_len counts STORED bytes
+[u8   tag[16]]            -- iff encrypted
+u32   crc32c              -- over tree_id … tag, as stored
 ```
 
-`record_len`, `nonce` and `crc32c` stay in the clear so that a segment can be
-walked, and damage in it bounded, without the key — the same reason page headers
-are clear. The CRC covers the stored bytes (`00-conventions.md` §6), so it is
-computed over ciphertext; integrity comes from the tag, error detection from the
-CRC, and `14-security.md` §9.4 is emphatic that these are not the same thing.
+When `rflags.COMPRESSED` is set, the value bytes are one block in the segment's
+`codec`, preceded by `uvar raw_len` (the decompressed length) inside the
+`value_len` bytes. A writer compresses every value and stores it raw (bit clear)
+when the block would not be shorter than the raw value. **An encrypted segment
+MUST NOT hold a compressed record** (`14-security.md` §7: compressed lengths leak
+content); its `codec` is 0.
 
-A record therefore occupies `sizeof(uvar record_len) + record_len` bytes, and a
-reader that knows only the offset reads the varint first.
+The key and `seq` are stored with the value: liveness is decided from the record
+alone by one index lookup (§6.8 invariant 1), with no reverse index.
 
-**The key is stored with the value**, which is what makes garbage collection
-possible without a reverse index: to test liveness, look the key up and check
-whether the live entry points at this offset.
+**Durability watermark.** A writer reserves a byte range on an open segment and
+writes into it; tree 7's `bytes` advances only over a contiguous prefix of
+completed reservations, and only records entirely below `bytes` may be
+referenced. A crash leaves debris above `bytes`, which nothing references.
+**A writer MUST NOT append to a value-log segment it did not open in the current
+session**; on open every unsealed segment is sealed at its `bytes` watermark
+(`10-transactions.md` §4). Encrypted, re-appending would reuse a nonce.
 
-**Writers reserve, then write directly.** To append, a writer takes a byte range
-with one `fetch_add` on the open segment's tail counter and `pwrite`s its whole
-batch at that offset. There is no shared write buffer and no writer lock, so:
+**Open segments.** At most one open segment per stream. When an append would not
+fit the open segment's `capacity`, the segment is sealed and a new one opened
+with `capacity` = `vlog_segment_bytes` rounded up to whole pages, or the record's
+own size if larger (a record is never split).
 
-- the number of open value-log segments is bounded by the number of **heat
-  classes**, *not* by the number of writer threads — write-path memory is O(1)
-  in concurrency, which matters on mobile;
-- concurrent writers never touch the same bytes, buffer, or cache line.
+### 6.3 Removed
 
-A crash can leave a reserved-but-unwritten hole below the tail. That is safe
-because durability is defined by a **contiguous** watermark: the committer
-advances tree 7's `bytes` only to the end of a prefix in which every reservation
-has completed, and **only records entirely below `bytes` may be referenced by a
-`VLOG` pointer**. Bytes above the watermark are debris.
-
-**A writer MUST NOT append to a value-log segment it did not itself open in the
-current session.** On open, every unsealed segment is sealed at its durable
-`bytes` watermark and a fresh segment is opened for new writes
-(`10-transactions.md` §4).
-
-Unencrypted, re-appending after a crash would be harmless — nothing references
-the debris. Encrypted, it writes different plaintext at the same segment and
-offset, which is a nonce collision and a total loss of confidentiality for both
-records (`14-security.md` §4.3). The rule is unconditional rather than
-encryption-only, because a rule that applies sometimes is a rule that gets
-implemented wrong, and the cost is one partly-filled segment per unclean
-shutdown, reclaimed by ordinary GC.
-
-A writer SHOULD coalesce all of one batch's records into a single reservation
-and a single `pwrite`.
-
-### 6.3 Promotion — clustered by construction
-
-**Once a compaction that outputs the last level has finished, every sealed
-HOT-tier segment holding live values MUST be promoted: its live records moved
-into the COLD tier (or re-inlined) by §6.8's steps 2–5, before the next
-compaction into the last level finishes.** A writer MAY promote a segment at a
-time, between other work; an explicit full compaction (`13-operations.md` §5)
-MUST leave no live HOT-tier value.
-
-**One segment's promotion MAY span several bounded steps** (`compaction_step_bytes`,
-`12-profiles.md`), so no foreground step moves a whole `vlog_segment_bytes`
-(F-239). Writes, compaction and collection run between steps, so a survivor
-found live while scanning MUST be tested again (§6.8 invariant 1) when it is
-written, and the segment is retired only after its last survivor. Steps MUST be
-paced with the write rate, as compaction is (`10-transactions.md` §6), or the
-hot tier outgrows promotion.
-
-Each promoted segment is read **sequentially** and its survivors are appended in
-`(tree_id, CKE(key))` order, so each yields a COLD run marked `clustered` in
-tree 7. The implementation MUST set that flag only when the ordering actually
-holds.
-
-**Why after the compaction and not inside it (F-237).** An earlier draft
-promoted inside the last-level merge, which emits entries in key order and so
-clusters a whole generation into one run at no sorting cost. But the hot log is
-in *write* order, so the merge read every promoted value with its own random
-read: at 40 GB of 1000 B values one commit-time compaction step spent ~17
-minutes there (`FINDINGS.md` F-235). Per segment, the same values cost one
-sequential read and the same one cold write, at the price of one cold run per
-hot segment instead of one per generation; those runs are what §6.8's
-collection merges to hold §6.9's bound. A conversion (`14-security.md` §8) MAY
-still move values inside its merge, because it must also move the versions a
-snapshot pins.
-
-Consequences worth stating:
-
-- A value that dies before reaching the last level is **never promoted** — the
-  hot tier absorbs the churn, which is most of it under a skewed update
-  distribution.
-- A value that survives is written **twice** in the common case: once on write,
-  once on promotion. Values that never reach the last level are written once.
-- **A long-lived value may be written more than twice.** Promotion clusters a
-  *generation* of surviving values into one run; ten rounds of compaction
-  produce ten runs, and merging them back into one is a collection (§6.8),
-  which is a further write of every value that survives it. An earlier draft
-  said "at most twice over their whole life", which is true only of a database
-  that is never collected — and one that is never collected is the database
-  whose scans decay (§6.9). Measured on the aged-scan workload of
-  `spec/11-conformance.md` §6, holding `locality_debt` under 20 % cost
-  **2.12×** value-side write amplification against **1.76×** with no collection
-  at all: 20 % more value writes, in exchange for an aged scan that stays at
-  1.00× instead of degrading to 2.14×, and a value log that stays at 1.00×
-  its live size instead of 5.82×.
-- A **bulk or sequential writer MAY write directly to a COLD segment**, skipping
-  the hot tier and the promotion write entirely. If the batch is sorted, it MUST
-  set `clustered`; if not, it MUST NOT.
+CFF 1.x promotion. The number is kept so references to §6.4–§6.8 stay stable.
 
 ### 6.4 Pointer
 
@@ -895,271 +850,183 @@ Consequences worth stating:
 
 ```
 u64  vlog_segment_id
-u32  offset          -- byte offset, from the START OF THE EXTENT, of the
-                     --   record's `record_len` varint
-u32  len             -- the record's total size, varint included, so a reader
-                     --   issues exactly one sized read
+u32  offset          -- from the START OF THE EXTENT, of the record's record_len
+u32  len             -- the record's total stored size, varint included
 ```
 
-`offset` is extent-relative, not `data_offset`-relative, so resolving a pointer
-is one addition against the extent's `start_page` and needs nothing from the
-head page. `offset + len` MUST be ≤ `data_offset + bytes` for the segment's
-tree-7 entry (§6.2); a pointer past the watermark is corruption and
-`01-container.md` §9 checks it.
-
-Both `offset` and `len` are `u32`, so a value-log segment MUST NOT exceed 4 GiB.
-`vlog_segment_bytes` is a `u32` field, so this is not a new constraint.
+`offset + len` MUST be ≤ `data_offset + bytes` (tree 7). A value-log segment MUST
+NOT exceed 4 GiB.
 
 ### 6.5 Inline threshold
 
-Values shorter than `vlog_min` stay inline in the tree segment. Index trees
-store `EMPTY` and never reach the value log.
+A value of at most `inline_max` bytes is stored inline in the index cell; a
+longer one MUST go to the value log (or a blob, §5 of `01-container.md`, above
+`blob_threshold`). `inline_max` is a superblock field, MUST be ≤ `page_size / 4`,
+and every profile sets **64** (`12-profiles.md` §1). Index trees store `EMPTY`
+and never reach the value log. A tree MAY opt out with
+`params.inline_values = true` (`09-vector.md` §3); a reader honours whatever
+`value_kind` it finds.
 
-The threshold is a genuine trade, and its default is **profile-dependent**
-(`12-profiles.md`) because the right answer differs by an order of magnitude
-between a phone and a server. Separating a value of *v* bytes costs, on disk:
+Why 64 and not CFF 1.x's quarter page: an inline value is rewritten by every
+compaction that merges it (index WA ≈ 5–10 per byte at 40 GB, RESULTS §9–§10),
+a separated one is written once plus collection (≈ 0.1–0.7 per byte, §6.10).
+The cost is one more read per point lookup of a separated value; CFF 2.0 takes
+write amplification and space over that read (PLAN G1, G4).
 
-```
-  ~26 B   value-log record framing (record_len, tree_id, key_len, key,
-          value_len, crc) — the key is duplicated so GC can test liveness
-  ~15 B   net growth of the tree cell (16-byte pointer)
-  ─────
-  ~41 B   plus one extra random read whenever the value is dereferenced
-```
+### 6.6 Removed
 
-and saves roughly `(WA_key − 1.5) × v` device bytes.
+CFF 1.x heat classes.
 
-| *v* | space overhead | device bytes saved per write |
-|---|---|---|
-| 64 B | 64 % | ~0.6 KB |
-| 256 B | 16 % | ~2.6 KB |
-| 1 KiB | 4 % | ~10.7 KB |
-| 4 KiB | 1 % | ~43 KB |
+### 6.7 Value-log statistics and the space bound
 
-Separation pays on write bytes from about 7 bytes upward. But the extra random
-read is **size-independent**, and its cost is what varies by device: ~80 µs on
-NVMe, 200–500 µs on the UFS/eMMC flash in a mid-range phone. Hence:
-
-| profile | `page_size` | `vlog_min` | rationale |
-|---|---|---|---|
-| `mobile` | 4 KiB | **1024** | documents stay inline — point reads cost one I/O; only genuine attachments separate. Phone write volumes make write amplification nearly irrelevant, and read latency is what a user feels. |
-| `tablet` | 4 KiB | 1024 | |
-| `desktop` | 8 KiB | 256 | large datasets, cheap random reads, write amplification is the binding constraint |
-| `server` | 16 KiB | 256 | |
-
-**`vlog_min` MUST be ≤ `page_size / 4`** (`00-conventions.md` §8), which is the
-inline-value limit. A threshold above the cap is not merely aggressive, it is
-incoherent: it names values that the writer intends to inline and that a leaf
-cell cannot hold, which forces them into overflow chains — two I/Os, the very
-cost inlining was meant to avoid. On `mobile`'s 4 KiB pages the cap is 1024, and
-that is the number. An earlier draft said 4096 here, which was unreachable.
-
-1024 still keeps the documents this format is shaped for inline: the assumed
-20-field, ~500-byte document (`design/performance-model.md` §1) is well under
-the cap, and a phone application wanting a higher threshold raises `page_size`
-at creation, which raises the cap with it.
-
-A tree MAY opt out entirely with `params.inline_values = true` in its catalog
-descriptor — for a tree read randomly and hot whose values are small, a vector
-adjacency graph being the motivating case (`09-vector.md` §3). A reader MUST
-honour whichever `value_kind` it finds; the flag is a writer's policy, not a
-promise about what is already on disk.
-
-**`vlog_min` is a superblock field and `value_kind` is per cell**, so an engine
-can move anywhere on this axis — including all the way to inlining everything —
-without a format change and without rewriting a file that already exists.
-
-### 6.6 Heat classes (HOT tier)
-
-Records in the hot tier are routed to one of a few open segments by expected
-lifetime, so a segment tends to become garbage all at once:
-
-| class | meaning |
-|---|---|
-| `0` FIRST | first write of this key that this writer has seen |
-| `1` WARM | key updated recently |
-| `2` HOT | key updated frequently |
-
-The format records the class; the classifier is the implementation's. A writer
-with no heat information MUST use `FIRST`, which is correct and merely slower.
-
-### 6.7 Liveness statistics
-
-Reserved tree 7, a plain copy-on-write B+tree:
+Reserved tree 7, a plain copy-on-write B+tree, the authority for everything
+mutable about a value-log segment:
 
 ```
 key   = CKE(U64 vlog_segment_id)
-value = CVE { "bytes":       U64,     -- durable contiguous watermark (§6.2)
+value = CVE { "bytes":       U64,   -- durable contiguous watermark (§6.2)
               "records":     U64,
-              "sealed":      BOOL,    -- no further appends
-              "clustered":   BOOL,    -- key-clustered; set only at seal
-              "min_key":     BYTES?,  -- present iff clustered
-              "max_key":     BYTES?,  -- present iff clustered
+              "sealed":      BOOL,
+              "sealed_seq":  U64,   -- next_seq when sealed; 0 while open
+              "stream":      U8,
               "start_page":  U64,
               "pages":       U32,
-              "live_bytes":  U64, "live_records": U64,
-              "tier": U8, "heat": U8,
-              "created_seq": U64, "last_gc_seq": U64 }
+              "live_bytes":  U64,   -- stored bytes of live records
+              "live_raw":    U64,   -- their uncompressed key + value bytes
+              "live_records":U64 }
 ```
 
-This tree is the **authority** for everything mutable about a value-log segment.
-The head page (§6.2) carries only immutable identity, so an entry here and a
-head page can never disagree about a value that changes.
+**Counters move at write time, exactly once per record.** Every write that
+supersedes or deletes a key (put, delete, a range delete's covered keys, a GC
+move) MUST look up the key's current entry *before* applying, and if that entry
+is a `VLOG` pointer, subtract the old record from its segment's `live_*`
+counters in the same commit. A new record adds itself to its segment's counters
+in the commit that publishes it. Compaction never changes the counters, with one
+exception: an expired entry (§9) that compaction drops while it is still the
+newest version of its key is subtracted then, because no write superseded it.
 
-`bytes` is the durability watermark of §6.2 and `10-transactions.md` §2.3, and it
-MUST advance only over a contiguous prefix of completed reservations.
+This makes the counters exact, not estimates, and the same in every
+implementation (G5): a verifier recomputes them by walking the value log and
+MUST find them equal. (CFF 1.x let them overstate; decrementing at compaction
+made the space bound hostage to compaction lag, F-236/F-240/F-249.) The cost is
+one index lookup per write that is not already a lookup — usually a memtable or
+cached-page hit for hot keys, one page read otherwise.
 
-`live_bytes` is decremented when a compaction observes a record superseded or
-deleted. It is an **estimate that MUST be conservative**: it may overstate
-liveness (GC skips a segment) and MUST NOT understate it (GC would skip live
-data). A verifier can recompute it exactly.
+**Live logical bytes** `L = Σ live_raw over tree 7 + live_key_bytes` (inline
+cells included in `live_key_bytes`, superblock offset 200, now exact by the same
+rule). **The space bound**, a MUST: after every commit,
 
-Because overstating is always safe, **an implementation that never updates
-liveness statistics is still correct** — it merely never collects. This is what
-lets a reduced-profile implementation (`11-conformance.md` §1.2) participate in
-a database it does not fully manage.
+```
+used = page_count × page_size − free extent bytes (tree 1)
+used ≤ space_budget_pct / 100 × max(L, space_floor)
+```
+
+where `space_floor` = 4 × `vlog_segment_bytes` + 4 × `segment_target_bytes`
+(a small database is not held to a ratio of nothing). The collector (§6.8) keeps
+it; writers are slowed before it would be crossed (`10-transactions.md` §6).
+The file is truncated whenever its tail extent is free and reclaimable
+(`01-container.md` §6), so `used` and the file length converge.
 
 ### 6.8 Garbage collection
 
-1. Choose segments with the lowest `live_bytes / bytes`, preferring the HOT tier
-   and the `FIRST` class.
-2. Scan each chosen segment's records in order. For each, look the key up in the
-   trees. The record is live only if the live entry is a `VLOG` pointer to this
-   exact `(segment_id, offset)`.
-3. Append live records to a new segment, in the same tier. (A new extent and a
-   new head page — a value-log segment is never rewritten in place, so GC has the
-   same immutability guarantee as compaction.)
-4. Write the updated pointers as an ordinary write batch through the normal
-   commit path.
-5. Free the old segment's extent once the step-4 commit is durable **and** no
-   live snapshot predates it.
+One job type. A **collection job** moves the live records of one sealed victim
+segment into the SURVIVOR stream, in key order, and frees the victim.
 
-Every step is an ordinary commit, so GC is crash-safe by construction and
-interruptible at any point. A partly finished GC leaves duplicate value records,
-which are garbage, not corruption.
-
-**Three invariants, all MUST.** GC is the most dangerous code in the format — a
-liveness mistake loses data silently, and nothing else in the design has that
-property:
-
-1. A record is live **only** if the tree's current entry for its key is a `VLOG`
-   pointer to this exact `(segment_id, offset)`. A key match alone is not
-   sufficient: a superseded record carries the same key.
-2. A segment's extent is not freed until the pointer-rewrite commit is durable.
-3. `live_bytes` may overstate liveness and MUST NOT understate it.
-
-**Collecting a COLD segment MUST preserve key clustering**: survivors are
-emitted in `(tree_id, CKE(key))` order and the output keeps `clustered`. Since
-every input run is already sorted, this is a merge, not a sort.
-
-**Collection is what keeps the cold tier one run rather than many**, and it is
-therefore not optional maintenance — it is half of §6.9's bound. Promotion
-(§6.3) clusters each hot segment's surviving values into a run; only
-collection merges the runs. An implementation that promotes but never
-collects has a cold tier that is *individually* sorted and *collectively*
-fragmented, which is the exact state §6.9 now measures and which an earlier
-draft's metric could not see.
-
-**A collection MUST be triggered by `locality_debt` as well as by
-`vlog_space_target_pct`.** The two bounds share a cause — surplus runs — but
-they are not the same quantity, and a value log can sit comfortably inside its
-space target while a key-ordered scan interleaves nineteen runs. Measured, a
-space-only trigger left an aged scan at 1.58× where a debt trigger held it at
-1.00×.
-
-### 6.9 Locality debt — a MUST with a number
-
-Define, over the live value-log bytes of a database:
+**Victim choice** (deterministic): among sealed segments that are not the target
+of a running job, with `bytes > 0`,
 
 ```
-record_max    = max over COLD-tier runs holding live data of
-                ceil(bytes written / records written)
-run_capacity  = max(record_max,
-                    floor(vlog_segment_bytes / record_max) * record_max)
-ideal_runs    = ceil(live bytes in COLD-tier runs / run_capacity)
-
-locality_debt = live bytes in surplus runs
-                ─────────────────────────────
-                  total live value-log bytes
+u      = live_bytes / bytes
+age    = next_seq − sealed_seq
+score  = (1 − u) × age / (1 + u)        -- computed in u64/u128 integer form:
+         score_num = (bytes − live_bytes) × age × 2^16 / (bytes + live_bytes)
+pick the greatest score_num; ties → the lowest segment_id
 ```
 
-where the **surplus runs** are found by sorting the **cold-tier** value-log
-segments that still hold live data by live bytes, descending, and taking
-everything past the first `ideal_runs` of them. Live bytes in a cold-tier run
-that is not key-clustered are surplus regardless of where it sorts. The
-denominator stays *all* live value-log bytes.
+A segment with `live_bytes = 0` is freed directly, with no job: it holds nothing.
 
-**`run_capacity`, and an earlier draft divided by `vlog_segment_bytes`.** Records
-are not split across runs, so a run holds only whole records: 16 MiB values
-framed to just over 16 MiB fit three to a 64 MiB run, not four. Dividing by the
-segment size asked for 16 runs where 22 are the fewest possible, read **20.3 %**
-on a database that no rewrite could improve, and a collector bound to that MUST
-rewrote 1 GB four times in one commit (`FINDINGS.md` F-209). For values small
-against `vlog_segment_bytes`, `run_capacity` is within one record of it and the
-metric is unchanged; a record larger than `vlog_segment_bytes` is a run of its
-own. `record_max` is a run's *mean* framed record, from the `bytes` and
-`records` §6.7 already keeps, because no implementation keeps a per-record
-maximum and the bound must be computable from the stats tree alone.
+**The job, in bounded steps:**
 
-**The cold tier only, and an earlier draft said "the value-log segments"
-without the qualifier.** Both halves of that draft flagged a healthy database:
+```
+job.start(victim):
+  job.entries = []                                  -- (tree_id, key, seq, offset, len)
+  job.cursor = data_offset
 
-- A hot run is unclustered by construction — §6.3 clusters a generation when it
-  is *promoted* — so the "not key-clustered is surplus regardless" clause made
-  a freshly loaded database, every live value in one hot run, read **100 %**.
-- A hot run is also the write path's *tail*: it holds everything written since
-  the last last-level compaction, and neither remedy §6.9 names can act on it.
-  Promotion (§6.3) follows the next last-level compaction, which the level
-  policy schedules; collection (§6.8) merges cold generations. So a perfectly
-  healthy database with one clustered cold run and a live tail read **40 %**,
-  and collecting could not move it. A bound whose remedies cannot reach the
-  bytes it counts is not a bound.
+job.scan_step(budget):                             -- reads at most `budget` bytes
+  while job.cursor < data_offset + victim.bytes and budget > 0:
+    r = read record at job.cursor (sequential)
+    if index_entry(r.tree_id, r.key) is VLOG(victim.id, job.cursor) with seq r.seq:
+      job.entries.append((r.tree_id, r.key, r.seq, job.cursor, r.len))
+    job.cursor += r.len ; budget −= r.len
+  if job.cursor reached the end: sort job.entries by (tree_id, CKE(key)); job.phase = MOVE
 
-Both reference implementations reproduced both the first time either verified a
-fresh file. A bound a healthy database cannot satisfy is not a bound; it trains
-its reader to ignore the metric.
+job.move_step(budget):                             -- writes at most `budget` bytes
+  for e in job.entries[job.next …] while budget > 0:
+    rec = read stored bytes [e.offset, e.offset + e.len) of the victim
+    s'  = batch.next_seq()                          -- allocated as for any write
+    new = append to the SURVIVOR stream: rec with seq = s' (stored value and
+          rflags unchanged; re-encrypted under a fresh nonce if encrypted)
+    batch.vlog_move(e.tree_id, e.key, expect = (e.seq, victim.id, e.offset), to = new, seq = s')
+    budget −= e.len
+  commit(batch)                                     -- through the ordinary commit path
+  if all entries moved: free(victim)                -- §6.8 step 5 below
+```
 
-The measurement that motivated the definition is unaffected: the nineteen runs
-below are cold generations, which is what promotion produces and what collection
-merges.
+**`vlog_move` is a conditional write.** At apply time, under the same
+serialization as every write, it replaces the key's entry with a `VLOG` pointer
+to `to` **only if** the key's current entry is still `expect`; otherwise it does
+nothing and the copied record is born dead (its segment's counters never count
+it). Applied, the entry is written at `s'`, the seq already stored in the new
+record, and the counters move (§6.7). A GC move therefore never
+shadows a newer write, whatever ran between scan and move.
 
-**An implementation MUST keep `locality_debt` at or below `locality_debt_pct`
-(profile default: 20 %)** whenever the database is not under active write
-pressure, by promoting (§6.3) or collecting (§6.8) surplus runs.
+**Freeing.** The victim's extent is freed (`01-container.md` §6) in the commit
+after its last move step, and becomes allocatable only once no live snapshot
+predates that commit (`min_retained_commit`). A snapshot reading an old version
+through an old pointer keeps working until then.
 
-**Why it counts runs and not flags.** An earlier draft defined this as "live
-bytes in segments *without* the clustered flag", and the reference
-implementation showed that measures the wrong thing. After ageing a database by
-ten times its size in random updates, it held **nineteen** live cold segments,
-**every one of them internally sorted** — so the old definition read **0 %** —
-while a key-ordered scan had to interleave all nineteen and cost **2.14×** a
-fresh scan. Nineteen individually sorted runs are not one sorted run, and a scan
-pays for the difference.
+Three invariants, all MUST:
 
-Under the definition above the same database reads **89 % debt**, which is what
-a bound is for. Measured, with collection triggered on it:
+1. A record is live **only** if the key's current index entry is a `VLOG` pointer
+   to this exact `(segment_id, offset)` with this record's `seq`.
+2. A segment's extent is not freed until the commit after its moves is published
+   and no live snapshot predates it.
+3. The counters equal what a walk of the value log against the index computes.
 
-| live runs | `locality_debt` | aged scan | `value_reads_per_scanned_row` | value-log space |
-|---|---|---|---|---|
-| 2 | 0 % | **1.00×** | 0.100 | 1.00× |
-| 4 | ~40 % | 1.58× | 0.163 | 1.63× |
-| 19 | ~89 % | 2.14× | 0.224 | 5.82× |
+Memory: `job.entries` holds keys and offsets for one segment, never values: at
+most `vlog_segment_bytes / min record` entries, bounded by the profile, and the
+buffer is reused across jobs (G3).
 
-The bound is stated as an *outcome* rather than a mechanism because that is what
-can be measured, tested and enforced. Scan performance over separated values
-depends entirely on how many runs a scan interleaves, the degradation is gradual
-and shows up months later as "the database got slow", and a format whose scan
-performance silently decays is not acceptable.
+One job runs at a time. A crash mid-job leaves copied records nothing points at
+(garbage, counted dead from birth) and the victim still live: correct, and
+collected again later.
 
-**It is also the space bound in disguise.** The same surplus runs that cost a
-scan are the ones holding dead bytes: at nineteen runs the value log was 5.82×
-its live size against a `vlog_space_target_pct` of 150 %. An implementation that
-collects on `locality_debt` gets `vlog_space_target_pct` for free; one that
-collects only on space does **not** get locality for free, because a log can sit
-inside its space target with its live data spread across many runs.
+### 6.9 Removed
 
-An implementation MUST expose `locality_debt` as a metric
-(`13-operations.md` §6).
+CFF 1.x locality debt.
+
+### 6.10 What the bound costs — the model (non-normative)
+
+Uniform overwrites of fixed-size values, value-log WA = (user + moved bytes) /
+user bytes, at `space_budget` = 150 % of live, from `tools/gcsim.py` (the victim
+rule above, 2×10^5 keys, 10× overwrites):
+
+| stored / raw | uniform | 80/20 skew |
+|---:|---:|---:|
+| 1.0 (incompressible, or encrypted) | 1.70 | 1.57 |
+| 0.6 (JSON-like docs, LZ4) | 1.11 | — |
+| 0.4 | 1.02 | — |
+
+Device WA against logical bytes is `ratio × vlog WA + index WA`. The index holds
+key + 16-byte pointer per value (~40 B per 1009 B record at P2's shape), so with
+~5 rewrites through the levels index WA ≈ 0.2. P2 at 1000 B:
+
+- incompressible: 1.70 + 0.2 ≈ **1.9** ≤ G1's 2.0;
+- 0.6 compressible: 0.6 × 1.11 + 0.2 ≈ **0.87** ≤ 1.5;
+- load (no overwrites, no collection): ratio × 1.0 + 0.2 ≤ **1.2**.
+
+Space is held at 1.5 × L by construction (§6.7); the same runs at 130 % budget
+cost 2.35 and at 200 % 1.24, which is why 150 % is the default.
 
 ## 7. There is no write-ahead log
 
@@ -1211,13 +1078,13 @@ least `readahead_window` entries (profile default: 256), and MUST coalesce reads
 of records that fall in the same page.**
 
 Sorting a window of pointers turns scattered reads into mostly-sequential ones,
-and over a `clustered` cold segment it turns them into strictly sequential
-ones. Combined with promotion (§6.3), this is what keeps a scan returning whole
-documents competitive with an engine that inlines them.
+and over a SURVIVOR-stream segment it turns them into strictly sequential
+ones. Combined with collection's key-ordered survivor runs (§6.8), this is what
+keeps a scan returning whole documents competitive with an engine that inlines
+them.
 
-It is a MUST for the same reason §6.9 is: a conforming-but-slow implementation
-here is indistinguishable from a broken one to the user, and the effect grows
-with data age.
+It is a MUST because a conforming-but-slow implementation here is
+indistinguishable from a broken one to the user.
 
 A key-only scan — an index scan, a count, a covering query — dereferences
 nothing and is unaffected.
@@ -1255,8 +1122,7 @@ per expiry.
 
 `put_all(entries)` MUST be a first-class operation. A batch is sorted once and
 inserted in order, and it acquires one seq range rather than one seq per entry.
-A sorted batch of at least `segment_target_bytes / 4` SHOULD go directly to a
-`clustered` COLD value-log segment and be bulk-built into a segment at the
+A sorted batch of at least `segment_target_bytes / 4` SHOULD be bulk-built into a segment at the
 lowest level that accepts it, skipping L0 entirely. The threshold is derived
 from `segment_target_bytes` — a superblock field — rather than being a constant
 of its own, because what the rule is really asking is "is this batch a
@@ -1282,11 +1148,11 @@ answers. (An earlier draft named a `bulk_threshold` that no chapter defined.)
    durable `bytes` watermark in tree 7 (§6.2).
 8b. Every value-log segment's head page holds only immutable identity, and every
    mutable field for it exists in tree 7. A head page and a tree-7 entry that
-   disagree on `segment_id`, `tier`, `heat` or `created_seq` is corruption.
-9. Every value-log segment marked `clustered` in tree 7 really is in
-   `(tree_id, CKE(key))` order, and its tree-7 `min_key`/`max_key` bound its
-   records.
-10. `live_bytes` in tree 7 is ≥ the true live bytes (conservative, never low).
-11. `locality_debt` is at or below `locality_debt_pct`.
+   disagree on `segment_id`, `stream` or `created_seq` is corruption.
+9. Every `VLOG` pointer's record carries the entry's `seq` (§6.8 invariant 1);
+   no encrypted segment holds a record with `rflags.COMPRESSED`.
+10. Every segment's `live_bytes`, `live_raw` and `live_records` in tree 7 equal
+    the values a walk of the value log against the index computes (§6.7).
+11. `used ≤ space_budget_pct / 100 × max(L, space_floor)` (§6.7).
 12. Reachable pages, value-log extents and free extents partition `page_count`
     with no overlaps and no leaks.
