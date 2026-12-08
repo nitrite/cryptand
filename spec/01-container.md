@@ -35,7 +35,7 @@ Exactly 4096 bytes, regardless of `page_size`, at offset `0` (slot A) and offset
 | off | size | field | notes |
 |---|---|---|---|
 | 0 | 8 | `magic` | `43 52 59 50 54 41 4E 44` — `"CRYPTAND"`, exactly 8 ASCII bytes, no padding |
-| 8 | 2 | `version_major` | `1` |
+| 8 | 2 | `version_major` | `2` (CFF 2.0; a 1.x reader refuses a 2.x file, and a 2.x writer does not open a 1.x file for writing) |
 | 10 | 2 | `version_minor` | |
 | 12 | 2 | `write_version_minor` | minimum minor version required to modify |
 | 14 | 2 | `page_size_log2` | 12…16 |
@@ -66,18 +66,20 @@ Exactly 4096 bytes, regardless of `page_size`, at offset `0` (slot A) and offset
 | 181 | 1 | `l0_trigger` | L0 segments before compaction |
 | 182 | 1 | `tier_width` | segments per tiered level |
 | 183 | 1 | `memtable_shards` | 1…64 — advisory, a reader ignores it |
-| 184 | 4 | `vlog_min` | inline/value-log cut-off in bytes (`04-segments.md` §6.5) |
+| 184 | 4 | `inline_max` | longest value stored inline, in bytes; longer values go to the value log (`04-segments.md` §6.5). Was `vlog_min` in 1.x |
 | 188 | 4 | `blob_threshold` | value-log/blob cut-off in bytes |
 | 192 | 4 | `vlog_segment_bytes` | target sealed size |
-| 196 | 4 | `vlog_space_target_pct` | space-amplification ceiling ×100 |
-| 200 | 8 | `live_key_bytes` | estimate, for tooling |
-| 208 | 8 | `live_value_bytes` | estimate, for tooling |
+| 196 | 4 | `space_budget_pct` | whole-file bound: `used ≤ space_budget_pct/100 × max(L, space_floor)`, a MUST (`04-segments.md` §6.7) |
+| 200 | 8 | `live_key_bytes` | exact: live keys plus inline values (`04-segments.md` §6.7) |
+| 208 | 8 | `live_value_bytes` | exact: Σ `live_raw` of tree 7, uncompressed |
 | 216 | 1 | `profile` | 0 custom, 1 mobile, 2 tablet, 3 desktop, 4 server — **advisory** (`12-profiles.md` §3) |
 | 217 | 1 | `overlap_bound` | max segments per tiered level covering one key (`04` §3.1) |
-| 218 | 1 | `locality_debt_pct` | ceiling on unclustered live value bytes (`04` §6.9) |
+| 218 | 1 | `maint_pace` | maintenance credit per logical byte written (`10-transactions.md` §6.1). Was `locality_debt_pct` in 1.x |
 | 219 | 1 | `filter_bits_upper` | filter bits/key at L0 and tiered levels |
 | 220 | 1 | `filter_bits_last` | filter bits/key at the last level |
-| 221 | 3 | reserved | |
+| 221 | 1 | `value_codec` | codec for value-log records: 0 none, 1 LZ4, 2 Zstd; MUST be 0 when `cipher ≠ 0` (`04-segments.md` §6.2) |
+| 222 | 1 | `compaction_jobs` | most compaction jobs picked and run together, 1…16 (`04-segments.md` §5.1, §5.4) |
+| 223 | 1 | reserved | |
 | 224 | 4 | `readahead_window` | minimum cursor value-readahead window (`04` §8.1) |
 | 228 | 4 | `segment_target_bytes` | target size of a compaction output segment |
 | 232 | 8 | `checkpoint_root` | tree 8 — named checkpoints (`13-operations.md` §1) |
@@ -206,14 +208,14 @@ which is a property worth having even though `00-conventions.md` §5 forbids
 
 ## 5. Overflow and blobs
 
-`04-segments.md` §6 covers the ordinary case: values at or above `vlog_min` go
-to the value log. Two other mechanisms exist.
+`04-segments.md` §6 covers the ordinary case: values longer than `inline_max`
+go to the value log. Two other mechanisms exist.
 
 **Overflow** — for an inline value that exceeds the inline limit
 (`page_size / 4`) but that the writer chose not to separate. Because
-`vlog_min` MUST be ≤ `page_size / 4` (`00-conventions.md` §8), the ordinary
-write path never produces an overflow chain: anything too large to inline is at
-or above `vlog_min` and goes to the value log or a blob. Overflow exists for the
+`inline_max` MUST be ≤ `page_size / 4` (`00-conventions.md` §8), the ordinary
+write path never produces an overflow chain: anything too large to inline is
+longer than `inline_max` and goes to the value log or a blob. Overflow exists for the
 one case that bypasses the value log — a tree with `params.inline_values = true`
 (`04-segments.md` §6.5) holding a value larger than a quarter page.
 
@@ -285,6 +287,11 @@ with one sequential I/O.
 
 **Shrinking.** `compact()` relocates live extents downward and truncates. It is
 an ordinary sequence of commits and is interruptible.
+
+**Tail truncation (CFF 2.0).** After a commit, while the extent ending at
+`page_count` is free and reclaimable, a writer MUST lower `page_count` past it
+and SHOULD truncate the file to match, so the space bound of
+`04-segments.md` §6.7 is seen by the filesystem and not only by the free tree.
 
 There is deliberately no chunk garbage collector. Freeing space never requires
 rewriting live pages.
@@ -386,21 +393,18 @@ some of a page's content and watch the file, that is the CRIME/BREACH shape.
 An implementation MUST offer `page_codec = 0` on an encrypted file and SHOULD
 default to it for a tree the application marks sensitive
 (`14-security.md` §7).
-- **Value-log records are compressed individually, flagged in the segment
-  header's `codec`** (`04-segments.md` §6.2, offset 38). Compressing
-  individually rather than per block keeps a single-record read to one
-  decompression.
+- **Value-log records are compressed individually** (CFF 2.0: on by default).
+  A record's `rflags.COMPRESSED` bit says whether it is; the segment header's
+  `codec` (`04-segments.md` §6.2, offset 38) says with what, taken from the
+  superblock's `value_codec` when the segment opens. Compressing individually
+  keeps a single-record read to one decompression, and since records are packed
+  back to back with no interior page headers, a record that compresses to half
+  its size makes the value log half as large. That is the lever behind the 1.5×
+  file bound (`04-segments.md` §6.10).
 
-  This is the half of §7 that saves real bytes, and for the reason the page
-  half does not: records are packed **back to back across page boundaries with
-  no interior page headers**, so a record that compresses to half its size
-  leaves the next record half a record earlier. It shrinks the value log, and
-  through `vlog_space_target_pct` it directly reduces how often GC has to run.
-
-  It is **not implemented in any reference implementation**, and this sentence
-  is here so that the next person does not have to measure it again to find
-  that out. `design/tradeoff-analysis.md` §8.19 carries the measurement and the
-  design that was worked out for it.
+  **An encrypted database never compresses** (human decision 12-08): its
+  segments have `codec = 0` and no record sets `COMPRESSED`. It holds the same
+  space bound uncompressed, at a higher collection cost.
 
 An implementation SHOULD apply a heavier codec to segments at the last level
 (cold, read-mostly, rarely rewritten) than to L0. The codec is per page, and

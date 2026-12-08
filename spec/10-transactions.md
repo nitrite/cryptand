@@ -41,14 +41,15 @@ writer thread (any number of them):
 
   1. begin        S = current visible_seq                    -- read snapshot
   2. buffer       build the write batch in thread-local memory
-  3. values       for each value ≥ vlog_min:
-                     reserve a range in the open value-log segment for this
-                     record's heat class (one fetch_add on its tail offset)
-                     pwrite the batch's records there; keep 16-byte pointers
-  4. sequence     seq_base = next_seq.fetch_add(batch_size)  -- one of the two
+  3. sequence     seq_base = next_seq.fetch_add(batch_size)  -- one of the two
                                                              --  global points;
                      -- an encrypted writer also does one fetch_add on
                      -- next_nonce per page or record (14-security.md §4.1)
+  4. values       for each value longer than inline_max (04 §6.5):
+                     compress it unless the file is encrypted (04 §6.2);
+                     reserve a range in the WRITE stream's open segment
+                     (one fetch_add on its tail offset), pwrite the batch's
+                     records there, each carrying its seq; keep 16-byte pointers
   5. publish      insert into memtable shard h(key) % shards
                      -- each shard is an independent concurrent sorted
                      --  structure; writers to different shards never meet
@@ -61,6 +62,12 @@ writer thread (any number of them):
 committer (one, background):
 
   A. collect      all batches whose records are fully written
+  A'. account     in seq order over the collected batches, for each write
+                  (and each applied vlog_move, 04 §6.8): look up the key's
+                  newest entry with a lower seq; if it is a VLOG pointer,
+                  subtract that record from its segment's tree-7 counters;
+                  add the new record to its own (04 §6.7). One thread, seq
+                  order: exact, and the same in every implementation.
   B. flush        flush the open value-log segments' tails -- a durability
                   barrier over the bytes appended so far, NOT a seal
   C. barrier      one fdatasync covering every write since the last commit
@@ -102,7 +109,7 @@ for a compaction the flush just made necessary. `l0_trigger` counts runs, and
 these two profile constants are not independent: the one that gives is this one.
 
 The consequence for durability is stated where it belongs, in §7 and §8: a value
-below `vlog_min` lives nowhere but the memtable until step D runs, so a mode
+of at most `inline_max` bytes lives nowhere but the memtable until step D runs, so a mode
 that acknowledges only after the write is on the device MUST force the flush
 rather than wait for the budget. `none` and `os` acknowledge in the writer,
 before the committer has run at all, and §7's table says what that means.
@@ -127,7 +134,7 @@ session left open (`14-security.md` §4.3) — not on the commit path.
 | memtable shard | independent per shard; a concurrent skip list or a sharded map |
 | committer | one thread, amortized over a whole commit group |
 
-Open value-log segments are bounded by the number of **heat classes**, not by
+Open value-log segments are bounded by the number of **streams** (two), not by
 the number of writers (`04-segments.md` §6.2), so write-path memory does not
 grow with concurrency.
 
@@ -170,7 +177,7 @@ An implementation claiming Level 0 MUST:
 - route value-log appends through the **reserve-then-`pwrite`** protocol of
   `04-segments.md` §6.2, so that writers do not serialize on a shared buffer or
   a lock. Note what this requirement is *not*: open value-log segments are
-  bounded by the number of **heat classes**, not by the number of writers.
+  bounded by the number of **streams** (two), not by the number of writers.
   Writers do not contend even while sharing a segment, because each takes a
   disjoint byte range with one `fetch_add` and writes into it directly. An
   earlier draft asked for a segment per writer, which would have made write-path
@@ -338,8 +345,7 @@ exceed them indefinitely:
 | L0 segment count | `l0_trigger` | `l0_trigger` × 4 |
 | runs per tiered level (`04-segments.md` §3.1) | `tier_width` | `tier_width` × 2 |
 | total memtable bytes | profile budget | 2 × budget |
-| value-log space amplification | `vlog_space_target_pct` | 2 × target |
-| locality debt | `locality_debt_pct` | 2 × |
+| file space, `used / max(L, space_floor)` (`04-segments.md` §6.7) | `space_budget_pct` − 10 | `space_budget_pct` |
 
 **The backpressure curve is normative.** Let `x` be the worst normalized
 overshoot across the bounds above:
@@ -357,15 +363,72 @@ increasing delay before it — a cliff turns a throughput problem into a hang, a
 that is the failure users report. It MUST expose the current delay and the bound
 that caused it (`13-operations.md` §6).
 
-### 6.1 Compaction pacing
+The space row is the one bound whose hard threshold is also a MUST
+(`04-segments.md` §6.7): at `x = 1` a writer whose batch would cross it MUST
+wait for collection steps to free space rather than commit. The quadratic delay
+before it is what keeps that wait rare.
 
-An implementation MUST rate-limit compaction and GC I/O rather than letting it
-run at device speed. A workable rule: 2–4× the trailing foreground write rate,
-clamped to the profile's ceiling, raised while a bound is in overshoot.
+### 6.1 Pacing is by bytes, not time
 
-Unpaced background I/O is the main cause of write-latency spikes in LSM engines.
-It is also, on a phone, the main cause of unexplained battery drain — which is
-why `12-profiles.md` §5 lets the host defer it entirely.
+Maintenance is paced by **credit**: every committed batch adds
+`maint_pace × (its logical bytes)` to a credit counter, and the maintenance
+loop (§6.2) spends credit in steps. `maint_pace` is a superblock field
+(`01-container.md` §2; 4 in every profile). Because credit is counted in bytes
+written, not in elapsed time, the same operation sequence runs the same steps
+in every implementation, which the trace vectors check (`11-conformance.md`).
+A bound in overshoot (§6) lets the loop run on negative credit up to one
+`compaction_step_bytes` per commit, so collection and compaction catch up
+instead of falling further behind.
+
+Host hints (`12-profiles.md` §5) may defer non-urgent steps (credit carries
+over); a run with hints is not trace-deterministic, and conformance traces
+run without them.
+
+### 6.2 The maintenance loop — normative
+
+One loop, run by the committer after step G of §2. Java's background threads,
+Dart's isolates and Rust's caller thread all run *this* loop. The loop is the
+**logical schedule**: an implementation MAY execute a job's I/O on other
+threads ahead of it, but MUST publish each job at the point the loop says.
+
+```
+maintain():
+  while credit > 0 or (overshoot() and spent_this_commit < compaction_step_bytes):
+    if memtable over its budget:                   -- ahead of any running set:
+      publish(flush()) ; continue                  -- §2 step D, ids from next_segment_id
+    if running is empty:
+      if (set = pick_compaction_set()) ≠ []:       running = set         -- 04 §5.4
+      elif used > (space_budget_pct − 10)/100 × max(L, space_floor):
+        v = pick_victim()                                              -- 04 §6.8
+        if v is none: break
+        if v.live_bytes == 0: free(v); continue
+        running = [collection(v)]
+      else: break
+    for job in running, in pick order:             -- one step each, round robin
+      n = job.step(compaction_step_bytes)          -- bytes read + written
+      credit −= n ; spent_this_commit += n
+    while running ≠ [] and running[0].done:
+      publish(running[0]) ; running.pop_front()    -- ordinary commit (§5), pick order
+```
+
+A job's step sizes depend only on its inputs, so the iteration at which each
+job is done is fixed; a thread that finishes its job early holds the result
+until the loop reaches it, and a job that finishes late makes the loop wait.
+Jobs publish strictly in pick order: one done ahead of an earlier one waits
+behind it.
+
+Priority is fixed: flush, then compaction, then collection. A flush runs
+whenever the memtable is over budget, even while a set is running: it only adds
+L0 segments, and a running job's inputs were fixed when it was picked, so it
+cannot change any job's result, and a long last-level job never holds writers
+behind a full memtable. A new set is picked only when the running one has fully
+published, so compaction and collection never interleave outputs. Collection runs one job at a time: it is
+bounded by the space budget, not by throughput. Tie-breaks are 04 §5.4's and
+§6.8's; nothing in the loop reads a clock, and the thread count of the host
+does not appear in it (`compaction_jobs` is a superblock field).
+
+`compact()` (`13-operations.md` §5) runs the loop with unlimited credit until
+no job is due and no segment has `live_bytes < bytes`.
 
 ## 7. Durability modes
 
@@ -414,21 +477,20 @@ stating to applications because it is not true of Hive's append-only file.
 **What "recent batches" means here, exactly.** This format has no write-ahead
 log (§2.1), so a value's first durable home depends on its size:
 
-- a value **at or above `vlog_min`** is written to the value log during step 3,
-  on the writer's own thread, before the batch is sequenced — so it is in the
-  file the moment the batch is acknowledged;
-- a value **below `vlog_min`** is inline, and inline means *in the memtable*
-  until step D builds it into an L0 segment.
+- a value **longer than `inline_max`** is written to the value log during step 4,
+  on the writer's own thread — so it is in the file the moment the batch is
+  acknowledged;
+- a value **of at most `inline_max`** bytes (64 in every profile) is inline,
+  and inline means *in the memtable* until step D builds it into an L0 segment.
 
 `sync` and `full` acknowledge only after the barrier of steps E–G, so both are
 durable in the sense their row claims. `none` and `os` acknowledge in the writer
 and therefore acknowledge before either has necessarily reached the file. The
 window is bounded by the memtable budget, and an implementation MUST NOT close
-it by flushing on every commit — §2.1.1 measures what that costs. An
-implementation SHOULD say plainly that under `none` and `os` a process crash can
-lose up to one memtable of inline values, because §12-profiles.md now puts
-`vlog_min` at a quarter page in every profile and a document-shaped value is
-therefore inline in the ordinary case.
+it by flushing on every commit — §2.1.1 measures what that costs. Since CFF 2.0
+separates every value over 64 bytes, a document's value is normally in the file
+at acknowledgement; what a crash under `none`/`os` can lose is its index entry,
+and with it the value's reachability.
 
 ## 8. Reclamation and long readers
 

@@ -26,7 +26,8 @@ converted to the other by ordinary compaction.
 | page cache budget | 4 MiB | 16 MiB | 64 MiB | 512 MiB |
 | memtable budget (total) | 2 MiB | 8 MiB | 32 MiB | 256 MiB |
 | **`memtable_shards`** | 1 | 2 | 8 | 32 |
-| **`vlog_min`** (MUST be ≤ `page_size`/4) | **1024** | **1024** | **2048** | **4096** |
+| **`inline_max`** (MUST be ≤ `page_size`/4) | **64** | **64** | **64** | **64** |
+| **`value_codec`** (0 when encrypted) | LZ4 | LZ4 | LZ4 | LZ4 |
 | `blob_threshold` | 65536 | 131072 | 262144 | 262144 |
 | **`l0_trigger`** | 2 | 4 | 4 | 8 |
 | **`fanout`** | 4 | 6 | 4 | 10 |
@@ -36,10 +37,10 @@ converted to the other by ordinary compaction.
 | **`vlog_segment_bytes`** | 4 MiB | 16 MiB | 64 MiB | 256 MiB |
 | `page_codec` | **0** | 0 | 0 | 0 |
 | filter bits, upper / last | 12 / 10 | 14 / 10 | 16 / 10 | 16 / 10 |
-| **`vlog_space_target_pct`** | 120 | 130 | 150 | 150 |
-| **`locality_debt_pct`** | 20 | 20 | 20 | 25 |
+| **`space_budget_pct`** | 150 | 150 | 150 | 150 |
+| **`maint_pace`** | 4 | 4 | 4 | 4 |
+| **`compaction_jobs`** | 1 | 2 | 4 | 8 |
 | **`readahead_window`** | 128 | 256 | 256 | 1024 |
-| `compaction_threads` | 1 | 2 | 4 | 8 |
 | **`compaction_step_bytes`** | 256 KiB | 1 MiB | 8 MiB | 32 MiB |
 | **`max_foreground_stall_ms`** | **8** | 8 | 25 | 100 |
 | Argon2id `t_cost` / `m_cost_kib` / `parallelism` | 3 / 64 MiB / 1 | 3 / 128 MiB / 2 | 4 / 256 MiB / 4 | 4 / 256 MiB / 4 |
@@ -62,37 +63,16 @@ because **a reader MUST decode a compressed page whatever this row says**.
 
 ### 2.1 `mobile` — read latency, memory, and never dropping a frame
 
-**`vlog_min` at its ceiling is the defining choice.** Documents stay inline, so
-a point read costs **one** I/O rather than two, and there is no scan-locality
-problem to manage at all. Only genuine attachments — images, audio, blobs —
-separate, and those are exactly the values that should not be re-merged.
-
-The number is **1024**, not 4096. `vlog_min` MUST be ≤ `page_size / 4`
-(`00-conventions.md` §8), which is the largest value a leaf cell can hold, and
-`mobile` uses 4 KiB pages. An earlier draft said 4096 here, which would have sent
-every value between 1 KiB and 4 KiB into an overflow chain — two I/Os, exactly
-the cost inlining was chosen to avoid, and the opposite of what the number was
-meant to buy.
-
-1024 still keeps the documents this format is shaped for inline: the assumed
-20-field, ~500-byte document (`design/performance-model.md` §1) sits comfortably
-under it, and so does the great majority of what a note, journal or contacts app
-stores. An application that genuinely wants a higher threshold raises `page_size`
-at creation — 8 KiB pages give a 2048-byte ceiling — and pays for it in page
-cache granularity, which is the honest trade rather than a number that cannot be
-honoured.
-
-The justification is arithmetic, not taste. Key–value separation buys write
-amplification; a phone-scale workload writes single-digit megabytes a day, so
-the saving is a few tens of megabytes a day of device traffic — invisible
-against a 128 GB device's endurance. What a phone user *does* feel is a 400 µs
-random read on every document fetch, and paying two of those instead of one is a
-real, visible regression on exactly the operation a note or journal app performs
-most.
+**CFF 2.0: every value over 64 bytes is separated, on phones too.** CFF 1.x
+kept documents inline on `mobile` to save one random read per document fetch.
+CFF 2.0 trades that read for write amplification and space under 1.5× live
+(§2.5), which on a phone also means less flash wear and a smaller app footprint.
+Whether `mobile` should keep a higher `inline_max` is an open question for N1
+review; the format allows any value up to `page_size / 4`.
 
 The rest follows from memory and thermals:
 
-- **One memtable shard, one compaction thread.** An embedded database on a
+- **One memtable shard, one compaction job.** An embedded database on a
   phone usually shares its execution context with the UI, and on a runtime with
   no shared-memory threads there is nothing to shard *across* — sharding would
   cost memory and buy nothing. (Flutter is the worked example; the constant is
@@ -102,8 +82,6 @@ The rest follows from memory and thermals:
 - **Small segments (2 MiB) and small compaction steps (256 KiB)** so compaction
   is fine-grained and interruptible.
 - **`max_foreground_stall_ms = 8`**, half a frame. See §4.
-- **`vlog_space_target_pct = 120`** — storage is scarce and shared with photos;
-  space matters more than the GC work it costs.
 - **Compaction only when idle or charging.** See §5.
 - **Argon2id at 64 MiB, not 256.** Password stretching is the one moment an
   encrypted `mobile` database wants far more memory than its whole steady-state
@@ -114,15 +92,14 @@ The rest follows from memory and thermals:
 
 ### 2.2 `tablet` — the same shape, with room
 
-Larger datasets and a bigger battery, so a middle setting: separation begins at
-1 KiB, two shards, two compaction threads, Zstd at the last level. Still
+Larger datasets and a bigger battery, so a middle setting: two shards, two
+compaction jobs, Zstd at the last level. Still
 frame-budget-aware, because tablets run the same Flutter UI.
 
 ### 2.3 `desktop` — the balanced default
 
-The profile the rest of this specification quotes. Eight memtable shards, four
-compaction threads, continuous paced compaction, 8 KiB pages, and separation at
-a quarter page.
+The profile the rest of this specification quotes. Eight memtable shards, up to
+four compaction jobs at once, continuous paced maintenance, 8 KiB pages.
 
 ### 2.4 `server` — throughput
 
@@ -130,39 +107,22 @@ a quarter page.
 `tier_width = 6`), a 1024-entry readahead window, and a 100 ms foreground stall
 allowance because there is no frame budget to protect.
 
-### 2.5 `vlog_min` is at its ceiling in every profile, and that is a change
+### 2.5 Separation at 64 bytes, compression on, file ≤ 1.5× live (CFF 2.0)
 
-`desktop` and `server` separated at **256 bytes** until this revision. §2.1's
-argument for `mobile` was written as if it were a phone argument — 400 µs random
-reads, a UI thread — and it is not. It is an argument about **document
-databases**, and it applies wherever one runs:
+CFF 1.x put `vlog_min` at a quarter page in every profile, so documents stayed
+inline and every compaction rewrote them: measured P2 steady WA 6.45 (R/J) and
+10.3 (D) at 4 GB, 10.8 at 40 GB (`reference/bench/RESULTS.md` §9–§10), with the
+file at ~2.8× live. CFF 2.0 (human decision 12-08) inverts the choice:
 
-- §1 of `design/performance-model.md` fixes this format's reference document at
-  20 fields and ~500 bytes; encoded, the one the benchmarks use is **639
-  bytes**. At `vlog_min = 256` that document is separated. Every write of one
-  costs a `pwrite` of its own, every read of one costs a second fetch, and a
-  `vlog_segment_bytes` extent — 64 MiB on `desktop` — is preallocated to hold
-  what fits in the tree.
-- Measured on the CRUD matrix at 20 000 such documents, moving the cut-off above
-  the document was worth **2.5× on create and 2× on point read**, and took the
-  file from 137 MB to a size dominated by real data rather than by reserved
-  value-log space.
-- What separation buys is write amplification, and that is worth buying for
-  **attachments** — an image, an audio clip, a blob — which is what
-  `blob_threshold` and the value log are for. It is not worth two I/Os per
-  document fetch on the operation an application performs most.
+- values over `inline_max = 64` go to the value log, written once and moved
+  only by collection (`04-segments.md` §6);
+- value-log records are compressed (LZ4) unless the file is encrypted;
+- the whole file is held at `space_budget_pct = 150` % of live logical bytes,
+  a MUST (`04-segments.md` §6.7).
 
-So every profile now sits at the ceiling `00-conventions.md` §8 sets:
-`page_size / 4`, which is 1024 at 4 KiB, 2048 at 8 KiB and 4096 at 16 KiB. An
-application whose values are genuinely large still gets separation, because they
-exceed the threshold; an application storing documents no longer pays for a
-value log it does not need.
-
-**This changes nothing about the format.** `vlog_min` is a superblock field and
-a *writer's* choice (§3): a file written under the old constant and one written
-under the new one are the same format, mutually readable, and either converts to
-the other by ordinary compaction. A reader MUST continue to resolve a `vlog`
-cell of any size.
+The model (`04-segments.md` §6.10) puts P2 1000 B at WA ≈ 1.9 incompressible and
+≈ 0.9 for JSON-like documents. The price is a second read on a point lookup of
+a separated value, which G4 (`PLAN.md`) holds to today's p50.
 
 ## 3. Profiles are a writer's choice, never a reader's
 
@@ -172,7 +132,7 @@ because of it.
 
 Every profile-dependent constant is either:
 
-- recorded in the superblock as its own field (`vlog_min`, `fanout`,
+- recorded in the superblock as its own field (`inline_max`, `fanout`,
   `l0_trigger`, `tier_width`, `overlap_bound`, `page_size`, …), so a reader uses
   the *value*, never the profile name; or
 - purely about the writer's runtime behaviour (thread counts, pacing, stall
@@ -241,8 +201,9 @@ Existing data converts **lazily, through ordinary compaction**:
 
 | change | how existing data converts |
 |---|---|
-| `vlog_min` lowered | values above the new threshold move to the value log as segments are rewritten; until then they stay inline, which is always valid |
-| `vlog_min` raised (e.g. mobile → desktop, or a file written before §2.5) | values below the new threshold are re-inlined during compaction; the vacated value-log segments become garbage and are collected |
+| `inline_max` lowered | values above the new threshold move to the value log as segments are rewritten; until then they stay inline, which is always valid |
+| `inline_max` raised | values at or below the new threshold are re-inlined during compaction (the counters move as for a write, `04-segments.md` §6.7); the vacated records are collected |
+| `space_budget_pct` | the next commits are held to the new bound; lowering it starts collection, with backpressure (`10-transactions.md` §6) |
 | `fanout`, `tier_width`, `overlap_bound` | the next compactions produce the new shape |
 | filter bits | new segments get the new rate; old segments keep theirs |
 | `page_codec` | per page, so a mixture is normal |

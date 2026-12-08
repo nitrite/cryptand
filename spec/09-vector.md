@@ -114,7 +114,7 @@ of losing the distance ordering; the descriptor records which via
 `params.neighbours_sorted`.
 
 An adjacency record for a typical degree of 32 is under 100 bytes, so it may sit
-either side of `vlog_min`. A writer SHOULD keep adjacency records **inline** —
+either side of `inline_max` (64 in every profile, so usually above it). A writer SHOULD keep adjacency records **inline** —
 set the tree's `params.inline_values = true` — because the graph is read
 randomly and hot, and an extra value-log indirection per hop is the worst place
 in the format to spend one. Vectors themselves are not values in a tree at all;

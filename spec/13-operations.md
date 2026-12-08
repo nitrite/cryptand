@@ -201,8 +201,7 @@ An implementation MUST expose, and all MUST be incremental and resumable
 | | |
 |---|---|
 | `compact(range?)` | full or ranged compaction to the last level |
-| `collect()` | a value-log GC pass |
-| `cluster()` | drive `locality_debt` back under its bound (`04-segments.md` §6.9) |
+| `collect()` | run collection jobs (`04-segments.md` §6.8) until no segment has dead bytes |
 | `shrink()` | relocate live extents downward and truncate the file |
 | `reprofile()` | convert to the current profile's constants (`12-profiles.md` §6) |
 | `encrypt()` / `decrypt()` | convert the file's pages to or from encrypted, page by page (`14-security.md` §8.3) |
@@ -243,8 +242,7 @@ its page path, until phase 9 — which is why this paragraph exists.
 |---|---|
 | `live_bytes` / `allocated_bytes` | space amplification |
 | `vlog_live_bytes` / `vlog_allocated_bytes` | value-log amplification against its target |
-| **`locality_debt`** | `04-segments.md` §6.9 — live value bytes in surplus runs. **This is the number that predicts scan decay**, and it has to be the run-based definition: the earlier flag-based one read 0 % on a database whose scans had already degraded 2.1× |
-| `vlog_live_runs` / `vlog_ideal_runs` | the raw counts behind it: how many value-log runs a key-ordered scan interleaves, against how many the live data needs |
+| **`space_used` / `space_bound`** | `04-segments.md` §6.7: `used` against `space_budget_pct / 100 × max(L, space_floor)`; above 1 is a violation, and the backpressure delay rises from `space_budget_pct − 10` |
 | `pinned_by_snapshots` / `pinned_by_checkpoints` | why space is not being reclaimed. **Not derivable as `allocated − live`**: a live snapshot's effect is to stop superseded versions from *becoming* dead, so the bytes it pins never enter that difference and the obvious derivation reads **0** on a database holding a large pinned set. Accumulate it where the retention decision is made — the bytes of every entry a compaction kept solely because `10-transactions.md` §5's condition 2 was not met |
 | `unencrypted_pages` | 0 on a fully encrypted file; non-zero mid-conversion. An implementation MUST NOT report a database as encrypted while this is above 0 (`14-security.md` §8.3) |
 | `nonces_allocated` / `nonce_floor` | headroom to the next published floor (`14-security.md` §4.1) |
@@ -304,9 +302,9 @@ is what a cache requires.
 | `compaction_backlog_bytes` | |
 | **`unavailable_ranges`** | key ranges §4 has taken out of service after a checksum failure, and the trees they affect. **0 is the normal state.** Without it §4's containment is observable only by *hitting* it: a caller has no way to ask whether the database is whole, so a partially-available database looks identical to a healthy one until a read happens to land in the hole. An implementation MUST expose the count and SHOULD expose the ranges |
 
-`value_reads_per_scanned_row` and `locality_debt` deserve emphasis: they are the
-two numbers that detect the format's most insidious failure mode — a database
-whose scans decay with age — long before a user notices.
+`value_reads_per_scanned_row` deserves emphasis: it detects the format's most
+insidious failure mode — a database whose scans decay with age — long before a
+user notices.
 
 ## 7. Change feed
 
