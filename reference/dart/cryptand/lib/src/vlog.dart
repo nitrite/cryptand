@@ -400,7 +400,7 @@ final class VlogSegment {
     final keep = (dataOffset + bytes + pageSize - 1) ~/ pageSize;
     final have = pageCount;
     if (keep < have) {
-      if (startPage >= 2) store.freeExtent(startPage + keep, have - keep);
+      if (startPage >= 2) store.freeTrimmed(startPage + keep, have - keep, startPage);
       _pages = keep;
     }
     clustered = claimClustered && _orderHolds;

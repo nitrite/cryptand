@@ -25,10 +25,16 @@ void main() {
       }
       await e.commit();
       await e.close();
-      if (cycle == 100) at100 = File(path).lengthSync();
+      if (cycle == 100) {
+        // 04 §6.7 measures used pages; free holes too small for a new
+        // segment's capacity extent are not growth.
+        final x = (await DatabaseFile.open(path)).engine;
+        at100 = (x.store.pageCount - x.store.freedPages) * x.store.pageSize;
+        await x.close();
+      }
     }
-    final len = File(path).lengthSync();
     final e = (await DatabaseFile.open(path)).engine;
+    final len = (e.store.pageCount - e.store.freedPages) * e.store.pageSize;
     for (var i = 0; i < 256; i++) {
       expect(
           e.get(16, CNitriteId(i)), Uint8List(4096)..fillRange(0, 4096, 149));

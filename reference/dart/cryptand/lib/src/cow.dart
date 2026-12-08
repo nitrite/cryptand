@@ -549,6 +549,21 @@ final class PageStore {
   /// (commit tag, pages). Written into tree 1 as free; never allocated here.
   final Map<int, (int, int)> held = {};
 
+  /// 04 §6.2 / 01 §6 exception: pages a value-log seal trims are reclaimable
+  /// in the same commit (no snapshot reads past `bytes`); at the file end they
+  /// are cut off at once, so the next allocation reuses them.
+  void freeTrimmed(int startPage, int pages, int segStart) {
+    if (pages <= 0) return;
+    final u = _unpublished[segStart];
+    if (u != null) _unpublished[segStart] = startPage - segStart;
+    if (startPage + pages == _pageCount) {
+      _pageCount = startPage;
+      if (file == null) _pages.length = startPage;
+      return;
+    }
+    _free[(0, startPage)] = pages;
+  }
+
   void free(int pageId) {
     if (pageId != 0) freeExtent(pageId, 1);
   }

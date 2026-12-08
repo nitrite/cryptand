@@ -91,7 +91,11 @@ extension EngineRepair on Engine {
         page++;
         continue;
       }
-      final pages = h.extentPages < 1 ? 1 : h.extentPages;
+      // A value-log head keeps its full capacity (04 §6.2): a seal trims the
+      // tail and the pages are reused, so step past the head only.
+      final pages = h.extentPages < 1 || h.pageType == PageType.vlogSegment
+          ? 1
+          : h.extentPages;
       if (h.pageType != PageType.segmentHeader || isFree(page)) {
         page += pages;
         continue;
