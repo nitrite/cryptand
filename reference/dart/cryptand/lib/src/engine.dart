@@ -670,7 +670,9 @@ final class Engine {
   int _batchLogical = 0;
   final List<_Job> _running = [];
   bool _inMaint = false;
-  bool _noForcedFlush = false;
+
+  /// 04 §6.7 `live_key_bytes` (superblock offset 200), exact.
+  int liveKeyBytes = 0;
   Durability _maintDurability = Durability.sync;
 
   /// Superblock `compaction_jobs` (04 §5.1).
@@ -1134,7 +1136,9 @@ final class Engine {
           'a range delete needs start < end; the interval is half-open');
     }
     // 04 §6.7: every covered VLOG record dies with the range.
-    for (final (_, rec) in _liveIn(treeId, startCke, endCke)) {
+    for (final (k, rec) in _liveIn(treeId, startCke, endCke)) {
+      liveKeyBytes -= _Maintain._keyShare(
+          rec.op, rec.valueKind, rec.value.length, k.length);
       if (rec.valueKind == ValueKind.vlog) {
         vlog.markDead(VlogPointer.decode(rec.value));
       }
@@ -1186,6 +1190,7 @@ final class Engine {
     final seq = _nextSeq++;
     final ik = internalKey(treeId, cke, seq, Op.put);
     _memPut(ik, ValueKind.empty, Uint8List(0), null);
+    liveKeyBytes += cke.length; // 04 §6.7
     _touch(treeId, cke);
     _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     _feed(treeId, seq, 'put', cke, key);
@@ -1219,6 +1224,7 @@ final class Engine {
           _accountOverwrite(userKeyPrefix(w.treeId, w.cke)); // 04 §6.7
           _memPut(ik, w.isDelete ? ValueKind.empty : ValueKind.inline,
               w.isDelete ? Uint8List(0) : w.value, null);
+          if (!w.isDelete) liveKeyBytes += w.cke.length + w.value.length;
           _batchLogical +=
               w.cke.length + (w.isDelete ? 0 : w.value.length); // 10 §6.1
           _touch(w.treeId, w.cke);
@@ -1257,6 +1263,9 @@ final class Engine {
       stored = encodedValue;
     }
     _memPut(ik, kind, stored, expiryMs);
+    if (op != Op.delete) {
+      liveKeyBytes += cke.length + (kind == ValueKind.vlog ? 0 : stored.length);
+    }
     _touch(treeId, cke);
     if (_liveTransactions > 0) {
       _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
@@ -1350,7 +1359,7 @@ final class Engine {
     // commit, none/os never.
     final sequenced = _nextSeq - 1;
     if (_memBytes > _memBudget ||
-        (!_noForcedFlush &&
+        (!_inMaint &&
             (durability == Durability.sync || durability == Durability.full))) {
       _flushS();
     }
@@ -1902,6 +1911,11 @@ final class Engine {
     }
     high = end;
     final room = old.length + 8;
+    // Tree 1's own pages just above the live data: cut above them instead
+    // (they are freed below the cut once the new free tree is written).
+    for (final p in old) {
+      if (p >= high && p < high + room) high = p + 1;
+    }
     if (high + room >= store.pageCount ||
         old.any((p) => p >= high && p < high + room)) {
       return false;

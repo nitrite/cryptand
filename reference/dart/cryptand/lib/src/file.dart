@@ -288,6 +288,7 @@ abstract final class DatabaseFile {
       vlogSegmentBytes: e.vlog.segmentBytes,
       spaceBudgetPct: e.spaceBudgetPct,
       valueCodec: e.vlog.valueCodec,
+      liveKeyBytes: e.liveKeyBytes,
       writerId: writerId ?? e.writerId,
       // Set once at creation and carried, as Rust and Java do.
       createdUtcMs: e.superblock?.createdUtcMs ??
@@ -988,6 +989,7 @@ abstract final class DatabaseFile {
         rootNonces: sb.rootNonces,
       );
       e.vlog.valueCodec = sb.valueCodec;
+      e.liveKeyBytes = sb.liveKeyBytes;
       e
         ..databaseUuid = Uint8List.fromList(sb.databaseUuid)
         ..restoreCounters(

@@ -121,6 +121,10 @@ final class _CJob implements _Job {
           write = false; // 04 §5 tombstone / expiry rule, condition 3 by level
           if (rec.valueKind == ValueKind.blob) deadBlobs.add(rec.value);
           // 04 §6.7: an expired newest version is subtracted when dropped.
+          if (expired) {
+            e.liveKeyBytes -= _Maintain._keyShare(rec.op, rec.valueKind,
+                rec.value.length, ik.length - 13);
+          }
           if (expired && rec.valueKind == ValueKind.vlog) {
             e.vlog.markDead(VlogPointer.decode(rec.value));
           }
@@ -263,12 +267,7 @@ final class _GJob implements _Job {
       budget -= len;
       n += len;
     }
-    e._noForcedFlush = true; // 10 §6.1: a move_step commit never forces D
-    try {
-      e._maintCommit(); // ordinary commit: no credit, no nested maintain()
-    } finally {
-      e._noForcedFlush = false;
-    }
+    e._maintCommit(); // ordinary commit: no credit, never forces step D
     if (next >= entries.length) done = true;
     return n;
   }
@@ -620,9 +619,20 @@ extension _Maintain on Engine {
 
   /// 04 §6.7 at write time: the key's current entry, if a VLOG pointer, dies.
   void _accountOverwrite(Uint8List userPrefix) {
+    final ckeLen = userPrefix.length - 4; // 4-byte tree id, then the CKE key
     final cur = _winnerAt(userPrefix, null, expiry: false);
-    if (cur != null && cur.valueKind == ValueKind.vlog) {
+    if (cur == null) return;
+    liveKeyBytes -= _keyShare(cur.op, cur.valueKind, cur.value.length, ckeLen);
+    if (cur.valueKind == ValueKind.vlog) {
       vlog.markDead(VlogPointer.decode(cur.value));
     }
+  }
+
+  /// 04 §6.7 `live_key_bytes` share of one entry: CKE key + inline value;
+  /// a VLOG (or blob) pointer adds no value bytes, a tombstone counts 0.
+  static int _keyShare(int op, int kind, int valueLen, int ckeLen) {
+    if (op == Op.delete || op == Op.rangeDelete) return 0;
+    final inline = kind == ValueKind.vlog || kind == ValueKind.blob ? 0 : valueLen;
+    return ckeLen + inline;
   }
 }

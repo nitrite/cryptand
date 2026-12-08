@@ -103,7 +103,7 @@ void main() {
   });
 
   for (final encrypted in [false, true]) {
-    test(skip: 'open spec gap 18: a sealed vlog segment keeps its whole capacity extent, so nothing above it can move down', 
+    test(
         'F-154: shrink relocates live extents down and truncates the file'
         '${encrypted ? ' (encrypted)' : ''}', () async {
       // Before the fix Dart's shrink() truncated nothing: a settled 10^6 file

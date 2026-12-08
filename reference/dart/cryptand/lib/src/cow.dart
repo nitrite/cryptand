@@ -230,7 +230,19 @@ final class PageStore {
   /// tree (F-220) is one reused under a reader.
   Uint8List readBound(int pageId, int nonce, {int? treeId}) {
     final raw = readClear(pageId);
-    final h = PageHeader.read(raw, pageId: pageId);
+    final PageHeader h;
+    try {
+      h = PageHeader.read(raw, pageId: pageId);
+    } on CorruptionException {
+      // A linked page now zero, under a reader's snapshot: freed, cut off the
+      // file and regrown since (F-220), not damage.
+      if (readCeiling != null && raw.every((b) => b == 0)) {
+        throw CorruptionException(
+            'page $pageId is zero: reclaimed under this reader (13 §8): reopen',
+            pageId: pageId);
+      }
+      rethrow;
+    }
     readNonce = h.nonce;
     // Tampering (a replayed write) is reported as such before anything else.
     checkNonce(pageId, nonce);

@@ -165,6 +165,7 @@ final class VlogSegment {
         codec: codec,
         store: store)
       ..startPage = startPage;
+    if (sealed && pages < s.pageCount) s._pages = pages; // trimmed at seal
     if (capacity < 0 || s.pageCount != pages) {
       throw CorruptionException(
           'value-log segment $id: capacity $capacity does not fit $pages pages');
@@ -172,6 +173,10 @@ final class VlogSegment {
     if (bytes < 0 || bytes > capacity) {
       throw CorruptionException(
           'value-log segment $id: watermark $bytes past capacity $capacity');
+    }
+    if (pages * store.pageSize < dataOffset + bytes) {
+      throw CorruptionException(
+          'value-log segment $id: watermark $bytes past its $pages pages');
     }
     s.bytes = bytes;
     s.records = records;
@@ -242,7 +247,10 @@ final class VlogSegment {
   /// open segments first, so a segment never mixes framings.
   bool encrypted = false;
 
-  int get pageCount => (dataOffset + capacity + pageSize - 1) ~/ pageSize;
+  /// Pages of the extent: the whole capacity, until sealing frees the tail.
+  int get pageCount =>
+      _pages ?? (dataOffset + capacity + pageSize - 1) ~/ pageSize;
+  int? _pages;
   int get remaining => capacity - bytes;
 
   void _writeHeadPage() {
@@ -387,6 +395,14 @@ final class VlogSegment {
   void seal({required bool claimClustered, required int seq}) {
     sealed = true;
     sealedSeq = seq; // 04 §6.7: next_seq when sealed
+    // 04 §6.2 (CFF 2.0): the whole pages past data_offset + bytes are freed
+    // and tree 7's `pages` lowered; the head's capacity stays (identity).
+    final keep = (dataOffset + bytes + pageSize - 1) ~/ pageSize;
+    final have = pageCount;
+    if (keep < have) {
+      if (startPage >= 2) store.freeExtent(startPage + keep, have - keep);
+      _pages = keep;
+    }
     clustered = claimClustered && _orderHolds;
   }
 
