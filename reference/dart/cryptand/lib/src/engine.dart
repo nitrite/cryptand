@@ -247,11 +247,11 @@ final class LevelPolicy {
 final class Engine {
   Engine({
     this.pageSize = 8192, // Profile.desktop.pageSize, the default profile
-    int? vlogMin,
+    int? inlineMax,
     this.memtableEntries = 20000,
     this.policy = const LocalityPolicy(),
     this.levels = LevelPolicy.desktop,
-    this.vlogSpaceTargetPct = 150,
+    this.spaceBudgetPct = 150,
     this.localityDebtPct = 20,
     this.filters = true,
     this.earlyExit = true,
@@ -264,9 +264,7 @@ final class Engine {
     int checkpointRoot = 0,
     int changefeedRoot = 0,
     List<int> rootNonces = const [0, 0, 0, 0, 0, 0, 0],
-  })  : // F-140: 00 §8 caps vlog_min at page_size / 4, the value every
-        // profile uses (12 §2.5).
-        vlogMin = vlogMin ?? pageSize ~/ 4,
+  })  : inlineMax = inlineMax ?? 64, // 04 §6.5, every profile
         store = store ?? PageStore(pageSize: pageSize) {
     vlog = ValueLog(
       pageSize: pageSize,
@@ -310,7 +308,7 @@ final class Engine {
   final int pageSize;
 
   /// `spec/00-conventions.md` §8: MUST be ≤ page_size / 4.
-  final int vlogMin;
+  final int inlineMax;
   final int memtableEntries;
 
   /// §3.1 (F-161): compaction outputs are capped at this many bytes; null
@@ -342,7 +340,7 @@ final class Engine {
   /// `vlog_space_target_pct` (`spec/01-container.md` §2). Crossing it is what
   /// triggers a cold-tier collection, which is also what restores clustering
   /// across compactions.
-  final int vlogSpaceTargetPct;
+  final int spaceBudgetPct;
 
   /// `locality_debt_pct` (`spec/01-container.md` §2, `spec/04-segments.md`
   /// §6.9). The ceiling on the fraction of live value bytes in surplus runs.
@@ -1214,7 +1212,7 @@ final class Engine {
     if (op == Op.delete) {
       kind = ValueKind.empty;
       stored = Uint8List(0);
-    } else if (encodedValue.length >= vlogMin) {
+    } else if (encodedValue.length > inlineMax) { // 04 §6.5
       // §6.6: FIRST for a key this writer has not seen, WARM once it has.
       final h = Object.hashAll(cke);
       final heat = _seen.add(h) ? HeatClass.first : HeatClass.warm;
@@ -1477,7 +1475,7 @@ final class Engine {
         Bound('memtable_entries', _memtable.length, memtableEntries,
             memtableEntries * 2),
         Bound('vlog_space_amplification', vlog.spaceAmplification,
-            vlogSpaceTargetPct / 100, 2 * vlogSpaceTargetPct / 100),
+            spaceBudgetPct / 100, 2 * spaceBudgetPct / 100),
         Bound('locality_debt', (_boundsDebt ??= vlog.localityDebt) * 100,
             localityDebtPct,
             2 * localityDebtPct),
@@ -2491,7 +2489,7 @@ final class Engine {
   /// at P2: the cap is on live bytes moved, not bytes read).
   void _collectOverSpaceTarget() {
     if (_spacing != null || _spaceDue.isNotEmpty) return; // one in progress
-    if (vlog.allocatedBytes * 100 <= vlog.liveBytes * vlogSpaceTargetPct) {
+    if (vlog.allocatedBytes * 100 <= vlog.liveBytes * spaceBudgetPct) {
       return;
     }
     final victims = vlog.segments.values

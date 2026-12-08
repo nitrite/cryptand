@@ -281,13 +281,12 @@ abstract final class DatabaseFile {
       featuresOptional: e.featuresOptional,
       nextNonce: e.nonces?.publishedWatermark ?? 0,
       keyslots: keyslots ?? _keyslots[db.engine],
-      vlogMin: e.vlogMin,
+      inlineMax: e.inlineMax,
       l0Trigger: e.levels.l0Trigger,
       tierWidth: e.levels.tierWidth,
       overlapBound: e.levels.overlapBound,
       vlogSegmentBytes: e.vlog.segmentBytes,
-      vlogSpaceTargetPct: e.vlogSpaceTargetPct,
-      localityDebtPct: e.localityDebtPct,
+      spaceBudgetPct: e.spaceBudgetPct,
       writerId: writerId ?? e.writerId,
       // Set once at creation and carried, as Rust and Java do.
       createdUtcMs: e.superblock?.createdUtcMs ??
@@ -320,9 +319,9 @@ abstract final class DatabaseFile {
     int parallelism = 1,
     String label = 'keyslot 0',
     int? vlogSegmentBytes,
-    int? vlogMin,
+    int? inlineMax,
   }) async {
-    vlogMin ??= profile.vlogMin;
+    inlineMax ??= profile.inlineMax;
     final uuid = randomBytes(16);
     uuid[6] = (uuid[6] & 0x0F) | 0x40;
     uuid[8] = (uuid[8] & 0x3F) | 0x80;
@@ -336,7 +335,7 @@ abstract final class DatabaseFile {
     final e = Engine(
         pageSize: profile.pageSize,
         memtableEntries: memtableEntries,
-        vlogMin: vlogMin,
+        inlineMax: inlineMax,
         // The profile's value unless the caller names one. A value-log segment
         // extent is *preallocated*, so `mobile`'s 4 MiB is 4 MiB of file for
         // one separated value — which is right for a device and wrong for a
@@ -354,7 +353,7 @@ abstract final class DatabaseFile {
       pageCount: 2,
       profile: profile,
       pageCodec: profile.pageCodec,
-      vlogMin: vlogMin,
+      inlineMax: inlineMax,
       cipher: 1,
       featuresRequired: (1 << Feature.core) | (1 << Feature.cipher),
       databaseUuid: uuid,
@@ -964,7 +963,7 @@ abstract final class DatabaseFile {
 
       final e = Engine(
         pageSize: sb.pageSize,
-        vlogMin: sb.vlogMin,
+        inlineMax: sb.inlineMax,
         levels: LevelPolicy(
           l0Trigger: sb.l0Trigger,
           tierWidth: sb.tierWidth,
@@ -972,8 +971,7 @@ abstract final class DatabaseFile {
           levelCount: sb.levelCount,
           fanout: sb.fanout,
         ),
-        vlogSpaceTargetPct: sb.vlogSpaceTargetPct,
-        localityDebtPct: sb.localityDebtPct,
+        spaceBudgetPct: sb.spaceBudgetPct,
         vlogSegmentBytes: sb.vlogSegmentBytes,
         store: store,
         manifestRoot: sb.manifestRoot,

@@ -48,7 +48,7 @@ Future<({ScanResult fresh, ScanResult aged, int vlogSegments, double debt})> run
   final dict = benchDict();
   final e = Engine(
     pageSize: 4096,
-    vlogMin: 256,
+    inlineMax: 256,
     memtableEntries: 5000,
     policy: policy,
     cachePages: 256,

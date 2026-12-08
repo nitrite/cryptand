@@ -33,7 +33,7 @@ void main(List<String> args) async {
   final n = args.isNotEmpty ? int.parse(args[0]) : 20000;
   final secs = args.length > 1 ? int.parse(args[1]) : 10;
   final db = Database(engine: Engine(
-    pageSize: Profile.desktop.pageSize, vlogMin: Profile.desktop.vlogMin,
+    pageSize: Profile.desktop.pageSize, inlineMax: Profile.desktop.inlineMax,
     memtableEntries: 4096, levels: LevelPolicy.desktop));
   final e = db.engine;
   CValue key(int i) => CNitriteId(snowflakeId(i));

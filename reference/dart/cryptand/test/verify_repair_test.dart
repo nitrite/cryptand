@@ -39,7 +39,7 @@ void main() {
   Future<Engine> seeded({int n = 600}) async {
     final e = Engine(
         memtableEntries: 100,
-        vlogMin: 128,
+        inlineMax: 128,
         segmentTargetBytes: 8192);
     for (var i = 0; i < n; i++) {
       await e.put(tree, CNitriteId(i), doc(dict, i));
@@ -148,7 +148,7 @@ void main() {
     });
 
     test('11.11 reports locality debt over its bound', () async {
-      final e = Engine(memtableEntries: 50, vlogMin: 128, localityDebtPct: 0);
+      final e = Engine(memtableEntries: 50, inlineMax: 128, localityDebtPct: 0);
       for (var i = 0; i < 300; i++) {
         await e.put(tree, CNitriteId(i % 30), doc(dict, i));
       }

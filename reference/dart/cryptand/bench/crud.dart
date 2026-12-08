@@ -91,7 +91,7 @@ void main(List<String> args) async {
   final db = Database(
       engine: Engine(
           pageSize: Profile.desktop.pageSize,
-          vlogMin: Profile.desktop.vlogMin,
+          inlineMax: Profile.desktop.inlineMax,
           memtableEntries: 4096,
           levels: LevelPolicy.desktop));
   final c = await db.createCollection('orders');

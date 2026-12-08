@@ -37,7 +37,7 @@ void main() {
     Future<Engine> seeded() async {
       // Small segments so the last level holds several of them: containment
       // is only observable when there is something left to serve.
-      final e = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
+      final e = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
       for (var i = 0; i < 2000; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -138,7 +138,7 @@ void main() {
   group('required metrics, section 6', () {
     test('every metric the chapter names is present', () async {
       // Section 6 is normative: "An implementation MUST expose the following."
-      final e = Engine(memtableEntries: 100, vlogMin: 128);
+      final e = Engine(memtableEntries: 100, inlineMax: 128);
       for (var i = 0; i < 500; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -155,7 +155,7 @@ void main() {
       // Section 6: "it has to be the run-based definition: the earlier
       // flag-based one read 0 % on a database whose scans had already degraded
       // 2.1x."
-      final e = Engine(memtableEntries: 100, vlogMin: 128);
+      final e = Engine(memtableEntries: 100, inlineMax: 128);
       for (var i = 0; i < 400; i++) {
         await e.put(tree, CNitriteId(i % 50), doc(dict, i));
       }
@@ -167,7 +167,7 @@ void main() {
     });
 
     test('space amplification is derivable and sane', () async {
-      final e = Engine(memtableEntries: 100, vlogMin: 128);
+      final e = Engine(memtableEntries: 100, inlineMax: 128);
       for (var i = 0; i < 300; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -199,7 +199,7 @@ void main() {
     });
 
     test('page_cache_hit_rate is measured from the segment counters', () async {
-      final e = Engine(memtableEntries: 100, vlogMin: 1024);
+      final e = Engine(memtableEntries: 100, inlineMax: 1024);
       for (var i = 0; i < 500; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -220,7 +220,7 @@ void main() {
     test('value_reads_per_scanned_row comes from the last scan', () async {
       // Section 6 singles this out: "Measured 0.100 when clustering is working
       // and 1.038 when it is not."
-      final e = Engine(memtableEntries: 200, vlogMin: 128);
+      final e = Engine(memtableEntries: 200, inlineMax: 128);
       for (var i = 0; i < 400; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -233,7 +233,7 @@ void main() {
     });
 
     test('compaction_backlog_bytes is 0 when every bound holds', () async {
-      final e = Engine(memtableEntries: 100, vlogMin: 1024);
+      final e = Engine(memtableEntries: 100, inlineMax: 1024);
       for (var i = 0; i < 500; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -249,7 +249,7 @@ void main() {
     });
 
     test('segments_probed_per_lookup is reported at p50 and p99', () async {
-      final e = Engine(memtableEntries: 100, vlogMin: 1024);
+      final e = Engine(memtableEntries: 100, inlineMax: 1024);
       for (var i = 0; i < 500; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -272,7 +272,7 @@ void main() {
     });
 
     test('unavailable_ranges surfaces containment in the metrics', () async {
-      final e = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
+      final e = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
       for (var i = 0; i < 1000; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }

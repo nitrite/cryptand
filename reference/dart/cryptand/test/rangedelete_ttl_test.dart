@@ -30,7 +30,7 @@ void main() {
 
   group('range deletes, section 2.5', () {
     Future<Engine> seeded({int n = 40}) async {
-      final e = Engine(memtableEntries: 1000, vlogMin: 1024);
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024);
       for (var i = 0; i < n; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -116,7 +116,7 @@ void main() {
       // The construction that matters: the segment holding the range delete
       // must NOT hold the deleted key as a point key, so its filter would
       // answer "absent" for that key.
-      final e = Engine(memtableEntries: 1000, vlogMin: 1024);
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024);
       for (var i = 0; i < 40; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -157,7 +157,7 @@ void main() {
 
   group('time to live, section 9', () {
     test('an expired entry is invisible, exactly as a DELETE', () async {
-      final e = Engine(memtableEntries: 1000, vlogMin: 1024)..nowMs = 1000;
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024)..nowMs = 1000;
       await e.put(tree, const CNitriteId(1), doc(dict, 1), expiryMs: 2000);
       await e.put(tree, const CNitriteId(2), doc(dict, 2)); // no expiry
       await e.flush();
@@ -172,7 +172,7 @@ void main() {
     test('expiry is evaluated at read time, so it is exact', () async {
       // Section 9: "Expiry is evaluated at read time, so it is exact
       // regardless of when compaction runs."
-      final e = Engine(memtableEntries: 1000, vlogMin: 1024)..nowMs = 1000;
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024)..nowMs = 1000;
       await e.put(tree, const CNitriteId(1), doc(dict, 1), expiryMs: 5000);
       await e.flush();
       await e.compact(); // compaction runs long before the deadline
@@ -187,7 +187,7 @@ void main() {
       // expiry to enforce anything security relevant, and MUST treat a
       // backwards clock jump as resurrecting entries rather than as
       // corruption."
-      final e = Engine(memtableEntries: 1000, vlogMin: 1024)..nowMs = 1000;
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024)..nowMs = 1000;
       await e.put(tree, const CNitriteId(1), doc(dict, 1), expiryMs: 2000);
       await e.flush();
       e.nowMs = 3000;
@@ -198,7 +198,7 @@ void main() {
     });
 
     test('compaction reclaims an expired entry once it is safe to', () async {
-      final e = Engine(memtableEntries: 1000, vlogMin: 1024)..nowMs = 1000;
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024)..nowMs = 1000;
       for (var i = 0; i < 20; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i), expiryMs: 2000);
       }
@@ -218,7 +218,7 @@ void main() {
     test('a snapshot taken before the deadline still sees the entry', () async {
       // Section 5: an expired entry may be dropped only when "its deadline is
       // older than the oldest live snapshot's wall-clock floor".
-      final e = Engine(memtableEntries: 1000, vlogMin: 1024)..nowMs = 1000;
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024)..nowMs = 1000;
       await e.put(tree, const CNitriteId(1), doc(dict, 1), expiryMs: 2000);
       await e.flush();
       final s = e.snapshot(nowMs: 1000);
@@ -233,7 +233,7 @@ void main() {
     });
 
     test('min_expiry is recorded so a picker can prefer expiring segments', () async {
-      final e = Engine(memtableEntries: 1000, vlogMin: 1024)..nowMs = 1000;
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024)..nowMs = 1000;
       await e.put(tree, const CNitriteId(1), doc(dict, 1), expiryMs: 9000);
       await e.put(tree, const CNitriteId(2), doc(dict, 2), expiryMs: 4000);
       await e.flush();

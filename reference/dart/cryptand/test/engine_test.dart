@@ -32,11 +32,11 @@ Uint8List docBytes(NameDict dict, int i) {
 }
 
 void main() {
-  test('F-140: the default vlog_min is within page_size / 4', () {
+  test('F-140: the default inline_max is within page_size / 4', () {
     for (final ps in [4096, 16384]) {
       final e = Engine(pageSize: ps);
-      expect(e.vlogMin, ps ~/ 4);
-      checkVlogMin(e.vlogMin, ps); // what DatabaseFile.save checks
+      expect(e.inlineMax, 64); // 04 §6.5 (CFF 2.0)
+      checkInlineMax(e.inlineMax, ps); // what DatabaseFile.save checks
     }
   });
 
@@ -196,7 +196,7 @@ void main() {
     });
 
     test('values below vlog_min stay inline', () async {
-      final e = Engine(vlogMin: 1024, memtableEntries: 100);
+      final e = Engine(inlineMax: 1024, memtableEntries: 100);
       for (var i = 0; i < 200; i++) {
         await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
       }
@@ -222,7 +222,7 @@ void main() {
     Future<({ScanResult fresh, ScanResult aged, Engine engine})> age(
         LocalityPolicy policy) async {
       final dict = benchDict();
-      // `vlogMin` below the 388-byte document **on purpose**. This test is
+      // `inlineMax` below the 388-byte document **on purpose**. This test is
       // about value-log locality — promotion, readahead, `locality_debt` — and
       // none of those mechanisms engages for a value that stays inline. Every
       // profile now sets `vlog_min` to a quarter page
@@ -232,7 +232,7 @@ void main() {
       // test measured nothing: `value pages 0`, ratio 1.0, and both bounds
       // trivially met.
       final e = Engine(
-          memtableEntries: 1000, policy: policy, cachePages: 64, vlogMin: 256);
+          memtableEntries: 1000, policy: policy, cachePages: 64, inlineMax: 256);
       for (var i = 0; i < docs; i++) {
         await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
       }
@@ -317,9 +317,9 @@ void main() {
       final e = Engine(
         memtableEntries: 1000,
         localityDebtPct: 1000, // never trigger on debt
-        vlogSpaceTargetPct: 1000000, // never trigger on space
+        spaceBudgetPct: 1000000, // never trigger on space
         cachePages: 64,
-        vlogMin: 256, // separated on purpose — see the note in `age`
+        inlineMax: 256, // separated on purpose — see the note in `age`
       );
       for (var i = 0; i < docs; i++) {
         await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
@@ -359,7 +359,7 @@ void main() {
       final dict = benchDict();
       final e = Engine(
           memtableEntries: 1000,
-          vlogMin: 1024,
+          inlineMax: 1024,
           levels: levels,
           earlyExit: early);
       final order = [for (var i = 0; i < 20000; i++) i]..shuffle(Random(7));

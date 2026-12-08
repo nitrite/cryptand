@@ -15,7 +15,7 @@ void main() {
     int mode(String p) => File(p).statSync().mode & 511;
 
     final plain = '${dir.path}/plain.cryptand';
-    await DatabaseFile.save(Database(engine: Engine(vlogMin: 256)), plain);
+    await DatabaseFile.save(Database(engine: Engine(inlineMax: 256)), plain);
     expect(mode(plain), 384);
 
     final enc = '${dir.path}/enc.cryptand';

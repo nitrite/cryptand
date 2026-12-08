@@ -27,7 +27,7 @@ String tmp(String tag) {
 /// decoder.
 Future<Uint8List> fixtureImage(String path) async {
   final db = Database(
-      engine: Engine(pageSize: 4096, memtableEntries: 60, vlogMin: 256));
+      engine: Engine(pageSize: 4096, memtableEntries: 60, inlineMax: 256));
   final c = await db.createCollection('orders');
   final idx = await c.createIndex(['country']);
   const countries = ['de', 'fr', 'uk', 'in', 'us'];

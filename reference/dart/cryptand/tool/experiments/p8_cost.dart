@@ -22,10 +22,10 @@ void main() {
   print('');
   print('policy                         ratio  v/row  segs  spaceAmp  valueWA  initial  promoted');
   for (final e in {
-    'debt trigger (20%)': Engine(pageSize:4096, vlogMin:256, memtableEntries:5000, localityDebtPct: 20),
-    'debt trigger (50%)': Engine(pageSize:4096, vlogMin:256, memtableEntries:5000, localityDebtPct: 50),
-    'space target only': Engine(pageSize:4096, vlogMin:256, memtableEntries:5000, localityDebtPct: 1000, vlogSpaceTargetPct: 150),
-    'no collection at all': Engine(pageSize:4096, vlogMin:256, memtableEntries:5000, localityDebtPct: 1000, vlogSpaceTargetPct: 1000000),
+    'debt trigger (20%)': Engine(pageSize:4096, inlineMax:256, memtableEntries:5000, localityDebtPct: 20),
+    'debt trigger (50%)': Engine(pageSize:4096, inlineMax:256, memtableEntries:5000, localityDebtPct: 50),
+    'space target only': Engine(pageSize:4096, inlineMax:256, memtableEntries:5000, localityDebtPct: 1000, spaceBudgetPct: 150),
+    'no collection at all': Engine(pageSize:4096, inlineMax:256, memtableEntries:5000, localityDebtPct: 1000, spaceBudgetPct: 1000000),
   }.entries) {
     final eng = e.value;
     for (var i = 0; i < n; i++) { eng.put(17, CNitriteId(snowflakeId(i)), doc(i)); }

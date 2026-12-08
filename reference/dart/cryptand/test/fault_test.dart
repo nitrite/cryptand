@@ -167,7 +167,7 @@ Future<Database> _create(String path, bool encrypted) async {
           engine: Engine(
               pageSize: Profile.desktop.pageSize,
               memtableEntries: 64,
-              vlogMin: Profile.desktop.vlogMin,
+              inlineMax: Profile.desktop.inlineMax,
               vlogSegmentBytes: Profile.desktop.vlogSegmentBytes)
             ..setProfile(Profile.desktop)),
       path);

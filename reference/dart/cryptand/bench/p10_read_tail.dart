@@ -56,7 +56,7 @@ Future<Shape> run(int docs,
     earlyExit: earlyExit,
     // Documents inline: this benchmark is about the key index, and a value-log
     // read would add a page fetch that has nothing to do with the read tail.
-    vlogMin: 1024,
+    inlineMax: 1024,
   );
   // Random insertion order: every memtable spans the whole key space, so the
   // L0 segments it flushes overlap each other and every level below.

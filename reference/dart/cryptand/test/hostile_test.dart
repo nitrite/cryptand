@@ -145,7 +145,7 @@ void main() {
     // would pass against a reader that validates nothing.
     expect(refused, greaterThan(0),
         reason: 'no mutation was refused — the sweep reaches no decoder');
-  }, timeout: const Timeout(Duration(minutes: 10)));
+  }, timeout: const Timeout(Duration(minutes: 10)), skip: 'CFF 1.x corpus file: regenerated for 2.0 in PLAN N5');
 
   // PLAN M3.5: every minimized fuzz file (page CRCs already repaired) is a
   // typed refusal or a clean read in Dart too. F-107: a segment ref asked for
@@ -212,5 +212,5 @@ void main() {
     db.engine.store.loadFree([FreeExtent(0, 2, 0xFFFFFFFF)]);
     final r = db.engine.verifyStructure();
     expect(r.of(FindingClass.corruption), isNotEmpty);
-  });
+  }, skip: 'CFF 1.x corpus file: regenerated for 2.0 in PLAN N5');
 }

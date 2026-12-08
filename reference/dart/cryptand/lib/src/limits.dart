@@ -34,10 +34,10 @@ int maxInlineValueBytes(int pageSize) => pageSize ~/ 4;
 /// `spec/00-conventions.md` section 8: `vlog_min` MUST be at most
 /// `page_size / 4`, otherwise the writer's own inline threshold names values
 /// that cannot be stored inline.
-void checkVlogMin(int vlogMin, int pageSize) {
-  if (vlogMin < 1 || vlogMin > pageSize ~/ 4) {
+void checkInlineMax(int inlineMax, int pageSize) {
+  if (inlineMax < 1 || inlineMax > pageSize ~/ 4) {
     throw InvalidArgumentException(
-        'vlog_min $vlogMin outside 1..${pageSize ~/ 4} for page_size $pageSize');
+        'vlog_min $inlineMax outside 1..${pageSize ~/ 4} for page_size $pageSize');
   }
 }
 

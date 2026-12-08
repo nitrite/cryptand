@@ -84,7 +84,7 @@ void main(List<String> args) async {
   // also what the Rust and Java `create` do underneath.
   final db = Database(engine: Engine(
       pageSize: Profile.desktop.pageSize,
-      vlogMin: Profile.desktop.vlogMin,
+      inlineMax: Profile.desktop.inlineMax,
       memtableEntries: 4096,
       levels: LevelPolicy.desktop));
   final r = await fill(db, n, true);
@@ -189,7 +189,7 @@ void main(List<String> args) async {
   final path2 = tmpPath('codec');
   final db2 = Database(engine: Engine(
       pageSize: Profile.desktop.pageSize,
-      vlogMin: Profile.desktop.vlogMin,
+      inlineMax: Profile.desktop.inlineMax,
       memtableEntries: 4096,
       levels: LevelPolicy.desktop));
   db2.engine.store.pageCodec = Codec.lz4;

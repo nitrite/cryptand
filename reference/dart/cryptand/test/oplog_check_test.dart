@@ -90,7 +90,7 @@ class _Run {
           Database(
               engine: Engine(
                   pageSize: profile.pageSize,
-                  vlogMin: profile.vlogMin,
+                  inlineMax: profile.inlineMax,
                   vlogSegmentBytes: profile.vlogSegmentBytes)
                 ..setProfile(profile)),
           path);

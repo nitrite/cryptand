@@ -14,7 +14,7 @@ class Lcg { Lcg(this.s); int s;
 
 void main() {
   final dict = benchDict();
-  final e = Engine(pageSize: 4096, vlogMin: 256, memtableEntries: 5000);
+  final e = Engine(pageSize: 4096, inlineMax: 256, memtableEntries: 5000);
   const n = 20000;
   Uint8List doc(int i) { final w = ByteWriter(); writeDoc(w, benchDoc(i), dict: dict); return w.takeBytes(); }
 

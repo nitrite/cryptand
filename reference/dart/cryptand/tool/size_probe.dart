@@ -11,7 +11,7 @@ void main(List<String> a) async {
   final seed = Database(
       engine: Engine(
           pageSize: profile.pageSize,
-          vlogMin: 512,
+          inlineMax: 512,
           vlogSegmentBytes: profile.vlogSegmentBytes)
         ..setProfile(profile));
   await seed.createCollection('c');

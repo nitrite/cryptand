@@ -59,12 +59,12 @@ void main(List<String> args) async {
   final n = int.parse(args[1]);
   final vlen = int.parse(args[2]);
   final mult = int.parse(args[3]);
-  final vlogMin = int.tryParse(Platform.environment['P2_VLOG_MIN'] ?? '');
+  final inlineMax = int.tryParse(Platform.environment['P2_VLOG_MIN'] ?? '');
   const profile = Profile.desktop;
   final seedDb = Database(
           engine: Engine(
               pageSize: profile.pageSize,
-              vlogMin: vlogMin ?? profile.vlogMin,
+              inlineMax: inlineMax ?? profile.inlineMax,
               vlogSegmentBytes: profile.vlogSegmentBytes)
             ..setProfile(profile));
   await seedDb.createCollection('c');
@@ -88,7 +88,7 @@ void main(List<String> args) async {
   }
 
   stdout.writeln('# p2 engine=cryptand-dart n=$n value_bytes=$vlen '
-      'overwrites=${n * mult} vlog_min=${e.vlogMin}');
+      'overwrites=${n * mult} vlog_min=${e.inlineMax}');
   for (var i = 0; i < n; i++) {
     value(i, 0, buf);
     await e.put(tree, CNitriteId(snowflakeId(i)), buf);

@@ -66,7 +66,7 @@ void main() {
   test('F-158: compaction keeps the page cache within its budget', () async {
     // Before the fix each compaction output was admitted whole: a 10^7 build
     // held a 100 MB output extent in a 64 MB cache.
-    final e = Engine(memtableEntries: 500)..pageCacheBytes = 64 << 10;
+    final e = Engine(memtableEntries: 500, inlineMax: 1024)..pageCacheBytes = 64 << 10;
     Uint8List v(int i) => Uint8List(100)..fillRange(0, 100, i % 251);
     for (var i = 0; i < 20000; i++) {
       await e.put(16, CNitriteId(i), v(i));
@@ -339,7 +339,7 @@ void main() {
         reason: 'interleaved moves fragmented the cold tier');
     await e.compact();
     expect(e.vlog.allocatedBytes * 100,
-        lessThanOrEqualTo(e.vlog.liveBytes * e.vlogSpaceTargetPct * 2),
+        lessThanOrEqualTo(e.vlog.liveBytes * e.spaceBudgetPct * 2),
         reason: 'space not reclaimed');
     for (var k = 0; k < n; k++) {
       expect(e.get(16, CNitriteId(k)),
@@ -357,7 +357,7 @@ void main() {
     final e = Engine(
         memtableEntries: 500,
         vlogSegmentBytes: 1 << 20,
-        vlogSpaceTargetPct: 1 << 20,
+        spaceBudgetPct: 1 << 20,
         localityDebtPct: 5,
         levels: const LevelPolicy(levelCount: 2))
       ..compactionStepBytes = 64 << 10;
