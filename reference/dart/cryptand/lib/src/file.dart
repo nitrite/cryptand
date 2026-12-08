@@ -287,6 +287,7 @@ abstract final class DatabaseFile {
       overlapBound: e.levels.overlapBound,
       vlogSegmentBytes: e.vlog.segmentBytes,
       spaceBudgetPct: e.spaceBudgetPct,
+      valueCodec: e.vlog.valueCodec,
       writerId: writerId ?? e.writerId,
       // Set once at creation and carried, as Rust and Java do.
       createdUtcMs: e.superblock?.createdUtcMs ??
@@ -676,7 +677,7 @@ abstract final class DatabaseFile {
                 recordOffset: off,
                 treeId: treeId,
                 nonceCounter: counter,
-                ciphertext: Uint8List.sublistView(raw, body + 12, crcAt - 16),
+                ciphertext: Uint8List.sublistView(raw, body + 21, crcAt - 16), // 04 §6.2: + seq, rflags
                 tag: Uint8List.sublistView(raw, crcAt - 16, crcAt));
             if (pt == null) {
               throw CorruptionException(
@@ -690,7 +691,7 @@ abstract final class DatabaseFile {
                 nonceCounter: counter,
                 body: pt);
             raw
-              ..setRange(body + 12, crcAt - 16, c.ciphertext)
+              ..setRange(body + 21, crcAt - 16, c.ciphertext)
               ..setRange(crcAt - 16, crcAt, c.tag);
             bd.setUint32(crcAt, crc32c(raw, body + 8, crcAt), Endian.little);
             write(base + off, Uint8List.sublistView(raw, off, next));
@@ -980,6 +981,7 @@ abstract final class DatabaseFile {
         changefeedRoot: sb.changefeedRoot,
         rootNonces: sb.rootNonces,
       );
+      e.vlog.valueCodec = sb.valueCodec;
       e
         ..databaseUuid = Uint8List.fromList(sb.databaseUuid)
         ..restoreCounters(
@@ -1066,7 +1068,6 @@ abstract final class DatabaseFile {
           final d = decodeValue(v) as CDoc;
           int u(String f) => ((d[f]! as CInt).magnitude).lo;
           bool b(String f) => (d[f] as CBool?)?.value ?? false;
-          Uint8List? by(String f) => (d[f] as CBytes?)?.value;
           seg = VlogSegment.fromExtent(
             store,
             u('start_page'),
@@ -1074,12 +1075,16 @@ abstract final class DatabaseFile {
             bytes: u('bytes'),
             records: u('records'),
             sealed: b('sealed'),
-            clustered: b('clustered'),
-            minKey: by('min_key'),
-            maxKey: by('max_key'),
+            sealedSeq: u('sealed_seq'),
             liveBytes: u('live_bytes'),
+            liveRaw: u('live_raw'),
             liveRecords: u('live_records'),
           );
+          if (u('stream') != seg.tier) {
+            // 04 §11 invariant 8b: head page and tree 7 agree on identity.
+            throw CorruptionException('value-log segment $id: tree 7 stream '
+                '${u('stream')}, head page ${seg.tier}');
+          }
         } on TypeError catch (e) {
           throw CorruptionException(
               'value-log stats entry has the wrong shape: $e');
@@ -1088,7 +1093,7 @@ abstract final class DatabaseFile {
         // open, every unsealed value-log segment is sealed at its durable
         // watermark and a fresh segment is opened for new writes. Unencrypted
         // that is housekeeping; encrypted, re-appending would reuse a nonce.
-        if (!seg.sealed) seg.seal(claimClustered: seg.clustered);
+        if (!seg.sealed) seg.seal(claimClustered: false, seq: sb.nextSeq);
         if (seg.id != id) {
           // §11 invariant 8b: a head page and a tree-7 entry that disagree on
           // `segment_id` is corruption.
@@ -1162,28 +1167,20 @@ abstract final class DatabaseFile {
   }
 }
 
-/// §6.7's record. Every field the chapter lists, with `min_key`/`max_key`
-/// present iff `clustered`.
+/// 04 §6.7's record (CFF 2.0): exactly the fields the chapter lists.
 Uint8List encodeVlogStats(VlogSegment v, {required int startPage}) {
-  final f = <String, CValue>{
+  return encodeValue(CDoc({
     'bytes': CInt.of(NumType.u64, v.bytes),
     'records': CInt.of(NumType.u64, v.records),
     'sealed': CBool(v.sealed),
-    'clustered': CBool(v.clustered),
+    'sealed_seq': CInt.of(NumType.u64, v.sealed ? v.sealedSeq : 0),
+    'stream': CInt.of(NumType.u8, v.tier),
     'start_page': CInt.of(NumType.u64, startPage),
     'pages': CInt.of(NumType.u32, v.pageCount),
     'live_bytes': CInt.of(NumType.u64, v.liveBytes),
+    'live_raw': CInt.of(NumType.u64, v.liveRaw),
     'live_records': CInt.of(NumType.u64, v.liveRecords),
-    'tier': CInt.of(NumType.u8, v.tier),
-    'heat': CInt.of(NumType.u8, v.heatClass),
-    'created_seq': CInt.of(NumType.u64, v.createdSeq),
-    'last_gc_seq': CInt.of(NumType.u64, 0),
-  };
-  if (v.clustered) {
-    if (v.minKey != null) f['min_key'] = CBytes(v.minKey!);
-    if (v.maxKey != null) f['max_key'] = CBytes(v.maxKey!);
-  }
-  return encodeValue(CDoc(f));
+  }));
 }
 
 bool _samePath(String a, String b) {

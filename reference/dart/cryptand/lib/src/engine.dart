@@ -248,6 +248,7 @@ final class Engine {
   Engine({
     this.pageSize = 8192, // Profile.desktop.pageSize, the default profile
     int? inlineMax,
+    int valueCodec = Codec.lz4, // 12 §1: every profile
     this.memtableEntries = 20000,
     this.policy = const LocalityPolicy(),
     this.levels = LevelPolicy.desktop,
@@ -272,6 +273,10 @@ final class Engine {
       cachePages: cachePages,
       store: this.store,
     );
+    vlog
+      ..nextSeq = (() => _nextSeq)
+      ..valueCodec = valueCodec;
+
     manifest =
         Manifest(this.store, root: manifestRoot, rootNonce: rootNonces[3]);
     freelist = CowTree(this.store,
@@ -1217,7 +1222,7 @@ final class Engine {
       final h = Object.hashAll(cke);
       final heat = _seen.add(h) ? HeatClass.first : HeatClass.warm;
       final ptr = vlog.append(
-          treeId: treeId, ckeKey: cke, value: encodedValue, heat: heat);
+          treeId: treeId, ckeKey: cke, value: encodedValue, seq: seq, heat: heat);
       kind = ValueKind.vlog;
       stored = ptr.encode();
     } else {
@@ -2156,12 +2161,14 @@ final class Engine {
   void _rewrite(VlogPointer ptr, Uint8List uk, Uint8List value, int? expiryMs) {
     final treeId = ByteData.sublistView(uk).getUint32(0);
     final cke = Uint8List.sublistView(uk, 4);
+    final seq = _nextSeq++;
     final moved = vlog.append(
         treeId: treeId,
         ckeKey: Uint8List.fromList(cke),
         value: value,
+        seq: seq,
         tier: VlogTier.cold);
-    final ik = internalKey(treeId, cke, _nextSeq++, Op.put);
+    final ik = internalKey(treeId, cke, seq, Op.put);
     _memtable[ik] = _Pending(ik, ValueKind.vlog, moved.encode(),
         expiryMs: expiryMs);
     _touch(treeId, cke);
@@ -2960,11 +2967,13 @@ final class Engine {
           expiryMs: rec.expiryMs);
     }
     final value = vlog.readValue(ptr);
-    final cke = parseInternalKey(rec.internalKey).cke;
+    final pik = parseInternalKey(rec.internalKey);
+    final cke = pik.cke;
     final moved = vlog.append(
       treeId: treeId,
       ckeKey: Uint8List.fromList(cke),
       value: value,
+      seq: pik.seq,
       tier: VlogTier.cold,
     );
     dead

@@ -24,6 +24,7 @@ import 'container.dart';
 import 'cow.dart';
 import 'crc32c.dart';
 import 'errors.dart';
+import 'lz4.dart';
 import 'security.dart';
 
 /// `spec/14-security.md` section 5.3 — the ring and the nonce source a
@@ -43,11 +44,17 @@ final class VlogCrypto {
   int allocate() => _allocate();
 }
 
-/// Value-log tiers, section 6.1.
+/// Value-log append streams, section 6.1 (CFF 2.0): head byte 36.
+/// `hot`/`cold` are the 1.x names, kept until N4 deletes the tiers.
 class VlogTier {
-  static const int hot = 0;
-  static const int cold = 1;
+  static const int write = 0;
+  static const int survivor = 1;
+  static const int hot = write;
+  static const int cold = survivor;
 }
+
+/// Section 6.2 `rflags` bit 0.
+const int rflagCompressed = 1;
 
 /// Heat classes, section 6.6. The format records the class; the classifier is
 /// the implementation's.
@@ -58,6 +65,9 @@ class HeatClass {
   static const int warm = 1;
   static const int hot = 2;
 }
+
+/// One decoded value-log record (section 6.2); [value] is decompressed.
+typedef VlogRecord = ({int treeId, int seq, Uint8List key, Uint8List value});
 
 /// A 16-byte value-log pointer, section 6.4.
 final class VlogPointer {
@@ -101,6 +111,7 @@ final class VlogSegment {
     required this.capacity,
     this.createdSeq = 0,
     this.encrypted = false,
+    this.codec = 0,
     PageStore? store,
   }) : store = store ?? PageStore(pageSize: pageSize) {
     startPage = this.store.allocExtent(pageCount);
@@ -114,10 +125,9 @@ final class VlogSegment {
       {required int bytes,
       required int records,
       required bool sealed,
-      required bool clustered,
-      Uint8List? minKey,
-      Uint8List? maxKey,
+      required int sealedSeq,
       required int liveBytes,
+      required int liveRaw,
       required int liveRecords}) {
     if (startPage < 2 || pages < 1 || startPage + pages > store.pageCount) {
       throw CorruptionException(
@@ -139,18 +149,20 @@ final class VlogSegment {
     final createdSeq = r.u64();
     final capacity = r.u64();
     final off = r.u32();
-    final tier = r.u8();
-    final heat = r.u8();
+    final tier = r.u8(); // stream
+    r.u8(); // reserved (1.x heat_class)
+    final codec = r.u8();
     if (off != dataOffset) {
       throw CorruptionException('data_offset $off is not $dataOffset');
     }
     final s = VlogSegment._raw(
         id: id,
         tier: tier,
-        heatClass: heat,
+        heatClass: 0,
         pageSize: store.pageSize,
         capacity: capacity,
         createdSeq: createdSeq,
+        codec: codec,
         store: store)
       ..startPage = startPage;
     if (capacity < 0 || s.pageCount != pages) {
@@ -164,10 +176,9 @@ final class VlogSegment {
     s.bytes = bytes;
     s.records = records;
     s.sealed = sealed;
-    s.clustered = clustered;
-    s.minKey = minKey;
-    s.maxKey = maxKey;
+    s.sealedSeq = sealedSeq;
     s.liveBytes = liveBytes;
+    s.liveRaw = liveRaw;
     s.liveRecords = liveRecords;
     return s;
   }
@@ -180,6 +191,7 @@ final class VlogSegment {
     required this.capacity,
     required this.createdSeq,
     required this.store,
+    this.codec = 0,
   });
 
   /// Head page header (40) + the 64-byte segment header, rounded up to 8.
@@ -191,6 +203,9 @@ final class VlogSegment {
   final int pageSize;
   final int capacity;
   final int createdSeq;
+
+  /// Head byte 38: the codec a COMPRESSED record here uses; 0 when encrypted.
+  final int codec;
 
   /// Where the records live. Owned by the engine (or a private in-memory
   /// store for a bare segment).
@@ -211,6 +226,11 @@ final class VlogSegment {
   Uint8List? maxKey;
   int liveBytes = 0;
   int liveRecords = 0;
+
+  /// CFF 2.0 tree-7 fields: `next_seq` when sealed (0 while open), and the
+  /// uncompressed key + value bytes of the live records (04 §6.7).
+  int sealedSeq = 0;
+  int liveRaw = 0;
 
   /// First page of the extent in [store]; set at construction.
   int startPage = 0;
@@ -234,9 +254,9 @@ final class VlogSegment {
       ..u64(createdSeq)
       ..u64(capacity)
       ..u32(dataOffset)
-      ..u8(tier)
-      ..u8(heatClass)
-      ..u8(0) // codec
+      ..u8(tier) // stream
+      ..u8(0) // reserved
+      ..u8(encrypted ? 0 : codec)
       ..u8(encrypted ? 1 : 0)
       ..u64(0) // nonce_base
       ..bytes(Uint8List(16));
@@ -270,14 +290,35 @@ final class VlogSegment {
   /// stored per record — "that is the price of being able to decrypt one record
   /// without reading the segment, which is exactly what a point read does".
   VlogPointer? append(int treeId, Uint8List ckeKey, Uint8List value,
-      {VlogCrypto? crypto}) {
+      {required int seq, VlogCrypto? crypto, int rflags = -1, int? rawLen}) {
     if (sealed) {
       throw StateError('cannot append to a sealed value-log segment');
     }
+    final raw = ckeKey.length + (rawLen ?? value.length);
+    // Section 6.2 (CFF 2.0): compress every value, keep it raw unless the
+    // stored block (uvar raw_len + codec block) is shorter. Never encrypted.
+    // [rflags] >= 0 is a GC move: the stored bytes are copied unchanged.
+    if (rflags < 0) {
+      rflags = 0;
+      if (crypto == null && codec != 0) {
+        final block = compressPayload(codec, value);
+        if (block != null) {
+          final w = ByteWriter(block.length + 10)
+            ..uvar(value.length)
+            ..bytes(block);
+          if (w.length < value.length) {
+            value = w.takeBytes();
+            rflags = rflagCompressed;
+          }
+        }
+      }
+    }
     final ByteWriter body;
     if (crypto == null) {
-      body = ByteWriter(value.length + ckeKey.length + 16)
+      body = ByteWriter(value.length + ckeKey.length + 26)
         ..u32(treeId)
+        ..u64(seq)
+        ..u8(rflags)
         ..uvar(ckeKey.length)
         ..bytes(ckeKey)
         ..uvar(value.length)
@@ -297,9 +338,11 @@ final class VlogSegment {
         nonceCounter: counter,
         body: pt.view,
       );
-      body = ByteWriter(r.ciphertext.length + 32)
+      body = ByteWriter(r.ciphertext.length + 41)
         ..u64(counter)
         ..u32(treeId)
+        ..u64(seq)
+        ..u8(0)
         ..bytes(r.ciphertext)
         ..bytes(r.tag);
     }
@@ -324,6 +367,7 @@ final class VlogSegment {
     bytes += total;
     records++;
     liveBytes += total;
+    liveRaw += raw;
     liveRecords++;
 
     // Section 6.2: KEY_CLUSTERED asserts non-decreasing (tree_id, CKE(key)).
@@ -339,14 +383,15 @@ final class VlogSegment {
 
   /// Seals the segment. Sets `clustered` **only when the ordering actually
   /// holds** (section 6.3).
-  void seal({required bool claimClustered}) {
+  void seal({required bool claimClustered, required int seq}) {
     sealed = true;
+    sealedSeq = seq; // 04 §6.7: next_seq when sealed
     clustered = claimClustered && _orderHolds;
   }
 
   /// Reads a record body. [pageOf] is called for every page the read touches,
   /// so a caller can account for I/O.
-  (int treeId, Uint8List key, Uint8List value) read(
+  VlogRecord read(
       VlogPointer ptr, void Function(int pageIndex) pageOf,
       {VlogCrypto? crypto}) {
     if (ptr.segmentId != id) {
@@ -367,7 +412,7 @@ final class VlogSegment {
   }
 
   /// The record at [ptr], whose [buf] holds exactly its bytes.
-  (int treeId, Uint8List key, Uint8List value) _decode(
+  VlogRecord _decode(
       VlogPointer ptr, Uint8List buf, VlogCrypto? crypto) {
     final r = ByteReader(buf, 0, buf.length);
     final recordLen = r.uvar();
@@ -392,12 +437,39 @@ final class VlogSegment {
     }
     if (plain) {
       final treeId = r.u32();
+      final seq = r.u64();
+      final rflags = r.u8();
       final key = r.bytesCopy(r.uvar());
-      final value = r.bytesCopy(r.uvar());
-      return (treeId, key, value);
+      final vlen = r.uvar();
+      if (vlen < 0 || vlen > crcAt - r.position) {
+        throw CorruptionException('value-log record at $ptr: value_len $vlen');
+      }
+      var value = r.bytesCopy(vlen);
+      if (rflags & ~rflagCompressed != 0) {
+        throw CorruptionException('value-log record at $ptr: rflags $rflags');
+      }
+      if (rflags == rflagCompressed) {
+        if (codec == 0) {
+          throw CorruptionException(
+              'value-log record at $ptr is compressed in a codec-0 segment');
+        }
+        final vr = ByteReader(value, 0, value.length);
+        final raw = vr.uvar();
+        if (raw < 0 || raw > 1 << 32) { // F-138
+          throw CorruptionException('value-log record at $ptr: raw_len $raw');
+        }
+        value = decompressPayload(
+            codec, Uint8List.sublistView(value, vr.position), raw);
+      }
+      return (treeId: treeId, seq: seq, key: key, value: value);
     }
     final counter = r.u64();
     final treeId = r.u32();
+    final seq = r.u64();
+    if (r.u8() != 0) {
+      // 04 §6.2: an encrypted segment MUST NOT hold a compressed record.
+      throw CorruptionException('encrypted value-log record at $ptr has rflags');
+    }
     final sealed = Uint8List.sublistView(buf, r.position, crcAt);
     final pt = decryptVlogRecord(
       keys: crypto.ring,
@@ -417,7 +489,7 @@ final class VlogSegment {
     final pr = ByteReader(pt, 0, pt.length);
     final key = pr.bytesCopy(pr.uvar());
     final value = pr.bytesCopy(pr.uvar());
-    return (treeId, key, value);
+    return (treeId: treeId, seq: seq, key: key, value: value);
   }
 
   /// Iterates every record in order, for garbage collection, promotion and
@@ -462,9 +534,9 @@ final class VlogSegment {
       // The framing walks without the key either way (section 5.3 keeps
       // `record_len`, the counter and the CRC in the clear); only the payload
       // needs one.
-      final (treeId, key, value) =
+      final rec =
           _decode(ptr, Uint8List.sublistView(buf, rel, rel + total), crypto);
-      yield (ptr, treeId, key, value);
+      yield (ptr, rec.treeId, rec.key, rec.value);
       off += total;
     }
   }
@@ -496,6 +568,12 @@ final class ValueLog {
   bool writePlain = false;
 
   final int segmentBytes;
+
+  /// The engine's `next_seq`, for `sealed_seq` (04 §6.7).
+  int Function() nextSeq = () => 0;
+
+  /// Superblock `value_codec` (01 §2); new segments record it unless encrypted.
+  int valueCodec = 0;
 
   /// Pages the reader may hold. Bounded, because an unbounded cache would make
   /// every locality measurement meaningless.
@@ -560,7 +638,7 @@ final class ValueLog {
     final k = _slot(tier, heat);
     var seg = _open[k];
     if (seg != null && seg.remaining >= need) return seg;
-    if (seg != null) seg.seal(claimClustered: tier == VlogTier.cold);
+    if (seg != null) seg.seal(claimClustered: tier == VlogTier.cold, seq: nextSeq());
     // F-096: a full extent per fresh hot segment cost every encrypt, decrypt
     // and compaction of a small database 64 MiB; grow from 256 KiB, doubling,
     // starting over at open. F-094: a fresh cold segment is sized for what
@@ -584,6 +662,7 @@ final class ValueLog {
       pageSize: pageSize,
       capacity: max(want, need),
       encrypted: crypto != null && !writePlain,
+      codec: crypto != null && !writePlain ? 0 : valueCodec,
       store: store,
     );
     segments[seg.id] = seg;
@@ -596,15 +675,16 @@ final class ValueLog {
     required int treeId,
     required Uint8List ckeKey,
     required Uint8List value,
+    required int seq,
     int tier = VlogTier.hot,
     int heat = HeatClass.first,
   }) {
     // An encrypted record carries a clear counter and a Poly1305 tag on top
             // of the framing (section 5.3).
-    final need = value.length + ckeKey.length + (crypto == null ? 24 : 48);
+    final need = value.length + ckeKey.length + (crypto == null ? 33 : 57);
     final seg = _segmentFor(tier, heat, need);
     final ptr = seg.append(treeId, ckeKey, value,
-        crypto: writePlain ? null : crypto);
+        seq: seq, crypto: writePlain ? null : crypto);
     if (ptr == null) {
       throw StateError('value-log segment ${seg.id} rejected a sized append');
     }
@@ -633,7 +713,7 @@ final class ValueLog {
     for (final k in _open.keys.toList()) {
       final seg = _open[k]!;
       if (seg.tier != VlogTier.cold) continue;
-      seg.seal(claimClustered: true);
+      seg.seal(claimClustered: true, seq: nextSeq());
       _open.remove(k);
     }
   }
@@ -644,7 +724,7 @@ final class ValueLog {
   /// surplus `spec/04-segments.md` section 6.9 bounds.
   void sealOpen() {
     for (final e in _open.entries) {
-      e.value.seal(claimClustered: e.value.tier == VlogTier.cold);
+      e.value.seal(claimClustered: e.value.tier == VlogTier.cold, seq: nextSeq());
     }
     _open.clear();
   }
@@ -665,7 +745,7 @@ final class ValueLog {
     if (seg == null) {
       throw CorruptionException('no value-log segment ${ptr.segmentId}');
     }
-    final (_, _, value) = seg.read(ptr, (page) {
+    final (treeId: _, seq: _, key: _, :value) = seg.read(ptr, (page) {
       if (!coalesce) {
         valuePageReads++;
         return;
@@ -779,6 +859,11 @@ final class ValueLog {
     if (s == null) return;
     s.liveBytes -= ptr.len;
     s.liveRecords--;
+    // 04 §6.7 live_raw: the record's uncompressed key + value bytes. ponytail:
+    // decodes the record (one read); a raw_len cache if overwrites measure it.
+    final rec = s.read(ptr, (_) {}, crypto: crypto);
+    s.liveRaw -= rec.key.length + rec.value.length;
+    if (s.liveRaw < 0) s.liveRaw = 0;
     if (s.liveBytes < 0) s.liveBytes = 0;
     if (s.liveRecords < 0) s.liveRecords = 0;
   }

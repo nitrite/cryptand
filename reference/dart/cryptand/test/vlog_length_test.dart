@@ -16,7 +16,7 @@ void main() {
     test('F-138: record_len ${hostile.length}-byte uvar', () {
       final seg = VlogSegment(
           id: 1, tier: 0, heatClass: 0, pageSize: 4096, capacity: 4096);
-      seg.append(16, Uint8List.fromList([1, 2]), Uint8List(300));
+      seg.append(16, Uint8List.fromList([1, 2]), Uint8List(300), seq: 1);
       seg.store.writeAt(seg.startPage * 4096 + VlogSegment.dataOffset,
           Uint8List.fromList(hostile));
       expect(() => seg.scan().toList(), throwsA(isA<CorruptionException>()));
@@ -25,7 +25,7 @@ void main() {
         () {
       final seg = VlogSegment(
           id: 1, tier: 0, heatClass: 0, pageSize: 4096, capacity: 4096);
-      final ptr = seg.append(16, Uint8List.fromList([1, 2]), Uint8List(300))!;
+      final ptr = seg.append(16, Uint8List.fromList([1, 2]), Uint8List(300), seq: 1)!;
       seg.store.writeAt(seg.startPage * 4096 + VlogSegment.dataOffset,
           Uint8List.fromList(hostile));
       expect(() => seg.read(ptr, (_) {}), throwsA(isA<CorruptionException>()));
@@ -57,4 +57,21 @@ void main() {
       }
     });
   }
+
+  test('CFF 2.0 record: seq stored, value compressed iff shorter', () {
+    final seg = VlogSegment(
+        id: 1, tier: 0, heatClass: 0, pageSize: 4096, capacity: 8192, codec: 1);
+    final key = Uint8List.fromList([1, 2]);
+    final squashy = Uint8List(1000); // zeros: LZ4 shrinks it
+    final p1 = seg.append(16, key, squashy, seq: 42)!;
+    expect(p1.len, lessThan(100));
+    final r = seg.read(p1, (_) {});
+    expect(r.seq, 42);
+    expect(r.value, squashy);
+    expect(seg.liveRaw, key.length + 1000);
+    final noise = Uint8List.fromList([for (var i = 0; i < 70; i++) i * 37 % 251]);
+    final p2 = seg.append(16, key, noise, seq: 43)!;
+    expect(seg.read(p2, (_) {}).value, noise);
+    expect(p2.len, greaterThan(70)); // stored raw
+  });
 }

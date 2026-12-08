@@ -85,7 +85,7 @@ void main() {
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       final key = Uint8List.fromList([1, 2, 3]);
       final value = Uint8List.fromList(List.generate(300, (i) => i & 0xFF));
-      final ptr = vlog.append(treeId: 17, ckeKey: key, value: value);
+      final ptr = vlog.append(seq: 1, treeId: 17, ckeKey: key, value: value);
       expect(ptr.len, greaterThan(300));
       expect(vlog.readValue(ptr), value);
     });
@@ -95,7 +95,7 @@ void main() {
       // may be referenced by a VLOG pointer".
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       final ptr = vlog.append(
-          treeId: 17,
+          seq: 1, treeId: 17,
           ckeKey: Uint8List.fromList([1]),
           value: Uint8List(64));
       expect(
@@ -106,7 +106,7 @@ void main() {
     test('a corrupted record body fails its CRC', () {
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       final ptr = vlog.append(
-          treeId: 17,
+          seq: 1, treeId: 17,
           ckeKey: Uint8List.fromList([1, 2]),
           value: Uint8List.fromList(List.filled(200, 7)));
       final seg = vlog.segments[ptr.segmentId]!;
@@ -126,7 +126,7 @@ void main() {
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       for (var i = 0; i < 1000; i++) {
         vlog.append(
-            treeId: 17,
+            seq: 1, treeId: 17,
             ckeKey: Uint8List.fromList([i & 0xFF]),
             value: Uint8List(64),
             heat: i % 3);
@@ -141,7 +141,7 @@ void main() {
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       for (final k in [3, 1, 2]) {
         vlog.append(
-            treeId: 17,
+            seq: 1, treeId: 17,
             ckeKey: Uint8List.fromList([k]),
             value: Uint8List(16),
             tier: VlogTier.cold);

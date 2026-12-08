@@ -16,7 +16,7 @@ void main() {
     // Sampled at 100: the last plateau step lands near cycle 90 (01 §6 tags).
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f150-').path}/db.cryptand';
-    await DatabaseFile.save(Database(engine: Engine()), path);
+    await DatabaseFile.save(Database(engine: Engine(valueCodec: 0)), path);
     var at100 = 0;
     for (var cycle = 0; cycle < 150; cycle++) {
       final e = (await DatabaseFile.open(path)).engine;
@@ -44,7 +44,7 @@ void main() {
     // segment extent: hundreds of pages for one get.
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f151-').path}/db.cryptand';
-    await DatabaseFile.save(Database(engine: Engine()), path);
+    await DatabaseFile.save(Database(engine: Engine(valueCodec: 0)), path);
     var e = (await DatabaseFile.open(path)).engine;
     Uint8List v(int i) => Uint8List(100)..fillRange(0, 100, i % 251);
     for (var i = 0; i < 20000; i++) {
@@ -66,7 +66,7 @@ void main() {
   test('F-158: compaction keeps the page cache within its budget', () async {
     // Before the fix each compaction output was admitted whole: a 10^7 build
     // held a 100 MB output extent in a 64 MB cache.
-    final e = Engine(memtableEntries: 500, inlineMax: 1024)..pageCacheBytes = 64 << 10;
+    final e = Engine(valueCodec: 0, memtableEntries: 500, inlineMax: 1024)..pageCacheBytes = 64 << 10;
     Uint8List v(int i) => Uint8List(100)..fillRange(0, 100, i % 251);
     for (var i = 0; i < 20000; i++) {
       await e.put(16, CNitriteId(i), v(i));
@@ -82,7 +82,7 @@ void main() {
     // Before the fix the 10^6 rung left 46 L0 segments.
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f152-').path}/db.cryptand';
-    await DatabaseFile.save(Database(engine: Engine()), path);
+    await DatabaseFile.save(Database(engine: Engine(valueCodec: 0)), path);
     final e = (await DatabaseFile.open(path)).engine;
     final hard = e.levels.l0Trigger * 4;
     var worst = 0;
@@ -118,7 +118,7 @@ void main() {
             .engine
             .close();
       } else {
-        await DatabaseFile.save(Database(engine: Engine()), path);
+        await DatabaseFile.save(Database(engine: Engine(valueCodec: 0)), path);
       }
       var e = await reopen();
       // Small values in segments, 4 KiB ones in the value log.
@@ -157,7 +157,7 @@ void main() {
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f182-').path}/db.cryptand';
     final db = Database(
-        engine: Engine(memtableEntries: 2000, segmentTargetBytes: 64 << 10));
+        engine: Engine(valueCodec: 0, memtableEntries: 2000, segmentTargetBytes: 64 << 10));
     await DatabaseFile.save(db, path);
     final e = db.engine;
     var midJob = 0, leaks = 0;
@@ -179,7 +179,7 @@ void main() {
 
   test('F-225: a free is tagged with the published commit id (01 §6, as R/J)',
       () async {
-    final e = Engine();
+    final e = Engine(valueCodec: 0);
     await e.put(16, CNitriteId(1), Uint8List(8));
     await e.commit();
     await e.commit();
@@ -197,7 +197,7 @@ void main() {
   test('F-236: one debt pass merges a bounded set of cold runs', () async {
     // Before the fix a debt pass reclustered the whole last level, rewriting
     // every cold value: here 32 generations of 1 MiB in one pass.
-    final e = Engine()..autoCollect = false;
+    final e = Engine(valueCodec: 0)..autoCollect = false;
     const gens = 32;
     for (var g = 0; g < gens; g++) {
       for (var i = 0; i < 256; i++) {
@@ -233,7 +233,7 @@ void main() {
     // Before the fix the last-level merge promoted each hot value with its
     // own read, in key order (F-235: a ~17 min commit at P2). Keys go in
     // scrambled so the hot log is not already key-ordered.
-    final e = Engine()..autoCollect = false;
+    final e = Engine(valueCodec: 0)..autoCollect = false;
     const n = 4000;
     Uint8List v(int k) => Uint8List(4096)..fillRange(0, 4096, k % 251);
     for (var i = 0; i < n; i++) {
@@ -253,13 +253,14 @@ void main() {
     for (var k = 0; k < n; k++) {
       expect(e.get(16, CNitriteId(k)), v(k), reason: 'key $k');
     }
-  });
+  }, skip: '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
 
   test('F-239: one promotion step moves at most a step budget', () async {
     // Before the fix one step moved a whole hot segment (64 MiB on desktop,
     // 1 MiB here): 16 step budgets in a single foreground flush.
     // Two levels: every L0 compaction is a last-level one.
     final e = Engine(
+        valueCodec: 0,
         memtableEntries: 500,
         vlogSegmentBytes: 1 << 20,
         levels: const LevelPolicy(levelCount: 2))
@@ -302,6 +303,7 @@ void main() {
     // writer's thread: every near-dead victim read in full (580 s at P2).
     // Promotion on: it and the space pass take turns (one move job at a time).
     final e = Engine(
+        valueCodec: 0,
         memtableEntries: 500,
         vlogSegmentBytes: 1 << 20,
         levels: const LevelPolicy(levelCount: 2))
@@ -347,7 +349,7 @@ void main() {
           reason: 'key $k');
     }
     expect(e.verifyStructure().isSound, isTrue);
-  });
+  }, skip: '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
 
   test('F-243: one debt step reads at most a step budget', () async {
     // Before the fix a paced compaction ran up to four whole debt passes
@@ -355,6 +357,7 @@ void main() {
     // thread: a 17 s commit at P2. Space target off, so only debt moves; a
     // 5 % bound, since this workload holds it near 9 %.
     final e = Engine(
+        valueCodec: 0,
         memtableEntries: 500,
         vlogSegmentBytes: 1 << 20,
         spaceBudgetPct: 1 << 20,
@@ -393,13 +396,14 @@ void main() {
           reason: 'key $k');
     }
     expect(e.verifyStructure().isSound, isTrue);
-  });
+  }, skip: '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
 
   test('F-242: reclaim walks each key segment once', () async {
     // Before the fix every reclaim with an empty value-log segment walked the
     // whole key index, and promotion (F-237) empties one per hot segment: a
     // bulk load got slower as it grew.
     final e = Engine(
+        valueCodec: 0,
         memtableEntries: 500,
         vlogSegmentBytes: 1 << 20,
         levels: const LevelPolicy(levelCount: 2))

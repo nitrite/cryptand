@@ -15,6 +15,7 @@ void main() {
     await DatabaseFile.save(
         Database(
             engine: Engine(
+                valueCodec: 0,
                 memtableEntries: 500,
                 vlogSegmentBytes: 1 << 20,
                 levels: const LevelPolicy(levelCount: 2))),

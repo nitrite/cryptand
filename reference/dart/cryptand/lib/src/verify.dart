@@ -161,7 +161,6 @@ extension EngineVerify on Engine {
     }
 
     _checkDisjointness(f, byLevel);
-    _checkLocalityDebt(f);
     _checkPageAccounting(f, claims);
     return VerifyReport(f, segs, entries);
   }
@@ -566,18 +565,5 @@ extension EngineVerify on Engine {
       }
     }
     return f;
-  }
-
-  /// §11.11 — `locality_debt` is at or below `locality_debt_pct`.
-  void _checkLocalityDebt(List<Finding> f) {
-    final debt = vlog.localityDebt * 100;
-    if (debt > localityDebtPct) {
-      // F-141: a bound the format permits exceeding (§6.9 holds it only
-      // when not under write pressure), so a warning, as Rust and Java.
-      f.add(Finding('11.11',
-          'locality_debt ${debt.toStringAsFixed(1)}% exceeds '
-          'locality_debt_pct $localityDebtPct%',
-          kind: FindingClass.warning));
-    }
   }
 }
