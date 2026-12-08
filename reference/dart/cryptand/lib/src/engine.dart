@@ -2914,7 +2914,9 @@ final class Engine {
           expiryMs: rec.expiryMs);
     }
     final ptr = VlogPointer.decode(rec.value);
-    final seg = vlog.segments[ptr.segmentId];
+    // A snapshot's version may point into a collected segment (04 §6.8);
+    // a recluster (conversion) moves it too, while the key still opens it.
+    final seg = vlog.segments[ptr.segmentId] ?? vlog.retired[ptr.segmentId]?.$1;
     if (seg == null) {
       return SegEntry(rec.internalKey, rec.valueKind, rec.value,
           expiryMs: rec.expiryMs);

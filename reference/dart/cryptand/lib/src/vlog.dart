@@ -698,7 +698,12 @@ final class ValueLog {
     // page_size) pages (Rust provisional F, shared notes).
     final k = tier;
     var seg = _open[k];
-    if (seg != null && seg.remaining >= need) return seg;
+    // A segment never mixes framings (04 §6.2): a mode switch while it is
+    // open seals it, whoever appends next.
+    final enc = crypto != null && !writePlain;
+    if (seg != null && seg.remaining >= need && seg.encrypted == enc) {
+      return seg;
+    }
     if (seg != null) seg.seal(claimClustered: false, seq: nextSeq());
     var pages = (segmentBytes + pageSize - 1) ~/ pageSize;
     if (pages * pageSize - VlogSegment.dataOffset < need) {

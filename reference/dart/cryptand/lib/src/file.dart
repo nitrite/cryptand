@@ -1627,6 +1627,9 @@ extension ConvertApi on Database {
       throw const InvalidArgumentException(
           'the file is not encrypted, or is not unlocked; call encrypt() first');
     }
+    // 2.0: a commit flushes only over budget; conversion rewrites segments,
+    // so the memtable's pointers go into one first.
+    e.flushSync();
     e.commitSync();
     final c = _census();
     if (c.segments.isNotEmpty || c.vlogs > 0) {
