@@ -861,8 +861,9 @@ u32   crc32c              -- over tree_id … tag, as stored
 
 When `rflags.COMPRESSED` is set, the value bytes are one block in the segment's
 `codec`, preceded by `uvar raw_len` (the decompressed length) inside the
-`value_len` bytes. A writer compresses every value and stores it raw (bit clear)
-when the block would not be shorter than the raw value. **An encrypted segment
+`value_len` bytes. A writer compresses every value with the normative encoder
+(`01-container.md` §7) and stores it raw (bit clear) unless
+`len(uvar raw_len) + len(block) < raw_len`. **An encrypted segment
 MUST NOT hold a compressed record** (`14-security.md` §7: compressed lengths leak
 content); its `codec` is 0.
 

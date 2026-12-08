@@ -352,11 +352,37 @@ Per page and per value-log record, never per file.
   payload it compresses** — `compressed + raw / 8 ≤ raw`. Measured against the
   payload rather than the page, because the 40-byte header is never compressed
   and including it would make the threshold depend on `page_size`.
-- **Only the decoder is normative.** Any conforming LZ4 block decompresses to
-  the same output whatever produced it, so a reader MUST decode every block in
-  `conformance/vectors/codec/lz4.json` and a **writer is not required to
-  reproduce those bytes**: three implementations compress the same page to
-  three different lengths and still read each other's files. This is the same
+- **The LZ4 encoder is normative for value-log records (CFF 2.0).** Record
+  lengths decide value-log offsets and byte counts, which the collection
+  schedule and the trace vectors read (`10-transactions.md` §6), so a CFF 2.0
+  writer MUST compress a value-log record with exactly this encoder, and a
+  reader MUST still decode any conforming block. For pages (default
+  `page_codec = 0`) only the decoder is normative, as before:
+
+  ```
+  lz4_encode(src):                                -- n = len(src)
+    out = [] ; anchor = 0 ; i = 0
+    table = u32[4096] all 0xFFFF_FFFF             -- one position per slot
+    limit = n − 12                                -- last match starts before it
+    while i < limit:
+      h = (u32le(src[i..i+4]) × 2654435761 mod 2^32) >> 20
+      c = table[h] ; table[h] = i
+      if c ≠ none and i − c ≤ 65535 and src[c..c+4] == src[i..i+4]:
+        m = 4                                     -- extend forward only,
+        while i + m < n − 5 and src[c+m] == src[i+m]: m += 1   -- last 5 literal
+        emit sequence(literals = src[anchor..i], offset = i − c, match = m)
+        i += m ; anchor = i                       -- positions inside the match
+      else:                                       --  are not inserted
+        i += 1
+    emit last literals src[anchor..n]
+  ```
+
+  Greedy, one candidate per slot, step 1, no backward extension, no lazy match;
+  `emit` uses the standard LZ4 token / length-extension byte encoding with the
+  shortest form. A record is stored compressed iff
+  `len(uvar raw_len) + len(block) < raw_len` (`04-segments.md` §6.2). The
+  vectors in `conformance/vectors/codec/lz4.json` gain the expected encoder
+  output for each input. This is the same
   freedom `08-spatial.md` §2.3 gives the R-tree split algorithm, and for the
   same reason — the format constrains the bytes a reader must understand, not
   the search a writer performs (`00-conventions.md` §1.1).
