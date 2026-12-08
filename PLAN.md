@@ -70,7 +70,7 @@ walks (F-240..F-251), so the three no longer run the same algorithm.
 | | milestone | status |
 |---|---|---|
 | N0 | Baseline + divergence map | done |
-| N1 | Spec v2: format + normative pseudocode **[H approve]** | draft on spec-v2-draft, awaiting approval |
+| N1 | Spec v2: format + normative pseudocode **[H approve]** | done (approved 12-08) |
 | N2 | Deterministic trace conformance (G5 harness) | todo |
 | N3 | Implement in R, J, D from the spec | todo |
 | N4 | Delete the old machinery | todo |
