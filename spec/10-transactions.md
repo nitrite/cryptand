@@ -73,7 +73,8 @@ committer (one, background):
   C. barrier      one fdatasync covering every write since the last commit
   D. flush        any memtable shard over its budget → bulk-build ONE L0
                   segment (04 §2.3) from all of them, append it, and edit the
-                  manifest tree
+                  manifest tree. Every version resident in the memtable is
+                  written; collapsing versions is compaction's job (04 §5)
   E. barrier      fdatasync
   F. superblock   write the inactive slot with commit_id+1,
                   visible_seq = the highest fully durable seq,
@@ -407,10 +408,9 @@ every implementation counts the same:
 - **Step bytes** `n`, returned by `job.step(budget)`:
   - compaction: bytes of input records read (internal key + cell) plus bytes
     of output records written. Checked after each input record is consumed
-    (written or dropped): the step ends if `n ≥ budget` and no output leaf is
-    open (none started yet, or one was just emitted or closed by a segment
-    split). So `n` MAY exceed `budget`, the overshoot is counted in full, and a
-    step that only drops records ends as soon as `n ≥ budget`.
+    (written or dropped): the step ends as soon as `n ≥ budget`, whatever the
+    state of the open output leaf (the job keeps it across steps). So `n` MAY
+    exceed `budget` by one record, and the overshoot is counted in full.
   - collection: in the SCAN phase, `scan_step(budget)` and `n` = record bytes
     read; in the MOVE phase, `move_step(budget)` and `n` = record bytes moved
     (Σ `e.len`). One phase per step; the step that finishes the scan does not

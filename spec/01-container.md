@@ -291,6 +291,17 @@ what is in use. Preallocating in large chunks is strongly recommended: it keeps
 segment extents physically contiguous, which is what lets a segment be written
 with one sequential I/O.
 
+**Unpublished job outputs (CFF 2.0).** A maintenance job that has written an
+output segment to an allocated extent before its publish (`10-transactions.md`
+§6.2) MUST NOT leave that extent neither reachable nor free in a persisted
+superblock. The first commit after the extent is placed inserts it into tree 1
+as free, tagged as any freed extent is (above); the writer keeps it out of its
+own allocator for as long as the job holds it. The job's publish removes the
+entry from tree 1 in the same commit that names the segment in the manifest; a
+job abandoned at close removes nothing. After a crash the extent is ordinary
+free space. The tree-1 edits follow from the loop's schedule, so they are the
+same in every implementation.
+
 **Shrinking.** `compact()` relocates live extents downward and truncates. It is
 an ordinary sequence of commits and is interruptible.
 

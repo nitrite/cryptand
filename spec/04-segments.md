@@ -697,7 +697,8 @@ MUST respect `max_foreground_stall_ms` (profile default: **8 ms** on `mobile`).
 The bound is a profile constant rather than a framework's number, so the
 requirement holds without naming one.
 
-A step boundary is any point between two output leaf pages. Because segments are
+A step boundary is any point between two input records (`10-transactions.md`
+§6.1); a job keeps its open output leaf across steps. Because segments are
 built bottom-up from a sorted stream, the partially built output is just a
 prefix — abandoning it costs the work done and nothing else, and no reader can
 see it.
