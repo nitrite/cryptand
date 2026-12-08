@@ -69,7 +69,7 @@ walks (F-240..F-251), so the three no longer run the same algorithm.
 
 | | milestone | status |
 |---|---|---|
-| N0 | Baseline + divergence map | todo |
+| N0 | Baseline + divergence map | 0.2 done, 0.1 running |
 | N1 | Spec v2: format + normative pseudocode **[H approve]** | todo |
 | N2 | Deterministic trace conformance (G5 harness) | todo |
 | N3 | Implement in R, J, D from the spec | todo |

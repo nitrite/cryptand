@@ -43,10 +43,12 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N0.1: align the three P2 tools' output and run each at 4 GB on remote for a baseline
-   (RESULTS §10). Then N0.2 `reference/DIVERGENCE.md`.
+1. N0.1: read remote `bench/runs/n0/{rust,java,dart}.log` (`~/p2n0.sh`, 4M x 1000 B, 3x,
+   R then J then D, `/usr/bin/time -l` for peak RSS; `ALL_DONE` when finished), write
+   RESULTS §10 (WA, file/live, peak RSS, wall), tick N0. N0.2 DIVERGENCE.md done.
 
 ## Log
+- 12-08: N0.1 P2 tools aligned (8554b67: logical/device/wa in J+D); 4 GB baseline running on remote. N0.2 `reference/DIVERGENCE.md` written (all F-226..F-251 placed).
 - 12-08: human: encrypted databases never compress.
 - 12-08: human chose 1.5x file bound with compression (GC sim: uniform 1.5x WA ~2.0 uncompressed); PLAN updated.
 - 12-08: human reset goals (WA 1.x, one algorithm); new PLAN.md; remote D P2 stopped.
