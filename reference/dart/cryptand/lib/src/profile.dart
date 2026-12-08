@@ -45,6 +45,14 @@ extension ProfileBehaviour on Profile {
         Profile.server => 32 << 20,
       };
 
+  /// §1 "memtable budget (total)" (10 §6.1: total memtable bytes).
+  int get memtableBudgetBytes => switch (this) {
+        Profile.mobile || Profile.custom => 2 << 20,
+        Profile.tablet => 8 << 20,
+        Profile.desktop => 32 << 20,
+        Profile.server => 256 << 20,
+      };
+
   int get memtableShards => switch (this) {
         Profile.mobile || Profile.custom => 1,
         Profile.tablet => 2,

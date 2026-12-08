@@ -1,0 +1,628 @@
+part of 'engine.dart';
+
+// CFF 2.0 maintenance: 10 §6 (credit, byte measures, maintain()), 04 §5.4
+// (compaction pick and set), 04 §6.8 (collection job), 04 §6.7 (counters).
+//
+// Provisional where the spec is still open (shared notes, n3-*-spec-gaps.md):
+// output split = (emitted pages + head) x page_size >= target (Rust A); target
+// group = lowest unused (Rust B); vlog extent = ceil(vlog_segment_bytes /
+// page_size) pages (Rust F); compaction step ends after the input record that
+// leaves n >= budget with the builder's open leaf just started (Rust G).
+
+/// One job of the running set (10 §6.2).
+abstract class _Job {
+  bool get done;
+
+  /// Bytes read + written (10 §6.1 "Step bytes").
+  int step(int budget);
+
+  /// Levels this job claims (04 §5.4 parallel set); collection claims none.
+  Set<int> get levels;
+}
+
+/// 10 §6.1 cell bytes of one leaf entry, as `_leafCellPayload` encodes it.
+int _cellBytes(int kind, int valueLen, int? expiryMs, int op) {
+  var n = 1 + (expiryMs != null ? 8 : 0);
+  if (kind == ValueKind.empty || op == Op.delete) return n;
+  if (ValueKind.isPointer(kind)) return n + kPointerBytes;
+  return n + _uvarBytes(valueLen) + valueLen;
+}
+
+int _uvarBytes(int v) {
+  var n = 1;
+  for (var x = v >>> 7; x != 0; x >>>= 7) {
+    n++;
+  }
+  return n;
+}
+
+int _entryBytes(Uint8List ik, int kind, int valueLen, int? expiryMs) =>
+    ik.length + _cellBytes(kind, valueLen, expiryMs, ik[ik.length - 1]);
+
+final class _CJob implements _Job {
+  _CJob(this.e, this.inputs, this.target, this.group, this.ids)
+      : levelled = target == e.lastLevel,
+        sources = RunCursor.of(e, inputs),
+        retained = e.minRetainedSeq,
+        floor = e._ttlFloor();
+
+  final Engine e;
+  final List<SegmentRef> inputs;
+  final int target;
+  final int group;
+  final List<int> ids;
+  final bool levelled;
+  final List<RunCursor> sources;
+  final int retained;
+  final int floor;
+  int _nextId = 0;
+  SegmentBuilder? out;
+  final List<SegmentRef> outputs = [];
+  final List<Uint8List> deadBlobs = [];
+  Uint8List? lastUser;
+  int newestSeq = 0;
+  int pinned = 0;
+  @override
+  bool done = false;
+
+  @override
+  Set<int> get levels => {for (final r in inputs) r.level, target};
+
+  SegmentBuilder _open() => out ??= e._builderId(
+      level: target, group: group, id: _id());
+
+  int _id() {
+    if (_nextId >= ids.length) {
+      throw StateError('compaction job used its ${ids.length} reserved ids');
+    }
+    return ids[_nextId++];
+  }
+
+  void _rotate() {
+    final b = out;
+    if (b == null || b.entryCount == 0) return;
+    outputs.add(e.place(Segment(b.build(), e.pageSize),
+        level: target, group: group, admit: false));
+    out = null;
+  }
+
+  @override
+  int step(int budget) {
+    var n = 0;
+    while (true) {
+      RunCursor? pick;
+      for (final c in sources) {
+        if (!c.isValid) continue;
+        if (pick == null || compareKeys(c.key(), pick.key()) < 0) pick = c;
+      }
+      if (pick == null) {
+        _rotate();
+        done = true;
+        return n;
+      }
+      final rec = pick.record();
+      final ik = rec.internalKey;
+      final user = Uint8List.sublistView(ik, 0, ik.length - 9);
+      final newest =
+          lastUser == null || compareKeys(lastUser!, user) != 0;
+      final bytes = _entryBytes(ik, rec.valueKind, rec.value.length, rec.expiryMs);
+      n += bytes; // read
+      var write = true;
+      if (newest) {
+        lastUser = Uint8List.fromList(user);
+        newestSeq = rec.seq;
+        final b = out;
+        if (b != null &&
+            (b.leavesEmitted * e.pageSize >= e._segTarget || b.treeSpanFull(ik))) {
+          _rotate();
+        }
+        final expired = Engine._isExpired(rec, floor) && rec.op != Op.rangeDelete;
+        if (levelled && (rec.op == Op.delete || expired) && rec.seq <= retained) {
+          write = false; // 04 §5 tombstone / expiry rule, condition 3 by level
+          if (rec.valueKind == ValueKind.blob) deadBlobs.add(rec.value);
+          // 04 §6.7: an expired newest version is subtracted when dropped.
+          if (expired && rec.valueKind == ValueKind.vlog) {
+            e.vlog.markDead(VlogPointer.decode(rec.value));
+          }
+        }
+      } else if (newestSeq <= retained && rec.op != Op.rangeDelete) {
+        write = false; // 04 §5 conditions 1 + 2; counters moved at write time
+        if (rec.valueKind == ValueKind.blob) deadBlobs.add(rec.value);
+      }
+      if (write && !newest && rec.op != Op.rangeDelete &&
+          newestSeq <= e.visibleSeq) {
+        pinned += bytes; // 13 §6 pinned_by_snapshots: kept only for a snapshot
+      }
+      var leafStarted = false;
+      if (write) {
+        final b = _open();
+        final before = b.leavesEmitted;
+        b.add(SegEntry(ik, rec.valueKind, rec.value, expiryMs: rec.expiryMs));
+        n += bytes; // written
+        leafStarted = b.leavesEmitted != before;
+      }
+      pick.next();
+      if (n >= budget && (leafStarted || out == null)) return n;
+    }
+  }
+
+  void publish() {
+    _rotate();
+    for (final r in inputs) {
+      e._retire(r);
+    }
+    for (final r in outputs) {
+      e.manifest.add(r);
+    }
+    e._levelCache.remove(target);
+    e._invalidateCandidateOrder();
+    if (levelled) e.pinnedBySnapshots = pinned;
+    for (final b in deadBlobs) {
+      final r = ByteReader(b);
+      final start = r.u64(), len = r.u32();
+      e.store.freeExtent(start, e.blobPages(start, len));
+    }
+    // 04 §5.4 levels by size, at the publish of a job into the last level.
+    final last = e.lastLevel;
+    if (target == last && e.levels.levelCount < 16) {
+      var cap = e.levels.l0Trigger * e._segTarget;
+      for (var i = 0; i < last; i++) {
+        cap *= e.levels.fanout;
+      }
+      if (e._bytesOf(e.refsAt(last)) > cap) {
+        e.levels = LevelPolicy(
+            l0Trigger: e.levels.l0Trigger,
+            tierWidth: e.levels.tierWidth,
+            overlapBound: e.levels.overlapBound,
+            levelCount: e.levels.levelCount + 1,
+            fanout: e.levels.fanout);
+        e._levelCache.clear();
+        e._invalidateCandidateOrder();
+      }
+    }
+  }
+}
+
+/// 04 §6.8 collection job.
+final class _GJob implements _Job {
+  _GJob(this.e, this.victim) : cursor = VlogSegment.dataOffset;
+
+  final Engine e;
+  final VlogSegment victim;
+  int cursor;
+  bool moving = false;
+  final List<(int, Uint8List, int, int, int)> entries = []; // tree, cke, seq, off, len
+  int next = 0;
+  @override
+  bool done = false;
+
+  @override
+  Set<int> get levels => const {};
+
+  @override
+  int step(int budget) => moving ? _move(budget) : _scan(budget);
+
+  int _scan(int budget) {
+    var n = 0;
+    final end = VlogSegment.dataOffset + victim.bytes;
+    while (cursor < end && budget > 0) {
+      final (ptr, r) = victim.recordAt(cursor, crypto: e.vlog.crypto);
+      final cur =
+          e._winnerAt(userKeyPrefix(r.treeId, r.key), null, expiry: false);
+      if (cur != null &&
+          cur.valueKind == ValueKind.vlog &&
+          cur.seq == r.seq) {
+        final p = VlogPointer.decode(cur.value);
+        if (p.segmentId == victim.id && p.offset == cursor) {
+          entries.add((r.treeId, r.key, r.seq, cursor, ptr.len));
+        }
+      }
+      cursor += ptr.len;
+      budget -= ptr.len;
+      n += ptr.len;
+    }
+    if (cursor >= end) {
+      entries.sort((a, b) {
+        final t = a.$1.compareTo(b.$1);
+        return t != 0 ? t : compareKeys(a.$2, b.$2);
+      });
+      moving = true;
+      if (entries.isEmpty) done = true;
+    }
+    return n;
+  }
+
+  int _move(int budget) {
+    var n = 0;
+    while (next < entries.length && budget > 0) {
+      final (treeId, cke, seq, off, len) = entries[next++];
+      final s = victim.readStored(VlogPointer(victim.id, off, len),
+          crypto: e.vlog.crypto);
+      final s2 = e._nextSeq++;
+      final to = e.vlog.appendStored(
+          treeId: treeId,
+          ckeKey: cke,
+          stored: s.stored,
+          rflags: s.rflags,
+          rawLen: s.rawLen,
+          seq: s2);
+      // vlog_move: conditional on the entry still being `expect`.
+      final uk = userKeyPrefix(treeId, cke);
+      final cur = e._winnerAt(uk, null, expiry: false);
+      final p = cur != null && cur.valueKind == ValueKind.vlog
+          ? VlogPointer.decode(cur.value)
+          : null;
+      if (p != null && cur!.seq == seq && p.segmentId == victim.id && p.offset == off) {
+        final ik = internalKey(treeId, cke, s2, Op.put);
+        e._memPut(ik, ValueKind.vlog, to.encode(), cur.expiryMs);
+        e._touch(treeId, cke);
+        e.vlog.markDead(p);
+      } else {
+        e.vlog.markDead(to); // born dead
+      }
+      budget -= len;
+      n += len;
+    }
+    e._noForcedFlush = true; // 10 §6.1: a move_step commit never forces D
+    try {
+      e._maintCommit(); // ordinary commit: no credit, no nested maintain()
+    } finally {
+      e._noForcedFlush = false;
+    }
+    if (next >= entries.length) done = true;
+    return n;
+  }
+}
+
+extension _Maintain on Engine {
+  int get _segTarget => segmentTargetBytes ?? profile.segmentTargetBytes;
+
+  int get _memBudget => profile.memtableBudgetBytes;
+
+  int get _stepBytes => compactionStepBytes ?? profile.compactionStepBytes;
+
+  /// 10 §6.1: V and V_live over every segment tree 7 holds.
+  (int, int) get _vBytes {
+    var v = 0, live = 0;
+    for (final s in vlog.segments.values) {
+      v += s.bytes;
+      live += s.liveBytes;
+    }
+    return (v, live);
+  }
+
+  bool get _collectDue {
+    final (v, live) = _vBytes;
+    final floor = 4 * vlog.segmentBytes;
+    return v * 100 > (spaceBudgetPct - 10) * (live > floor ? live : floor);
+  }
+
+  bool _overshoot() {
+    if (refsAt(0).length > levels.l0Trigger) return true;
+    for (var l = 1; l < lastLevel; l++) {
+      if (groupsAt(l).length > levels.tierWidth) return true;
+    }
+    if (_memBytes > _memBudget) return true;
+    return _collectDue;
+  }
+
+  int _ttlFloor() => _liveSnapshots.isEmpty
+      ? nowMs
+      : _liveSnapshots
+          .map((s) => s.takenAtMs == 0 ? nowMs : s.takenAtMs)
+          .reduce((a, b) => a < b ? a : b);
+
+  // --- 04 §5.4 -------------------------------------------------------------
+
+  _CJob? _pickCompaction(Set<int> claimed) {
+    final last = lastLevel;
+    int? bestLevel;
+    var bn = 0, bd = 1;
+    for (var level = 0; level < last; level++) {
+      if (claimed.contains(level)) continue;
+      final refs = refsAt(level);
+      int num, den;
+      if (level == 0) {
+        if (refs.length < levels.l0Trigger) continue;
+        (num, den) = (refs.length, levels.l0Trigger);
+      } else {
+        if (groupsAt(level).length < levels.overlapBound) continue;
+        (num, den) = (1, 1);
+      }
+      if (claimed.contains(_targetOf(level))) continue;
+      if (bestLevel == null || num * bd > bn * den ||
+          (num * bd == bn * den && level > bestLevel)) {
+        (bestLevel, bn, bd) = (level, num, den);
+      }
+    }
+    if (bestLevel == null) return null;
+    return _job(refsAt(bestLevel), _targetOf(bestLevel));
+  }
+
+  int _targetOf(int level) {
+    if (level == 0) return lastLevel >= 1 ? 1 : 0;
+    final here = _bytesOf(refsAt(level));
+    final below = _bytesOf(refsAt(level + 1));
+    if (groupsAt(level).length <= 1 || here * levels.fanout >= below) {
+      return level + 1;
+    }
+    return level; // one run, in place (F-189)
+  }
+
+  _CJob _job(List<SegmentRef> refs, int target) {
+    final inputs = [...refs];
+    if (target == lastLevel) {
+      final seen = {for (final r in inputs) r.segmentId};
+      var lo = Engine._userLow(_minOf(inputs));
+      var hi = _spanHigh(inputs);
+      var grew = true;
+      while (grew) {
+        grew = false;
+        for (final r in refsAt(lastLevel)) {
+          if (seen.contains(r.segmentId)) continue;
+          if (compareKeys(Engine._userLow(r.minKey), hi) <= 0 &&
+              compareKeys(r.maxKey, lo) >= 0) {
+            inputs.add(r);
+            seen.add(r.segmentId);
+            grew = true;
+          }
+        }
+        if (grew) {
+          lo = Engine._userLow(_minOf(inputs));
+          hi = _spanHigh(inputs);
+        }
+      }
+      SegmentRef? before, after;
+      for (final r in refsAt(lastLevel)) {
+        if (seen.contains(r.segmentId)) continue;
+        if (compareKeys(r.maxKey, lo) < 0 &&
+            (before == null || compareKeys(r.maxKey, before.maxKey) > 0)) {
+          before = r;
+        }
+        if (compareKeys(Engine._userLow(r.minKey), hi) > 0 &&
+            (after == null || compareKeys(r.minKey, after.minKey) < 0)) {
+          after = r;
+        }
+      }
+      for (final r in [before, after]) {
+        if (r != null && r.pages * pageSize < _segTarget ~/ 4) inputs.add(r);
+      }
+    }
+    // 04 §5.4 group: lowest group of the target with no run; if none, group 0
+    // and every overlapping group-0 segment joins the inputs, until stable.
+    var group = 0;
+    if (target != lastLevel) {
+      final used = groupsAt(target);
+      group = -1;
+      for (var g = 0; g < 256 && group < 0; g++) {
+        if (!used.contains(g)) group = g;
+      }
+      if (group < 0) {
+        group = 0;
+        final seen = {for (final r in inputs) r.segmentId};
+        var grew = true;
+        while (grew) {
+          grew = false;
+          final lo = Engine._userLow(_minOf(inputs)), hi = _spanHigh(inputs);
+          for (final r in refsAt(target)) {
+            if (r.group != 0 || seen.contains(r.segmentId)) continue;
+            if (compareKeys(Engine._userLow(r.minKey), hi) <= 0 &&
+                compareKeys(r.maxKey, lo) >= 0) {
+              inputs.add(r);
+              seen.add(r.segmentId);
+              grew = true;
+            }
+          }
+        }
+      }
+    }
+    final count = (_bytesOf(inputs) + _segTarget - 1) ~/ _segTarget +
+        inputs.length +
+        1;
+    final ids = [for (var i = 0; i < count; i++) _nextSegmentId++];
+    return _CJob(this, inputs, target, group, ids);
+  }
+
+  /// The inputs' greatest user key, widened by their range deletes' ends.
+  Uint8List _spanHigh(List<SegmentRef> inputs) {
+    var hi = _maxOf(inputs);
+    for (final r in inputs) {
+      if (!r.hasRangeDeletes) continue;
+      for (final rd in segment(r).rangeDeletes) {
+        final end = rd.end;
+        if (compareKeys(end, hi) > 0) hi = end;
+      }
+    }
+    return hi;
+  }
+
+  List<_Job> _pickCompactionSet() {
+    final set = <_Job>[];
+    final claimed = <int>{};
+    while (set.length < compactionJobs) {
+      final j = _pickCompaction(claimed);
+      if (j == null) break;
+      set.add(j);
+      claimed.addAll(j.levels);
+    }
+    return set;
+  }
+
+  // --- 04 §6.8 victim -----------------------------------------------------
+
+  VlogSegment? _pickVictim({bool deadOnly = false}) {
+    VlogSegment? best;
+    BigInt? bestScore;
+    final next = BigInt.from(_nextSeq);
+    final ids = vlog.segments.keys.toList()..sort();
+    for (final id in ids) {
+      final s = vlog.segments[id]!;
+      if (!s.sealed || s.bytes <= 0) continue;
+      if (deadOnly && s.liveBytes >= s.bytes) continue;
+      final age = next - BigInt.from(s.sealedSeq);
+      final score = BigInt.from(s.bytes - s.liveBytes) *
+          age *
+          BigInt.from(1 << 16) ~/
+          BigInt.from(s.bytes + s.liveBytes);
+      if (bestScore == null || score > bestScore) {
+        best = s;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  void _freeVlog(VlogSegment s) {
+    vlog.segments.remove(s.id);
+    if (_liveSnapshots.isNotEmpty) vlog.retired[s.id] = (s, commitId + 1);
+    store.freeExtent(s.startPage, s.pageCount);
+  }
+
+  // --- 10 §6.2 ------------------------------------------------------------
+
+  /// A commit made by maintenance itself: no credit, no nested maintain().
+  void _maintCommit() {
+    final was = _inMaint;
+    _inMaint = true;
+    try {
+      _commitS(durability: _maintDurability);
+    } finally {
+      _inMaint = was;
+    }
+  }
+
+  int _maintain() {
+    var spent = 0;
+    while (_credit > 0 || (_overshoot() && spent < _stepBytes)) {
+      if (_memBytes > _memBudget) {
+        _flush2();
+        _maintCommit();
+        continue;
+      }
+      if (_running.isEmpty) {
+        final set = _pickCompactionSet();
+        if (set.isNotEmpty) {
+          _running.addAll(set);
+        } else if (_collectDue) {
+          final v = _pickVictim();
+          if (v == null) break;
+          if (v.liveBytes == 0) {
+            _freeVlog(v);
+        coldCollections++;
+            _maintCommit();
+            continue;
+          }
+          _running.add(_GJob(this, v));
+        } else {
+          break;
+        }
+      }
+      for (final j in _running) {
+        final n = j.step(_stepBytes);
+        if (j is _CJob && n > maxCompactionSpendBytes) {
+          maxCompactionSpendBytes = n;
+        }
+        _credit -= n;
+        spent += n;
+      }
+      while (_running.isNotEmpty && _running.first.done) {
+        final j = _running.removeAt(0);
+        if (j is _CJob) j.publish();
+        if (j is _GJob) {
+          _flushS(); // 04 §6.8: forced step D before the free
+          _freeVlog(j.victim);
+// 04 §6.8: forced step D before the free
+          coldCollections++;
+        }
+        _maintCommit();
+      }
+    }
+    return spent;
+  }
+
+  /// 10 §6.2 `collect()`: seal, then collection jobs one at a time, trigger
+  /// ignored, unlimited credit, until no sealed segment has dead bytes.
+  void _collectS() {
+    vlog.sealOpen();
+    while (true) {
+      final v = _pickVictim(deadOnly: true);
+      if (v == null) return;
+      if (v.liveBytes == 0) {
+        _freeVlog(v);
+        coldCollections++;
+        _maintCommit();
+        continue;
+      }
+      final j = _GJob(this, v);
+      while (!j.done) {
+        j.step(1 << 62);
+      }
+      _flushS(); // 04 §6.8: forced step D before the free
+      _freeVlog(v);
+// 04 §6.8: forced step D before the free
+      coldCollections++;
+      _maintCommit();
+    }
+  }
+
+  /// 10 §6.2 `compact()`: seal, one job of every segment into the last
+  /// level, then [_collectS].
+  void _compactS() {
+    vlog.sealOpen();
+    final all = [for (final r in manifest.all) r];
+    if (all.isNotEmpty) {
+      final j = _job(all, lastLevel);
+      while (!j.done) {
+        j.step(1 << 62);
+      }
+      j.publish();
+      _maintCommit();
+    }
+    _collectS();
+  }
+
+  /// 10 §2 step D: the whole memtable into one L0 segment.
+  void _flush2() {
+    if (_memtable.isEmpty) return;
+    var b = _builder(level: 0);
+    for (final p in _memtable.values) {
+      if (b.treeSpanFull(p.internalKey)) {
+        _publish(b, level: 0, group: 0);
+        b = _builder(level: 0);
+      }
+      b.add(SegEntry(p.internalKey, p.valueKind, p.value, expiryMs: p.expiryMs));
+    }
+    _publish(b, level: 0, group: 0);
+    _memtable.clear();
+    _memtableRangeDeletes = 0;
+    _memBytes = 0;
+  }
+
+  /// Adds one memtable entry and its 10 §6.1 bytes.
+  void _memPut(Uint8List ik, int kind, Uint8List value, int? expiryMs) {
+    _memtable[ik] = _Pending(ik, kind, value, expiryMs: expiryMs);
+    _memBytes += _entryBytes(ik, kind, value.length, expiryMs);
+  }
+
+  /// The current entry of every key of [treeId] in `[start, end)` (CKE).
+  Iterable<(Uint8List, SegRecord)> _liveIn(
+      int treeId, Uint8List start, Uint8List end) sync* {
+    final keys = [
+      for (final r in scanTree(treeId,
+          range: KeyRange(start, end), keysOnly: true))
+        Uint8List.fromList(r.cke)
+    ];
+    for (final k in keys) {
+      final rec = _winnerAt(userKeyPrefix(treeId, k), null, expiry: false);
+      if (rec != null) yield (k, rec);
+    }
+  }
+
+  /// 04 §6.7 at write time: the key's current entry, if a VLOG pointer, dies.
+  void _accountOverwrite(Uint8List userPrefix) {
+    final cur = _winnerAt(userPrefix, null, expiry: false);
+    if (cur != null && cur.valueKind == ValueKind.vlog) {
+      vlog.markDead(VlogPointer.decode(cur.value));
+    }
+  }
+}

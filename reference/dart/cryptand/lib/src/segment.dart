@@ -424,6 +424,9 @@ final class SegmentBuilder {
 
   int get entryCount => _entryCount;
 
+  /// Leaf pages emitted so far (10 §6.1 step boundary).
+  int get leavesEmitted => _emitted[0] ?? 0;
+
   /// Bytes of pages emitted so far, the head included: §3.1's cap.
   int get bytes => _pages.length * pageSize;
 

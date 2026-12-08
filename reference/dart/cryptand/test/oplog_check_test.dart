@@ -247,8 +247,7 @@ class _Run {
       case 'gc':
         if (snaps.isEmpty) await e.collect(); // as Rust and Java: not under a snapshot
       case 'compact':
-        await e.compact();
-        e.collectWhileOverDebt(); // Rust's compact runs GC while over debt
+        await e.compact(); // 10 §6.2: compact then collect
       case 'shrink':
         await e.shrink();
       // F-072f: as Rust's harness. Conversion runs under a live snapshot.

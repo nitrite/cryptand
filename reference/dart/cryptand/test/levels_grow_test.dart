@@ -11,9 +11,11 @@ void main() {
     for (var i = 0; i < 60000; i++) {
       await e.put(16, CNitriteId(i), v);
     }
+    await e.commit(); // 2.0: compact() merges segments, not the memtable
     await e.compact();
     expect(e.levels.levelCount, greaterThan(4));
-    for (var l = 0; l < e.lastLevel; l++) {
+    // 04 §5.4: the publish that grows the tree leaves its data one level up.
+    for (var l = 0; l < e.lastLevel - 1; l++) {
       expect(e.refsAt(l), isEmpty, reason: 'level $l above the last');
     }
     expect(e.verify(), isEmpty);

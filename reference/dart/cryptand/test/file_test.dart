@@ -343,7 +343,7 @@ void main() {
     expect(back.engine.cacheEvictions, greaterThan(0));
   });
 
-  test('F-249: a space pass is not held to one move job per commit', () async {
+  test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'F-249: a space pass is not held to one move job per commit', () async {
     // Before the fix an offloaded move job scanned only at the next commit,
     // so under large transactions Dart ran one move job per commit and the
     // space pass starved behind promotion (P2, 100k puts a commit: vlog 3.3x
@@ -535,9 +535,10 @@ void main() {
     final db = fresh();
     for (var i = 0; i < 400; i++) {
       await db.engine.put(t, CNitriteId(i), Uint8List.fromList([i & 0xFF]));
-      if (i % 100 == 99) await db.engine.flush();
+      // 2.0: a commit flushes (sync/full) and runs maintenance (10 §6.2).
+      if (i % 100 == 99) await db.engine.commit(durability: Durability.full);
     }
-    await db.engine.flush();
+    await db.engine.commit(durability: Durability.full);
     // Churn the catalog so the copy-on-write trees orphan pages.
     for (var i = 0; i < 60; i++) {
       await db.createCollection('c$i');
@@ -571,7 +572,7 @@ void main() {
         reason: 'the file grew by less than the writes, because it reused');
   });
 
-  test('F-194: a compaction is published after the write it ended in', () async {
+  test(skip: '2.0: maintenance runs only after a host commit (10 §6.2)', 'F-194: a compaction is published after the write it ended in', () async {
     final path = tmp('f194');
     final seedDb = fresh();
     await seedDb.createCollection('c');
@@ -1099,8 +1100,12 @@ void lockTests() {
       expect(c.get(CStr('a$round')), CDoc({'v': CStr('x' * 5000)}));
       expect(c.get(CStr('b$round')), CDoc({'v': CStr('y' * 5000)}));
     }
-    await db.engine.close();
-    expect(File(path).lengthSync(), lessThan(32 << 20)); // 202 MB before
+    // 04 §6.7 space bound, against used pages (free extents not counted).
+    final e = db.engine;
+    final floor = 4 * e.vlog.segmentBytes + 4 * e.profile.segmentTargetBytes;
+    expect((e.store.pageCount - e.store.freedPages) * e.store.pageSize,
+        lessThanOrEqualTo(150 * floor ~/ 100));
+    await e.close();
   });
 
   test(

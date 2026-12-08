@@ -15,7 +15,7 @@
 /// vacuously true.
 library;
 
-import 'dart:math' show max, min;
+import 'dart:math' show max;
 import 'dart:typed_data';
 
 import 'bytes.dart';
@@ -495,6 +495,48 @@ final class VlogSegment {
     return (treeId: treeId, seq: seq, key: key, value: value);
   }
 
+  /// The record at [off] (04 §6.8 scan_step): its pointer and decoded body.
+  (VlogPointer, VlogRecord) recordAt(int off, {VlogCrypto? crypto}) {
+    final end = dataOffset + bytes;
+    final hdr = store.readAt(_base + off, end - off < 10 ? end - off : 10);
+    final r = ByteReader(hdr, 0, hdr.length);
+    final len = r.uvar();
+    if (len < 5 || off + r.position + len > end) { // F-138
+      throw CorruptionException('value-log segment $id: record at $off past '
+          'its watermark');
+    }
+    final ptr = VlogPointer(id, off, r.position + len);
+    return (ptr, _decode(ptr, store.readAt(_base + off, ptr.len), crypto));
+  }
+
+  /// The stored value bytes and rflags at [ptr], for a GC move (04 §6.8:
+  /// "stored value and rflags unchanged"). Encrypted records come back as
+  /// plaintext with rflags 0 (they are never compressed) and are re-encrypted.
+  ({int rflags, Uint8List stored, int rawLen}) readStored(VlogPointer ptr,
+      {VlogCrypto? crypto}) {
+    final buf = store.readAt(_base + ptr.offset, ptr.len);
+    final r = ByteReader(buf, 0, buf.length);
+    final len = r.uvar();
+    final body = r.position;
+    final crcAt = body + len - 4;
+    final plain = crypto == null ||
+        (!crypto.strict &&
+            crc32c(buf, body, crcAt) ==
+                ByteData.sublistView(buf).getUint32(crcAt, Endian.little));
+    if (!plain) {
+      final rec = _decode(ptr, buf, crypto);
+      return (rflags: 0, stored: rec.value, rawLen: rec.value.length);
+    }
+    r.u32();
+    r.u64();
+    final rflags = r.u8();
+    r.bytesView(r.uvar());
+    final stored = r.bytesCopy(r.uvar());
+    var raw = stored.length;
+    if (rflags == rflagCompressed) raw = ByteReader(stored, 0, stored.length).uvar();
+    return (rflags: rflags, stored: stored, rawLen: raw);
+  }
+
   /// Iterates every record in order, for garbage collection, promotion and
   /// verification. F-237: reads the extent in [scanChunk] pieces, not two
   /// reads per record.
@@ -629,41 +671,30 @@ final class ValueLog {
 
   void clearCache() => _cache.clear();
 
-  int _slot(int tier, int heat) => tier * 16 + heat;
-
-  static const _firstHotBytes = 256 << 10;
-  final Map<int, int> _nextHot = {};
 
   /// F-094: bytes the next fresh cold segment is sized for; 0 is a full one.
   int nextColdBytes = 0;
 
   VlogSegment _segmentFor(int tier, int heat, int need) {
-    final k = _slot(tier, heat);
+    // 04 §6.2 (CFF 2.0): one open segment per stream; a full one is sealed and
+    // a new one opened at vlog_segment_bytes in whole pages, or the record's
+    // own size if larger. ponytail: extent = ceil(vlog_segment_bytes /
+    // page_size) pages (Rust provisional F, shared notes).
+    final k = tier;
     var seg = _open[k];
     if (seg != null && seg.remaining >= need) return seg;
-    if (seg != null) seg.seal(claimClustered: tier == VlogTier.cold, seq: nextSeq());
-    // F-096: a full extent per fresh hot segment cost every encrypt, decrypt
-    // and compaction of a small database 64 MiB; grow from 256 KiB, doubling,
-    // starting over at open. F-094: a fresh cold segment is sized for what
-    // the promotion will move. As Rust; `capacity` is per segment (04 §6.2).
-    var want = segmentBytes;
-    if (tier == VlogTier.hot) {
-      final next = _nextHot[heat] ?? _firstHotBytes;
-      want = min(want, max(next, need));
-      _nextHot[heat] = min(segmentBytes, 2 * next);
-    } else if (nextColdBytes > 0) {
-      want = min(want, max(nextColdBytes, need));
-      // F-248: a rollover is sized for what the move has left, not a full
-      // extent: a promoted 64 MiB hot segment is ~67 MB of cold records, and
-      // its last ~3 MB took a fresh 64 MiB extent.
-      nextColdBytes = max(0, nextColdBytes - want);
+    if (seg != null) seg.seal(claimClustered: false, seq: nextSeq());
+    var pages = (segmentBytes + pageSize - 1) ~/ pageSize;
+    if (pages * pageSize - VlogSegment.dataOffset < need) {
+      pages = (need + VlogSegment.dataOffset + pageSize - 1) ~/ pageSize;
     }
     seg = VlogSegment(
       id: _nextId++,
       tier: tier,
-      heatClass: heat,
+      heatClass: 0,
       pageSize: pageSize,
-      capacity: max(want, need),
+      capacity: pages * pageSize - VlogSegment.dataOffset,
+      createdSeq: nextSeq(),
       encrypted: crypto != null && !writePlain,
       codec: crypto != null && !writePlain ? 0 : valueCodec,
       store: store,
@@ -671,6 +702,30 @@ final class ValueLog {
     segments[seg.id] = seg;
     _open[k] = seg;
     return seg;
+  }
+
+  /// 04 §6.8 move: appends stored bytes unchanged to the SURVIVOR stream.
+  VlogPointer appendStored({
+    required int treeId,
+    required Uint8List ckeKey,
+    required Uint8List stored,
+    required int rflags,
+    required int rawLen,
+    required int seq,
+  }) {
+    final enc = crypto != null && !writePlain;
+    final need = stored.length + ckeKey.length + (enc ? 57 : 33);
+    final seg = _segmentFor(VlogTier.survivor, 0, need);
+    final ptr = seg.append(treeId, ckeKey, stored,
+        seq: seq, crypto: enc ? crypto : null, rflags: enc ? 0 : rflags,
+        rawLen: rawLen);
+    if (ptr == null) {
+      throw StateError('value-log segment ${seg.id} rejected a sized append');
+    }
+    totalBytesAppended += ptr.len;
+    totalRecordsAppended++;
+    promotedBytes += ptr.len;
+    return ptr;
   }
 
   /// Appends a value and returns its pointer.
@@ -744,7 +799,7 @@ final class ValueLog {
   /// `all three on`. A control that cannot fail measures nothing.
   Uint8List readValue(VlogPointer ptr, {bool coalesce = true}) {
     valueReads++;
-    final seg = segments[ptr.segmentId];
+    final seg = segments[ptr.segmentId] ?? retired[ptr.segmentId]?.$1;
     if (seg == null) {
       throw CorruptionException('no value-log segment ${ptr.segmentId}');
     }
@@ -857,6 +912,10 @@ final class ValueLog {
   /// Marks a record dead. Section 6.7: `live_bytes` may overstate liveness and
   /// MUST NOT understate it, so this is only ever called when a compaction has
   /// *observed* the record superseded.
+  /// 04 §6.8: collected segments a snapshot may still read, with the commit
+  /// that freed them; dropped once no live snapshot predates it.
+  final Map<int, (VlogSegment, int)> retired = {};
+
   void markDead(VlogPointer ptr) {
     final s = segments[ptr.segmentId];
     if (s == null) return;

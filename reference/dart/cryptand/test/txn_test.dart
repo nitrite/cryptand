@@ -399,7 +399,7 @@ void main() {
       final e = Engine(memtableEntries: 100);
       final names = e.bounds.map((b) => b.name).toList();
       expect(names, contains('l0_segment_count'));
-      expect(names, contains('memtable_entries'));
+      expect(names, contains('memtable_bytes'));
       expect(names, contains('vlog_space_amplification'));
       expect(names, contains('locality_debt'));
       expect(e.backpressure.delayMs, 0);

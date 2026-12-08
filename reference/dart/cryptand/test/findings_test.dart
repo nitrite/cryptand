@@ -415,6 +415,7 @@ void main() {
     for (var i = 0; i < 60; i++) {
       await e.put(t, CNitriteId(i), big(1));
     }
+    await e.commit(); // 2.0: compact() is not a commit (10 §6.2)
     await e.compact();
     final s = e.snapshot();
     final before = e.coldCollections;
@@ -422,6 +423,7 @@ void main() {
       for (var i = 0; i < 60; i++) {
         await e.put(t, CNitriteId(i), big(round));
       }
+      await e.commit();
       await e.compact();
     }
     expect(e.coldCollections, greaterThan(before), reason: 'nothing collected');

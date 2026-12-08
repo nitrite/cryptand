@@ -33,6 +33,8 @@ import 'txn.dart';
 import 'value.dart';
 import 'vlog.dart';
 
+part 'maint.dart';
+
 /// One compaction in progress, `spec/04-segments.md` §5.2.
 ///
 /// A compaction job is **decomposable into steps of at most
@@ -249,7 +251,7 @@ final class Engine {
     this.pageSize = 8192, // Profile.desktop.pageSize, the default profile
     int? inlineMax,
     int valueCodec = Codec.lz4, // 12 §1: every profile
-    this.memtableEntries = 20000,
+    this.memtableEntries,
     this.policy = const LocalityPolicy(),
     this.levels = LevelPolicy.desktop,
     this.spaceBudgetPct = 150,
@@ -314,7 +316,9 @@ final class Engine {
 
   /// `spec/00-conventions.md` §8: MUST be ≤ page_size / 4.
   final int inlineMax;
-  final int memtableEntries;
+  /// Test knob only (default off): flush by entry count, as 1.x did. CFF 2.0
+  /// flushes by 10 §6.1 memtable bytes; a trace never sets this.
+  final int? memtableEntries;
 
   /// §3.1 (F-161): compaction outputs are capped at this many bytes; null
   /// takes the profile's `segment_target_bytes`.
@@ -659,6 +663,19 @@ final class Engine {
   int _nextSeq = 1;
   int _nextSegmentId = 1;
 
+  // 10 §6.1 (CFF 2.0): credit (not persisted), memtable bytes, the open
+  // batch's logical bytes, and the running set of 10 §6.2.
+  int _credit = 0;
+  int _memBytes = 0;
+  int _batchLogical = 0;
+  final List<_Job> _running = [];
+  bool _inMaint = false;
+  bool _noForcedFlush = false;
+  Durability _maintDurability = Durability.sync;
+
+  /// Superblock `compaction_jobs` (04 §5.1).
+  int compactionJobs = Profile.desktop.compactionJobs;
+
   /// The compaction in flight, if any. At most one, because this SDK is
   /// single-writer (`spec/11-conformance.md` §1.1); §5.1's parallel jobs on
   /// disjoint ranges need threads.
@@ -669,7 +686,9 @@ final class Engine {
   bool get hasPendingCompaction => _job != null;
 
   /// F-182: a job has placed outputs the manifest does not name yet.
-  bool get hasUnpublishedOutputs => _job?.outputs.isNotEmpty ?? false;
+  bool get hasUnpublishedOutputs =>
+      (_job?.outputs.isNotEmpty ?? false) ||
+      _running.any((j) => j is _CJob && j.outputs.isNotEmpty);
 
   int get lastLevel => levels.levelCount - 1;
 
@@ -825,6 +844,8 @@ final class Engine {
     store
       ..commitId = publishing ? commitId : commitId + 1
       ..minRetainedCommit = minRetainedCommit;
+    final floor = minRetainedCommit;
+    vlog.retired.removeWhere((_, r) => r.$2 <= floor);
   }
 
   // -------------------------------------------------------------------------
@@ -1006,8 +1027,6 @@ final class Engine {
   /// a value, which §6.3's "at most twice" does not account for.
   int coldCollections = 0;
 
-  /// Keys this writer has seen before, for the heat classifier of §6.6.
-  final Set<int> _seen = {};
 
   int keyPageReads = 0;
   int get valuePageReads => vlog.valuePageReads;
@@ -1114,6 +1133,12 @@ final class Engine {
       throw const InvalidArgumentException(
           'a range delete needs start < end; the interval is half-open');
     }
+    // 04 §6.7: every covered VLOG record dies with the range.
+    for (final (_, rec) in _liveIn(treeId, startCke, endCke)) {
+      if (rec.valueKind == ValueKind.vlog) {
+        vlog.markDead(VlogPointer.decode(rec.value));
+      }
+    }
     final seq = _nextSeq++;
     final ik = internalKey(treeId, startCke, seq, Op.rangeDelete);
     // §2.5: "The value payload holds `uvar end_key_len || end_key`."
@@ -1121,13 +1146,14 @@ final class Engine {
       ..uvar(endCke.length)
       ..bytes(endCke);
     if (_memtable[ik] == null) _memtableRangeDeletes++;
-    _memtable[ik] = _Pending(ik, ValueKind.inline, w.takeBytes());
+    _memPut(ik, ValueKind.inline, w.takeBytes(), null);
+    _batchLogical += startCke.length + endCke.length; // 10 §6.1
+    _legacyFlush();
     if (_offloadScan != null) _rangeSince = true; // M9.3
     if (_liveTransactions > 0) {
       _writtenAt[Transaction.keyOf(treeId, startCke)] = seq;
     }
     _feed(treeId, seq, 'range_delete', startCke, start);
-    if (_memtable.length >= memtableEntries) _flushS();
   }
 
   /// §7: "Entries are appended in the same batch as the mutation, so the feed
@@ -1156,13 +1182,15 @@ final class Engine {
   /// nothing and an index entry costs no value bytes at all.
   void _putEmptyS(int treeId, CValue key) {
     final cke = encodeKey(key);
+    _accountOverwrite(userKeyPrefix(treeId, cke)); // 04 §6.7
     final seq = _nextSeq++;
     final ik = internalKey(treeId, cke, seq, Op.put);
-    _memtable[ik] = _Pending(ik, ValueKind.empty, Uint8List(0));
+    _memPut(ik, ValueKind.empty, Uint8List(0), null);
     _touch(treeId, cke);
     _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     _feed(treeId, seq, 'put', cke, key);
-    if (_memtable.length >= memtableEntries) _flushS();
+    _batchLogical += cke.length; // 10 §6.1
+    _legacyFlush();
   }
 
   // -------------------------------------------------------------------------
@@ -1188,10 +1216,11 @@ final class Engine {
           final seq = _nextSeq++;
           final ik = internalKey(
               w.treeId, w.cke, seq, w.isDelete ? Op.delete : Op.put);
-          _memtable[ik] = _Pending(
-              ik,
-              w.isDelete ? ValueKind.empty : ValueKind.inline,
-              w.isDelete ? Uint8List(0) : w.value);
+          _accountOverwrite(userKeyPrefix(w.treeId, w.cke)); // 04 §6.7
+          _memPut(ik, w.isDelete ? ValueKind.empty : ValueKind.inline,
+              w.isDelete ? Uint8List(0) : w.value, null);
+          _batchLogical +=
+              w.cke.length + (w.isDelete ? 0 : w.value.length); // 10 §6.1
           _touch(w.treeId, w.cke);
           _writtenAt[Transaction.keyOf(w.treeId, w.cke)] = seq;
         }
@@ -1209,6 +1238,7 @@ final class Engine {
       {int? expiryMs}) {
     multiproc?.beatIfDue(); // 13 §8 rule 5
     final cke = encodeKey(key);
+    _accountOverwrite(userKeyPrefix(treeId, cke)); // 04 §6.7
     final seq = _nextSeq++;
     final ik = internalKey(treeId, cke, seq, op);
 
@@ -1218,48 +1248,30 @@ final class Engine {
       kind = ValueKind.empty;
       stored = Uint8List(0);
     } else if (encodedValue.length > inlineMax) { // 04 §6.5
-      // §6.6: FIRST for a key this writer has not seen, WARM once it has.
-      final h = Object.hashAll(cke);
-      final heat = _seen.add(h) ? HeatClass.first : HeatClass.warm;
       final ptr = vlog.append(
-          treeId: treeId, ckeKey: cke, value: encodedValue, seq: seq, heat: heat);
+          treeId: treeId, ckeKey: cke, value: encodedValue, seq: seq);
       kind = ValueKind.vlog;
       stored = ptr.encode();
     } else {
       kind = ValueKind.inline;
       stored = encodedValue;
     }
-    _memtable[ik] = _Pending(ik, kind, stored, expiryMs: expiryMs);
+    _memPut(ik, kind, stored, expiryMs);
     _touch(treeId, cke);
     if (_liveTransactions > 0) {
       _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     }
     _feed(treeId, seq, op == Op.delete ? 'delete' : 'put', cke, key);
-    if (_memtable.length >= memtableEntries) _flushS();
-    // F-152, 10 §6.1: compaction paced at 4x the write rate, "raised while a
-    // bound is in overshoot" to 64x at the hard bound, one bounded step
-    // (12 §4) at a time; one step per flush let a bulk load run L0 past its
-    // hard bound.
-    _pacedBytes += cke.length + encodedValue.length;
-    if (_pacedBytes * _pace >= compactionStepBytes) {
-      _pacedBytes = 0;
-      maybeCompact(budgetBytes: compactionStepBytes);
-      // F-239: promotion steps at the same pace, as Rust's `maybe_compact`;
-      // one per flush fell behind the hot tier once a step was bounded.
-      if (!_collecting) {
-        _promoteStep();
-        _spaceStep(compactionStepBytes); // F-241
-        if (autoCollect) _clusterStep(compactionStepBytes); // F-243
-      }
-      _pace = 4 + 60 * backpressure.delayMs / 100;
-    }
+    // 10 §6.1 logical bytes: CKE key + raw value (a delete: the key).
+    _batchLogical += cke.length + (op == Op.delete ? 0 : encodedValue.length);
+    _legacyFlush();
   }
 
-  /// F-152: bytes put since the last paced compaction step.
-  int _pacedBytes = 0;
+  void _legacyFlush() {
+    final n = memtableEntries;
+    if (n != null && _memtable.length >= n && !_inMaint) _flushS();
+  }
 
-  /// F-152: compaction rate over the write rate.
-  double _pace = 4;
 
   // -------------------------------------------------------------------------
   // Commit — `spec/10-transactions.md` §2, §5, §9, §10
@@ -1333,36 +1345,14 @@ final class Engine {
     vlog.flushTails();
     _barrier(durability);
 
-    // D: memtable -> L0, and the manifest edit that names it.
+    // D: memtable -> L0 when over its budget (10 §2.1.1), or forced by a mode
+    // that acknowledges only once the write is on the device: every sync/full
+    // commit, none/os never.
     final sequenced = _nextSeq - 1;
-    _flushS();
-    // F-182: placed outputs are off the free list and not in the manifest
-    // until the job publishes; a commit between the two made them durable
-    // leaks. Checked after the flush, which can start a job. ponytail:
-    // finishing the job here can stall a commit for the rest of one job;
-    // persist them as free instead if the stall bar bites.
-    final pending = _job;
-    if (pending != null && pending.outputs.isNotEmpty) {
-      try {
-        while (!stepCompaction(pending)) {}
-      } catch (_) {
-        abandonCompaction();
-        rethrow;
-      }
-      finishCompaction(pending);
-      _job = null;
-    }
-    // F-187 (as Rust): compaction steps per flush only, so the backlog left at
-    // the last commit was never worked off; Java's background thread clears
-    // it. ponytail: runs the policy to quiescence in the commit; bound the
-    // work per commit if the stall bar bites.
-    if (refsAt(0).length > levels.l0Trigger) {
-      try {
-        maybeCompact();
-      } catch (_) {
-        abandonCompaction();
-        rethrow;
-      }
+    if (_memBytes > _memBudget ||
+        (!_noForcedFlush &&
+            (durability == Durability.sync || durability == Durability.full))) {
+      _flushS();
     }
 
     // E: barrier over the segment and manifest writes.
@@ -1397,7 +1387,15 @@ final class Engine {
     final d = _awaitCommit;
     _awaitCommit = null;
     if (d != null && !_inlineOnly) _scanRemote(d);
-    return commitId;
+    final id = commitId;
+    // 10 §6.1: credit after step G, then the loop (10 §6.2).
+    if (!_inMaint) {
+      _credit += profile.maintPace * _batchLogical;
+      _batchLogical = 0;
+      _maintDurability = durability;
+      _maintain();
+    }
+    return id;
   }
 
   /// §7: an implementation records what it actually performed.
@@ -1429,7 +1427,6 @@ final class Engine {
     _inlineOnly = true;
     _emit(const StoreEvent(StoreEventKind.closing));
     try {
-      if (flushMemtable && _memtable.isNotEmpty) _commitS();
       // F-150: a job in flight is finished, not dropped. Each session's
       // bounded steps restarted the same last-level merge and none ever
       // finished it, so superseded versions were never dropped and their
@@ -1440,10 +1437,15 @@ final class Engine {
         finishCompaction(pending);
         _job = null;
       }
+      // 10 §10 step 1: running jobs are abandoned; their placed outputs are
+      // debris no root names (§4).
+      _running.clear();
+      _credit = 0;
+      // 10 §10: seal (sealed_seq = next_seq), then one step-D flush outside
+      // maintain(), no credit; one last commit puts both into tree 7.
       vlog.sealOpen();
-      // The seals go into tree 7 with one last commit, so a clean close
-      // leaves nothing for the next open to repair.
-      if (flushMemtable && publisher != null) _commitS();
+      if (flushMemtable) _flushS();
+      if (flushMemtable && publisher != null) _maintCommit();
     } finally {
       // The handle, and with it the writer lock, goes even when the last
       // commit fails, as Rust's drop releases it.
@@ -1477,8 +1479,7 @@ final class Engine {
         for (var l = 1; l < lastLevel; l++)
           Bound('runs_at_L$l', groupsAt(l).length, levels.overlapBound,
               levels.overlapBound * 2),
-        Bound('memtable_entries', _memtable.length, memtableEntries,
-            memtableEntries * 2),
+        Bound('memtable_bytes', _memBytes, _memBudget, 2 * _memBudget),
         Bound('vlog_space_amplification', vlog.spaceAmplification,
             spaceBudgetPct / 100, 2 * spaceBudgetPct / 100),
         Bound('locality_debt', (_boundsDebt ??= vlog.localityDebt) * 100,
@@ -1501,86 +1502,28 @@ final class Engine {
   void _flushS() {
     if (_memtable.isEmpty) return;
     _boundsDebt = null;
-    // Already in `compareKeys` order: the memtable is a SplayTreeMap. Iterate
-    // its **values**, not its keys — this took the keys and then looked each
-    // one up again, which is an O(log n) splay per entry with a byte-array
-    // comparator, to re-find a value the iteration was already standing on.
-    // Measured on the cross-language CRUD matrix, the flushes inside a 20 000
-    // document create cost 52 ms of its 64 ms.
-    var b = _builder(level: 0);
-    // F-193, §5 at flush: a version with a newer one of its key here and a seq
-    // above `visibleSeq` is unreadable (every snapshot and checkpoint took its
-    // seq from `visibleSeq`), so it is not written. Without this a full-text
-    // build flushed every rewrite of each postings block: Dart 10^5 file 6x
-    // Java's. RANGE_DELETE is never dropped nor counts as newer (F-033).
-    final dead = <VlogPointer>[];
-    Uint8List? lastUser;
-    var newer = false;
-    for (final p in _memtable.values) {
-      final k = parseInternalKey(p.internalKey);
-      final user = Uint8List.sublistView(p.internalKey, 0, p.internalKey.length - 9);
-      if (lastUser == null || compareKeys(user, lastUser) != 0) {
-        lastUser = user;
-        newer = false;
-      }
-      if (k.op != Op.rangeDelete) {
-        if (newer && k.seq > visibleSeq) {
-          if (p.valueKind == ValueKind.vlog) dead.add(VlogPointer.decode(p.value));
-          continue;
-        }
-        newer = true;
-      }
-      // F-207: more trees than one head page can list go to another segment.
-      if (b.treeSpanFull(p.internalKey)) {
-        _publish(b, level: 0, group: 0);
-        b = _builder(level: 0);
-      }
-      b.add(
-          SegEntry(p.internalKey, p.valueKind, p.value, expiryMs: p.expiryMs));
-    }
-    _publish(b, level: 0, group: 0);
-    for (final p in dead) {
-      vlog.markDead(p);
-    }
-    _memtable.clear();
-    _memtableRangeDeletes = 0;
-    // §2 steps D and F: once a memtable's records are in a segment the
-    // manifest names, they are published, and `visible_seq` is "the highest
-    // fully durable seq". With one writer and no separate committer thread
-    // those two steps are the same event, so the watermark advances here
-    // rather than only in [commit].
-    //
-    // This is load-bearing beyond visibility: `min_retained_seq` floors at
-    // `visible_seq` (§8), and a watermark that never advanced would make every
-    // superseded versionpermanently retained — compaction could never collapse a key,
-    // and the key index would grow without bound. That is exactly what
-    // happened when this line was missing: the aged scan's key-page count went
-    // from 34 to 369 while its value side was untouched.
+    _flush2(); // 10 §2 step D (CFF 2.0): one L0 segment, every entry
+    // §2 steps D/F: what a segment the manifest names holds is published, and
+    // `min_retained_seq` floors at `visible_seq` (§8).
     visibleSeq = _nextSeq - 1;
     _emit(const StoreEvent(StoreEventKind.flushed));
-    // §5.2: bounded work on the caller's thread. Whatever is left resumes on
-    // the next flush, or on an explicit [drainCompaction]. Not from inside a
-    // collection (F-236): it runs in `finishCompaction`, with the job that
-    // called it still in flight.
-    if (!_collecting) {
-      maybeCompact(budgetBytes: compactionStepBytes);
-      _promoteStep();
-      _spaceStep(compactionStepBytes); // F-241
-      if (autoCollect) _clusterStep(compactionStepBytes); // F-243
-    }
   }
 
   /// `compaction_step_bytes`, `spec/12-profiles.md` §1.
   ///
   /// Settable so a test can shrink it; the profile default is what a real
   /// caller gets.
-  int compactionStepBytes = 256 << 10;
+  int? compactionStepBytes;
 
   SegmentBuilder _builder({required int level, int group = 0}) =>
+      _builderId(level: level, group: group, id: _nextSegmentId++);
+
+  SegmentBuilder _builderId(
+          {required int level, required int group, required int id}) =>
       SegmentBuilder(
         pageSize: pageSize,
         tagReserve: store.tagReserve,
-        segmentId: _nextSegmentId++,
+        segmentId: id,
         commitId: commitId,
         level: level,
         group: group,
@@ -1716,7 +1659,26 @@ final class Engine {
   /// did, when CRC-32C stopped being a byte-at-a-time table.
   int maxCompactionSpendBytes = 0;
 
-  void maybeCompact({int? budgetBytes}) {
+  /// 2.0: [budgetBytes] of credit for the loop (10 §6.2); unbounded drains.
+  /// Returns the step bytes spent (10 §6.1).
+  int maybeCompact({int? budgetBytes}) {
+    _credit = budgetBytes ?? 1 << 62;
+    try {
+      return _maintain();
+    } finally {
+      _credit = 0;
+    }
+  }
+
+  /// No maintenance job is running.
+  bool get maintIdle => _running.isEmpty;
+
+  /// `compaction_step_bytes` in force: the test knob, else the profile's.
+  int get stepBytes => compactionStepBytes ?? profile.compactionStepBytes;
+
+  // ponytail: dormant 1.x maintenance, deleted in N4.
+  // ignore: unused_element
+  void _maybeCompact1x({int? budgetBytes}) {
     var spent = 0;
     try {
       // Finish what is already in flight before starting anything new.
@@ -1975,39 +1937,9 @@ final class Engine {
   /// The public "make it tidy" operation, and what the P8 harness calls: it
   /// forces the last-level compaction that promotion and cold-tier collection
   /// hang off (§6.3, §6.8).
-  void _compactS() {
-    final outerInline = _inlineOnly;
-    _inlineOnly = true;
-    try {
-      _compactBody();
-    } finally {
-      _inlineOnly = outerInline;
-    }
-  }
 
-  void _compactBody() {
-    _compactAll();
-    // §6.3: the explicit full compaction promotes the write path's tail too,
-    // then merges the pointer rewrites down, so no stale cell keeps a
-    // promoted hot segment from being reclaimed (F-237).
-    vlog.sealOpen();
-    _queueHotPromotion();
-    _clusterStep(); // F-243: as is a debt pass
-    _spaceStep(); // F-241: a space pass in progress holds promotion off
-    if (_promoteDue.isNotEmpty || _promoting != null) {
-      while (_promoteDue.isNotEmpty || _promoting != null) {
-        _promoteStep();
-        _spaceStep(); // F-249: promotion waits for a queued pass
-      }
-      _compactAll();
-    }
-    if (autoCollect) {
-      collectWhileOverDebt(); // as Rust's `compact`
-      _collectOverSpaceTarget();
-      _spaceStep(); // F-241: the explicit request finishes the pass
-    }
-  }
-
+  // ponytail: dormant 1.x maintenance, deleted in N4.
+  // ignore: unused_element
   void _compactAll() {
     _flushS();
     drainCompaction();
@@ -2458,6 +2390,8 @@ final class Engine {
   /// due hot segment ([_moveStep]). Promoting inside the last-level merge read
   /// every value with its own random read, in key order (F-235: a ~17 min
   /// commit at P2).
+  // ponytail: dormant 1.x maintenance, deleted in N4.
+  // ignore: unused_element
   void _promoteStep() {
     // F-241: one move job writes the cold run at a time; interleaved steps
     // cut each other's runs.
@@ -2477,7 +2411,7 @@ final class Engine {
     final outer = _collecting;
     _collecting = true;
     try {
-      if (_moveStep(j, compactionStepBytes)) {
+      if (_moveStep(j, compactionStepBytes ?? profile.compactionStepBytes)) {
         _promoting = null;
         _finishCollection();
       }
@@ -2522,6 +2456,8 @@ final class Engine {
   /// F-241: about [budget] bytes of the space pass read or written, as
   /// promotion (F-239); null runs the rest of the pass. A dead victim is not
   /// read: [_finishCollection]'s reclaim retires it.
+  // ponytail: dormant 1.x maintenance, deleted in N4.
+  // ignore: unused_element
   void _spaceStep([int? budget]) {
     // F-241: one move job at a time
     if (_promoting != null || _clustering != null) return;
@@ -3399,7 +3335,7 @@ final class Engine {
   /// of them arrives here. Versions are resolved as §4 requires — the newest
   /// entry for a user key wins, and a `DELETE` hides it.
   Iterable<({Uint8List cke, Uint8List value})> scanTree(int treeId,
-      {KeyRange? range, Snapshot? at}) sync* {
+      {KeyRange? range, Snapshot? at, bool keysOnly = false}) sync* {
     _checkReader();
     final ceiling = at?.seq;
     final rangeDeletes = _allRangeDeletes(treeId);
@@ -3507,6 +3443,11 @@ final class Engine {
       final entrySeq = parseInternalKey(bestKey).seq;
       if (rangeDeletes.isNotEmpty &&
           _rangeDeleteSeqIn(rangeDeletes, userKey, ceiling) > entrySeq) {
+        continue;
+      }
+      if (keysOnly) {
+        // 04 §6.7 range-delete accounting: expired entries still count.
+        yield (cke: Uint8List.sublistView(userKey, 4), value: Uint8List(0));
         continue;
       }
       if (expiry != null && expiry <= nowMs) continue;
@@ -3763,6 +3704,7 @@ extension EngineSync on Engine {
       _commitS(durability: durability);
   void flushSync() => _flushS();
   void compactSync() => _compactS();
+  void collectSync() => _collectS();
   void closeSync({bool flushMemtable = true}) =>
       _closeS(flushMemtable: flushMemtable);
 }

@@ -314,7 +314,7 @@ abstract final class DatabaseFile {
     required List<int> credential,
     int kdf = Keyslot.kdfArgon2id,
     Profile profile = Profile.desktop,
-    int memtableEntries = 4096,
+    int? memtableEntries,
     int tCost = 3,
     int mCostKib = 65536,
     int parallelism = 1,

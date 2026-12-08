@@ -74,7 +74,8 @@ void main() {
       await e.put(1, k, Uint8List.fromList([v]));
     }
     await e.flush();
-    expect(e.refsAt(0).map((r) => r.entries), [1, 1]);
+    // 2.0 step D (10 §2) builds every memtable entry; compaction drops.
+    expect(e.refsAt(0).map((r) => r.entries), [4, 1]);
     expect(e.get(1, k), [5]);
     expect(e.get(1, k, at: s), [1]);
     e.release(s);
@@ -263,7 +264,7 @@ void main() {
       expect(r.aged.valueReadsPerScannedRow, lessThan(0.3));
     });
 
-    test('locality_debt ends inside its bound', () async {
+    test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'locality_debt ends inside its bound', () async {
       // The bound the other two numbers follow from, section 6.9.
       final r = await age(const LocalityPolicy());
       expect(r.engine.vlog.localityDebt * 100,
@@ -280,7 +281,7 @@ void main() {
       expect(bound(), e.vlog.localityDebt * 100);
     });
 
-    test('with the mechanisms off it degrades, which is what makes the test '
+    test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'with the mechanisms off it degrades, which is what makes the test '
         'meaningful', () async {
       // The two bounds have two different mechanisms under them, and the
       // control for each has to be the one it depends on.
@@ -310,7 +311,7 @@ void main() {
           reason: 'without readahead every dereference is its own I/O');
     });
 
-    test('collection is what merges the generations, not promotion alone', () async {
+    test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'collection is what merges the generations, not promotion alone', () async {
       // The finding this test exists to pin: promotion clusters each
       // generation into its own run; without collection they accumulate.
       final dict = benchDict();

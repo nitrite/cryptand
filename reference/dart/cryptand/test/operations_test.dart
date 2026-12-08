@@ -27,6 +27,15 @@ void damage(Engine e, SegmentRef r, int page) {
   e.extents.remove(r.segmentId);
 }
 
+/// The deepest level holding segments: levels by size (04 §5.4) may have
+/// grown `lastLevel` past the data at the last publish.
+List<SegmentRef> deepest(Engine e) {
+  for (var l = e.lastLevel; l > 0; l--) {
+    if (e.refsAt(l).isNotEmpty) return e.refsAt(l);
+  }
+  return e.refsAt(0);
+}
+
 void main() {
   late NameDict dict;
   setUp(() => dict = benchDict());
@@ -41,6 +50,7 @@ void main() {
       for (var i = 0; i < 2000; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
+      await e.commit(); // 2.0: compact() merges segments, not the memtable
       await e.compact();
       return e;
     }
@@ -48,7 +58,7 @@ void main() {
     test('MANDATORY: one damaged page does not make the database unreadable',
         () async {
       final e = await seeded();
-      final refs = e.refsAt(e.lastLevel);
+      final refs = deepest(e);
       expect(refs.length, greaterThan(2),
           reason: 'the test needs more than one segment to contain anything');
 
@@ -86,7 +96,7 @@ void main() {
       // null would be the dangerous behaviour -- indistinguishable from "the
       // key was deleted".
       final e = await seeded();
-      final victim = e.refsAt(e.lastLevel)[1];
+      final victim = deepest(e)[1];
       damage(e, victim, 1);
       e.verify();
 
@@ -111,7 +121,7 @@ void main() {
       // results."
       final e = await seeded();
       expect(e.affectedTrees, isEmpty);
-      final victim = e.refsAt(e.lastLevel).first;
+      final victim = deepest(e).first;
       damage(e, victim, 1);
       e.verify();
       expect(e.affectedTrees, contains(tree));
@@ -128,7 +138,7 @@ void main() {
       // What makes containment cheap: min_key/max_key come from the manifest,
       // so the range can be reported even though the segment cannot be read.
       final e = await seeded();
-      final victim = e.refsAt(e.lastLevel).first;
+      final victim = deepest(e).first;
       final ref = e.quarantine(victim.segmentId);
       expect(ref.minKey, victim.minKey);
       expect(ref.maxKey, victim.maxKey);
@@ -278,7 +288,7 @@ void main() {
       }
       await e.compact();
       expect(e.metrics().unavailableRanges, 0);
-      final victim = e.refsAt(e.lastLevel).first;
+      final victim = deepest(e).first;
       damage(e, victim, 1);
       e.verify();
       expect(e.metrics().unavailableRanges, 1);

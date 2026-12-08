@@ -207,6 +207,8 @@ void main() {
             ..compactionStepBytes = bound;
       for (var i = 0; i < 4000; i++) {
         await bounded.put(tree, CNitriteId(i), doc(dict, i));
+        // 2.0: maintenance runs after a commit (10 §6.2).
+        if (i % 200 == 199) await bounded.commit(durability: Durability.none);
       }
 
       final unbounded =
@@ -215,6 +217,8 @@ void main() {
             ..compactionStepBytes = 1 << 30; // effectively unbounded
       for (var i = 0; i < 4000; i++) {
         await unbounded.put(tree, CNitriteId(i), doc(dict, i));
+        // 2.0: maintenance runs after a commit (10 §6.2).
+        if (i % 200 == 199) await unbounded.commit(durability: Durability.none);
       }
 
       // The budget is checked after an entry is merged, not before, so a step
