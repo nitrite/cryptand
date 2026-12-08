@@ -153,34 +153,39 @@ void main() {
     });
   }
 
-  test(skip: '2.0: banked credit (10 §6.2) finishes these jobs inside one commit; needs a fixture that pins credit', 'F-182: a commit inside a compaction job leaks no pages', () async {
-    // As Rust's space_test: a job places each output as it fills, the
-    // manifest names them only when it publishes, and a commit between the
-    // two persisted a free list without them.
+  test('F-182: a commit inside a compaction job leaks no pages', () async {
+    // 01 §6 (CFF 2.0): a placed but unpublished output is listed free in
+    // tree 1 from the next commit, so no persisted superblock leaks it.
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f182-').path}/db.cryptand';
-    final db = Database(
-        engine: Engine(valueCodec: 0, memtableEntries: 2000, segmentTargetBytes: 64 << 10)
-          ..compactionStepBytes = 64 << 10);
-    await DatabaseFile.save(db, path);
-    final e = db.engine;
-    var midJob = 0, leaks = 0;
-    for (var i = 0; i < 100000; i++) {
-      await e.put(16, CNitriteId(i), Uint8List(256)..fillRange(0, 256, 7));
-      // 2.0: maintenance steps run after commits (10 §6.2).
-      if (i % 100 == 99) await e.commit(durability: Durability.none);
-      if (e.hasUnpublishedOutputs && midJob < 20 && i % 500 == 0) {
-        midJob++;
-        await e.commit();
-        leaks += e.verifyStructure().of(FindingClass.leak).length;
-      }
+    await DatabaseFile.save(
+        Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
+    final s1 = (await DatabaseFile.open(path)).engine..setProfile(Profile.mobile);
+    for (var i = 0; i < 140000; i++) {
+      await s1.put(16, CNitriteId(i), Uint8List(60)..fillRange(0, 60, 7));
+      if (i % 35000 == 34999) await s1.flush(); // four L0 segments, no credit
     }
+    await s1.close(); // flushes outside maintain(), no credit
+    final e = (await DatabaseFile.open(path)).engine..setProfile(Profile.mobile);
+    var leaks = 0, held = 0;
+    for (var n = 0; n < 1000 && !e.hasUnpublishedOutputs; n++) {
+      e.maybeCompact(budgetBytes: 1); // one step at a time
+    }
+    expect(e.hasUnpublishedOutputs, isTrue, reason: 'no output placed mid-job');
+    await e.commit(durability: Durability.full);
+    held = e.store.held.length;
+    // What a crash now would leave: open a copy of the file as it is.
+    final copy = '$path.crash';
+    File(path).copySync(copy);
+    final c = (await DatabaseFile.open(copy)).engine;
+    leaks += c.verifyStructure().of(FindingClass.leak).length;
+    await c.close();
     await e.close();
     final back = (await DatabaseFile.open(path)).engine;
     leaks += back.verifyStructure().of(FindingClass.leak).length;
     await back.close();
-    expect(midJob, greaterThan(0), reason: 'no commit landed inside a job');
     expect(leaks, 0, reason: 'pages neither reachable nor free');
+    expect(held, greaterThan(0), reason: 'outputs listed free in tree 1');
   });
 
   test('F-225: a free is tagged with the published commit id (01 §6, as R/J)',

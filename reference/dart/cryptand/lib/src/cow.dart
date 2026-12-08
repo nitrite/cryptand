@@ -545,6 +545,10 @@ final class PageStore {
     _free[(fresh ? 0 : commitId - 1, startPage)] = pages;
   }
 
+  /// 01 §6 (CFF 2.0): placed but unpublished job outputs, start page ->
+  /// (commit tag, pages). Written into tree 1 as free; never allocated here.
+  final Map<int, (int, int)> held = {};
+
   void free(int pageId) {
     if (pageId != 0) freeExtent(pageId, 1);
   }

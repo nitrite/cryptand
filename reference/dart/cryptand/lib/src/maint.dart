@@ -137,16 +137,13 @@ final class _CJob implements _Job {
           newestSeq <= e.visibleSeq) {
         pinned += bytes; // 13 §6 pinned_by_snapshots: kept only for a snapshot
       }
-      var leafStarted = false;
       if (write) {
-        final b = _open();
-        final before = b.leavesEmitted;
-        b.add(SegEntry(ik, rec.valueKind, rec.value, expiryMs: rec.expiryMs));
+        _open().add(
+            SegEntry(ik, rec.valueKind, rec.value, expiryMs: rec.expiryMs));
         n += bytes; // written
-        leafStarted = b.leavesEmitted != before;
       }
       pick.next();
-      if (n >= budget && (leafStarted || out == null)) return n;
+      if (n >= budget) return n; // 10 §6.1: the open leaf carries over
     }
   }
 
@@ -157,6 +154,7 @@ final class _CJob implements _Job {
     }
     for (final r in outputs) {
       e.manifest.add(r);
+      e.store.held.remove(r.startPage); // 01 §6: out of tree 1 at publish
     }
     e._levelCache.remove(target);
     e._invalidateCandidateOrder();

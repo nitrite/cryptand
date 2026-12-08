@@ -688,6 +688,12 @@ final class Engine {
   bool get hasPendingCompaction => _job != null;
 
   /// F-182: a job has placed outputs the manifest does not name yet.
+  /// Placed outputs of running compaction jobs, not yet in the manifest.
+  Iterable<SegmentRef> get unpublishedOutputs => [
+        for (final j in _running)
+          if (j is _CJob) ...j.outputs
+      ];
+
   bool get hasUnpublishedOutputs =>
       (_job?.outputs.isNotEmpty ?? false) ||
       _running.any((j) => j is _CJob && j.outputs.isNotEmpty);
@@ -1883,6 +1889,9 @@ final class Engine {
     }
     for (final v in vlog.segments.values) {
       if (v.startPage != 0) top(v.startPage + v.pageCount);
+    }
+    for (final h in store.held.entries) {
+      top(h.key + h.value.$2);
     }
     for (final t in _relocatableTrees) {
       for (final p in t.reachablePages()) {

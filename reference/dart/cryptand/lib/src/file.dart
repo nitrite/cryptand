@@ -207,15 +207,21 @@ abstract final class DatabaseFile {
       store.free(p);
     }
     store.coalesceReclaimable();
+    // 01 §6: the first commit after an output is placed lists it as free.
+    for (final r in e.unpublishedOutputs) {
+      store.held.putIfAbsent(r.startPage, () => (store.commitId - 1, r.pages));
+    }
+    (Uint8List, Uint8List) row(int commit, int start, int pages) => (
+          encodeKey(CArray([
+            CInt.of(NumType.u64, commit),
+            CInt.of(NumType.u64, start),
+          ])),
+          encodeValue(CDoc({'pages': CInt.of(NumType.u32, pages)}))
+        );
     List<(Uint8List, Uint8List)> rows() => [
           for (final x in store.freeExtents)
-            (
-              encodeKey(CArray([
-                CInt.of(NumType.u64, x.commitId),
-                CInt.of(NumType.u64, x.startPage),
-              ])),
-              encodeValue(CDoc({'pages': CInt.of(NumType.u32, x.pages)}))
-            )
+            row(x.commitId, x.startPage, x.pages),
+          for (final h in store.held.entries) row(h.value.$1, h.key, h.value.$2),
         ]..sort((a, b) => compareKeys(a.$1, b.$1));
     // F-163 (Rust F-080): tree 1 goes into an extent taken off the list
     // before the snapshot; fresh end-of-file pages grew the file each save.
