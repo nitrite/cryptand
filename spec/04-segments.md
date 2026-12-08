@@ -996,8 +996,9 @@ job.move_step(budget):                             -- writes at most `budget` by
           rflags unchanged; re-encrypted under a fresh nonce if encrypted)
     batch.vlog_move(e.tree_id, e.key, expect = (e.seq, victim.id, e.offset), to = new, seq = s')
     budget −= e.len
-  commit(batch)                                     -- through the ordinary commit path
-  if all entries moved: free(victim)                -- §6.8 step 5 below
+  commit(batch)                                     -- ordinary commit path; adds no
+                                                    --  credit, no nested maintain()
+  if all entries moved: job.done = true             -- the loop's publish frees victim
 ```
 
 **`vlog_move` is a conditional write.** At apply time, under the same
@@ -1009,7 +1010,7 @@ record, and the counters move (§6.7). A GC move therefore never
 shadows a newer write, whatever ran between scan and move.
 
 **Freeing.** The victim's extent is freed (`01-container.md` §6) in the commit
-after its last move step, and becomes allocatable only once no live snapshot
+after its last move step — the job's publish in `10-transactions.md` §6.2 — and becomes allocatable only once no live snapshot
 predates that commit (`min_retained_commit`). A snapshot reading an old version
 through an old pointer keeps working until then.
 

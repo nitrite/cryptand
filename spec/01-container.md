@@ -117,7 +117,7 @@ phone-written and a server-written database the same format.
    invalid, `page_size` is unknown: look for slot B at each legal page size
    (4096·2^k, k = 0…4) and accept a candidate only where its own
    `page_size_log2` names the offset it was found at.
-2. For each: verify `magic`, `checksum`, `version_major == 1`.
+2. For each: verify `magic`, `checksum`, `version_major == 2`.
 3. Choose the valid slot with the greater `commit_id`. If neither is valid, the
    file is not a Cryptand database, or is corrupt beyond container-level repair.
 4. If `cipher ≠ 0`: unwrap the master key from a keyslot and **verify `sb_mac`
@@ -276,10 +276,16 @@ extent tagged one higher is only reclaimed one commit later.
 
 Allocation order:
 
-1. Best-fit from the free tree among extents with `commit_id ≤ min_retained_commit`.
+1. Best-fit from the free tree among extents with `commit_id ≤ min_retained_commit`:
+   the smallest extent with `pages ≥` the request; ties → the first in tree-1
+   key order (lowest `commit_id`, then lowest `start_page`). The remainder of a
+   split extent stays free under its original `commit_id`, starting after the
+   allocated pages. This order is normative in CFF 2.0: `used`, and so the
+   collection trigger, depends on it (`10-transactions.md` §6.2).
 2. Failing that, extend the file at `page_count`.
 
 An implementation MAY grow the file in chunks larger than the request
+(the pages past `page_count` are not allocated and not counted in `used`)
 (`fallocate`, `SetFileValidData`); `page_count`, not the file length, defines
 what is in use. Preallocating in large chunks is strongly recommended: it keeps
 segment extents physically contiguous, which is what lets a segment be written

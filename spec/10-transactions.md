@@ -380,6 +380,39 @@ A bound in overshoot (§6) lets the loop run on negative credit up to one
 `compaction_step_bytes` per commit, so collection and compaction catch up
 instead of falling further behind.
 
+**Byte measures — normative.** Each quantity the schedule reads is defined
+in bytes of the format, never of a language's in-memory representation, so
+every implementation counts the same:
+
+- **Memtable bytes** = Σ over every entry in every shard of
+  `len(internal key) + len(cell)`, where the internal key is 04 §1's encoding
+  and the cell is the leaf cell the entry will become when flushed (an inline
+  value, a `VLOG` pointer, a tombstone or a range-delete cell). A superseded
+  entry still resident counts until flushed. "Over its budget" in §2 step D and
+  in §6.2 means **total** memtable bytes > the profile's memtable budget
+  (`12-profiles.md`, "memtable budget (total)"); the flush then drains every
+  shard into one L0 segment (§2.1.1). The shard count does not appear in the
+  schedule.
+- **Logical bytes of a batch** = Σ over its operations of
+  `len(CKE key) + len(raw value)` for a put (raw = before compression and
+  encryption), `len(CKE key)` for a delete, and `len(CKE start) + len(CKE end)`
+  for a range delete; writes to index and other internal trees count the same
+  way. A batch committed by a collection job (`vlog_move`, 04 §6.8) adds **no**
+  credit, does not run `maintain()` itself and emits no trace line.
+- **Step bytes** `n`, returned by `job.step(budget)`:
+  - compaction: bytes of input records read (internal key + cell) plus bytes
+    of output records written. A step ends at the first output leaf-page
+    boundary (04 §5.2) at or after `n ≥ budget`, so `n` MAY exceed `budget`; the
+    overshoot is counted in full.
+  - collection: in the SCAN phase, `scan_step(budget)` and `n` = record bytes
+    read; in the MOVE phase, `move_step(budget)` and `n` = record bytes moved
+    (Σ `e.len`). One phase per step; the step that finishes the scan does not
+    start moving.
+- **Credit** is not persisted. It is 0 when a database is created or opened,
+  and `maint_pace × logical bytes` of each batch is added after step G, before
+  `maintain()` runs. `spent_this_commit` is 0 at each entry to `maintain()`.
+- **`overshoot()`** is true when `x > 0` in §6 for any row of the table.
+
 Host hints (`12-profiles.md` §5) may defer non-urgent steps (credit carries
 over); a run with hints is not trace-deterministic, and conformance traces
 run without them.
@@ -409,6 +442,8 @@ maintain():
       credit −= n ; spent_this_commit += n
     while running ≠ [] and running[0].done:
       publish(running[0]) ; running.pop_front()    -- ordinary commit (§5), pick order
+                                                   -- (a collection job's publish is
+                                                   --  the commit that frees its victim)
 ```
 
 A job's step sizes depend only on its inputs, so the iteration at which each
