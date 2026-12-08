@@ -9,8 +9,8 @@ only as far as the design below states;** anything beyond it goes to the human.
 
 | | target | measured by |
 |---|---|---|
-| G1 write amplification | P2 total WA **≤ 1.9**, load WA **≤ 1.2**, 1000 B and 4096 B values | `p2` at 40 GB, device bytes / logical bytes |
-| G2 space | file **≤ 2.0x** live bytes at steady state (the WA/space trade the human chose) | same run, `file` vs live |
+| G1 write amplification | P2 total WA **≤ 1.5** (compressible docs), **≤ 2.0** incompressible; load WA **≤ 1.2**; 1000 B and 4096 B values | `p2` at 40 GB, device bytes / logical (uncompressed) bytes, with both a JSON-like doc corpus and random bytes |
+| G2 space | file **≤ 1.5x** live uncompressed bytes, a hard bound held by the collector at every point of the run | same run, `file` vs live, sampled every batch |
 | G3 memory | peak RSS ≤ page cache + memtable budget + 64 MB, flat over time, no O(n) structure | P2 + read rungs at 10^8 |
 | G4 speed | P2 wall time ≤ RocksDB's (1602 s at 1000 B); point read p50 ≤ today's | P2, read rungs |
 | G5 one algorithm | the same inputs give the **same file layout** in R, J and D (deterministic trace vectors, N2) | interop gate |
@@ -22,30 +22,40 @@ walks (F-240..F-251), so the three no longer run the same algorithm.
 
 ## Design decisions (human, 12-08)
 
-1. **Space budget ≤ 2x live** is the default; it is a profile knob
-   (`space_budget`), mobile may pick tighter, server looser.
-2. **One value log.** Drop the HOT/COLD tiers, promotion, heat classes,
-   locality debt (spec 04 §6.3, §6.6, §6.9). Scan locality comes only from GC,
-   which writes survivors in key order when it moves them anyway.
+1. **File ≤ 1.5x live, with value compression on by default** (human 12-08, after
+   the GC simulation: uncompressed uniform overwrites at 1.5x cost WA ~2.0,
+   skewed ~1.8; compression is the lever that brings it under 1.5).
+   `space_budget` stays a profile knob.
+2. **One value log, two append streams.** Drop the HOT/COLD tiers, promotion,
+   heat classes, locality debt (spec 04 §6.3, §6.6, §6.9). New writes append to
+   the write stream; GC survivors append, in key order, to the survivor stream.
+   That split is what scan locality comes from, and it cut simulated WA at
+   80/20 skew from 1.96 to 1.69 at 1.5x. No in-memory key map (O(n) memory).
 3. **No lead implementation.** The algorithm is written in the spec as
    normative pseudocode first; all three implement it from the spec.
 
 ## The design, in one page (spec text lands in N1)
 
 - **Values.** Every value larger than `inline_max` (small, e.g. 64 B — a profile
-  constant) is appended once to the value log; the record carries
-  `(tree_id, key, seq)`. The record is the durability record (no WAL, as now).
+  constant) is compressed per record (LZ4 default, Zstd option; a record that
+  does not shrink is stored raw) and appended once to the value log; the record
+  carries `(tree_id, key, seq)`. The record is the durability record (no WAL).
+  Page compression stays off (01 §7: fixed slots save nothing).
 - **Index.** An LSM of keys → (inline value | 16-byte pointer). Entries are
   small, so index WA is a small fraction of logical bytes. Tiered upper levels,
   levelled disjoint last level (today's §3.1, kept).
-- **GC.** Triggered when file > `space_budget` × live. Victim = best
-  cost-benefit (`(1-u)·age / (1+u)`) by per-segment live counters. Liveness of
+- **GC.** Runs continuously, paced to keep file ≤ `space_budget` × live; writers
+  get backpressure before the bound is crossed. Victim = best cost-benefit
+  (`(1-u)·age / (1+u)`) by per-segment dead counters. Freed extents are reused
+  before the file grows; the file is truncated when its tail frees. Liveness of
   a record = index lookup returns the same `(seq, pointer)`. Survivors written
   sorted by key into a fresh segment; pointer updates are **conditional**
   (applied only if the index still points at the old location), so GC never
   shadows a newer write. Bounded step size; one job type, one scheduler.
-- **Live counters.** Exact-or-over: decremented when index compaction drops a
-  shadowed pointer; never under-count (existing MUST).
+- **Dead counters, at write time.** An overwrite or delete looks up the old
+  pointer (memtable, cached upper index levels, filters) and adds its length to
+  that segment's dead count in the same commit, so the space bound is not
+  hostage to index-compaction lag. Live may be overstated, never understated.
 - **Memory.** Every cache has a byte budget from the profile; no per-key or
   per-segment-of-the-whole-db in-memory maps; job buffers reused (F-226 lesson).
 - **Scheduling.** One deterministic maintenance loop, written as pseudocode:
@@ -111,6 +121,10 @@ language, each in its own worktree)
 ### N7 — Rungs
 - Read rungs at 10^8, patho 10^6, soak 24 h per language. **Verify:** results
   in RESULTS.md, no regression past 1.0's numbers without a written reason.
+
+## Open questions for the human
+- Compression on an **encrypted** database leaks each record's compressibility
+  through its length (01 §7, CRIME/BREACH). Default it off when encrypted, or on?
 
 ## Out of scope
 - Publishing or tagging releases (human).

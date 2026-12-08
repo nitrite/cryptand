@@ -4,7 +4,7 @@
 
 - Human 12-08: WA, memory and speed must be optimized hard in R+J+D (WA 1.x), and the
   three must run the same algorithm. Format/spec may change (unreleased). Decisions:
-  space budget <= 2x live, one value log (drop tiers/promotion/locality debt), algorithm
+  file <= 1.5x live with value compression on by default, one value log with a write stream and a key-ordered GC-survivor stream (drop tiers/promotion/locality debt), algorithm
   written as spec pseudocode first with no lead implementation. New `PLAN.md` (N0-N7);
   1.0 plan archived at `reference/PLAN-1.0.md`, its history in git (<= 67d3cb9).
 - Remote D P2 39.6M (runs/p2i) stopped by hand 12-08 at 47.5M overwrites: file 116 GB,
@@ -39,7 +39,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Open questions for the human
 
-- None yet; N1 spec diff will need approval.
+- Compression default on encrypted databases (leaks compressibility via length): off or on? N1 spec diff will need approval.
 
 ## Next action
 
@@ -47,6 +47,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    (RESULTS §10). Then N0.2 `reference/DIVERGENCE.md`.
 
 ## Log
+- 12-08: human chose 1.5x file bound with compression (GC sim: uniform 1.5x WA ~2.0 uncompressed); PLAN updated.
 - 12-08: human reset goals (WA 1.x, one algorithm); new PLAN.md; remote D P2 stopped.
 - 12-08: human accepted F-250 cost; D P2 39.6M launched (runs/p2i).
 - 12-08: F-251 forward-cursor liveness tried, 6M 819 -> 823 s, no gain; reverted and logged.
