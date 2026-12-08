@@ -1,98 +1,15 @@
-# HANDOFF — Cryptand 1.0 release
+# HANDOFF — Cryptand 2 (one algorithm, WA 1.x)
 
-## State (2026-11-28)
+## State (2026-12-08)
 
-- Branch `dart-storage` (pushed). Manifests 1.0.0, nothing published, no tags.
-  Done: M0, M4; M1–M3, M5 per PLAN status table. M6 6.5 rungs (index,
-  full-text, spatial, vector) PASS R+J+D at 10^6 (10^7 for index/text/spatial).
-- Vector 10^6 (v6, pre-F-205, ef 100), bar 448 MB, all sound, recall 0.824:
-  R build 5339 s, 2.52 GB, peak 172 MB; J 4841 s, 2.33 GB, 370 MB;
-  D 7421 s, 2.88 GB, 405 MB. F-205 (per-search beam) committed after.
-- 6.6 PASS (11-01, remote, 72e7823): patho at 10^6, 8 workloads x R+J+D, all
-  verify sound, bad=0. Wall: R 106 s, J 95 s, D 807 s. bigdoc R 1.71 / J 2.35 /
-  D 2.10 GB; colls R 47 s / J 2.4 s / D 112 s. J process peak 4.4 GB (one JVM
-  for all 8; per-workload RSS not split). Logs: remote bench/runs/p66.
-  Rungs: Rust `rss_scale PATH N patho [W]`, Java `RssScale PATH N patho [W]`,
-  Dart `scale patho PATH N [W]`.
-
-- 6.7 Rust soak PASS (11-03 run, remote `reference/bench/runs/soak-11-03/`): 69 cycles at 10^8,
-  all sound, RSS 1312 -> 1262 MB, fds 8, bytes flat 90.2 GB. Not yet in RESULTS.md.
-- 6.7 Java soak 11-09 FAILED on harness, not engine: 65 cycles all sound, but the Java
-  soak fsynced every op (~20 ops/s vs Rust's 1000-op commits), an uncapped JVM heap read as
-  RSS growth, and the deadline cut the last cycle (acked 0). Fixed in 4991082 (Java batches
-  1000 ops, -Xms=-Xmx 3g, no truncated cycle) + Dart soak mode (human 11-11: Dart soaks too).
-  Smoke at 2e4: R ~140k, J ~100k, D ~80k ops/s. Old run: remote `runs/soak-11-09-java-fail`.
-- RERUN launched 11-11 00:50 IST (`~/soak67jd.sh`) DIED: remote disk full, Java soak hit ENOSPC
-  (`runs/soak2/java.out`). 11-11 cleanup deleted `~/soakdb/j.cff`, all Ollama models and sheaflet
-  GGUFs; remote now ~146 GB free. Rerun needs a fresh Java 10^8 build before the 24 h soak.
-
-- Audit 11-11 (PLAN A1): F-215 (blob read, R+D), F-216 (Dart postings `first_doc`, human go),
-  F-217 (postings decode, R+J) fixed, each with a test that fails reverted. F-218: CI had not
-  run since 10-12 (trigger lacked `dart-storage`) and was red on Windows; test fixed, branch
-  added, **first run not yet read**.
-- F-219 (A1.5) wired 11-11 in R+J+D: writer sidecar + heartbeat + slots in each commit's floor,
-  reader claim/re-pin/heartbeat/release, volatile with reason. Spec 13 §8 now names magic
-  "CLK1", the claim lock (1 byte at 2^40) and a reader creating a missing sidecar (human 11-11).
-  Gate stage `multiproc (3x3)` = `reference/conformance/interop/multiproc.py`. Readers now leave
-  `*.cryptand-lock` beside files they open (gitignored; corpus digests skip them).
-  Dart beats on its own ops only (a Dart timer kept never-closed handles' processes alive): an
-  idle Dart reader >6 s is reclaimed and its next read says reopen; R/J beat on a thread.
-  F-220 fixed 11-11 R+J+D: a reader rejects pages newer than its snapshot, segment pages off
-  their head's commit, a segment head naming another `segment_id`, a CoW page of another tree.
-  F-221 fixed 11-11 R+D (human go): CoW pages carry their commit (R catalog/attributes had 0 too);
-  Dart hostile_test no longer rewrites the fuzz-regress corpus in place.
-- F-211 fixed 11-11 R+D: catalog/tree 3/attributes held in memory, flushed before any page/root read
-  (J's design; R `snapshot()` and `Transaction::begin` now return Result). colls 10^5 R 5.7 s, D 6.5 s,
-  J 2.4; costs file +20-40% and R RSS 321 -> 614 MB.
-- Review 11-12 of F-205..F-221 (committed, gate quick green on remote):
-  F-223 (S0, R+D): F-211's `flush` dropped held catalog edits before writing them, so a commit
-  retried after ENOSPC/EIO lost new collections; fixed, tests fail reverted. F-222 (S2, R+J+D):
-  a reader claim could land between the writer's slot read and its superblock; the writer now
-  holds the claim lock across both. F-212 re-fixed (reset was conditional). F-218: first CI runs
-  read, 7/26 red: Dart Windows `_close` re-lock (product bug), Windows test teardown, two 3.5.0
-  lints, F-220 test race, F-212; all fixed, plus an unclosed db in `hostile_test`. **CI 26/26 green on 98b7ce4** (run 43116666856).
-- Remote has Dart at `~/dart-sdk/bin` (not on the default PATH; the gate needs it). The gate now
-  raises `ulimit -n`: at 256 the Dart runner died of EMFILE in the 65-reader test and hung.
-  F-222's MUST is in 13 §8 (human 11-12).
-
-- 11-12: F-225 (D): frees tagged with the published commit id, as R/J; 01 §6 says so. F-224
-  residual accepted for 1.0 (desktop-only, fails safe), documented in the Dart README.
-- Soak 6.7 rerun launched 11-12 (`~/soak67.sh`, remote): R, then J, then D, 24 h each on a
-  fresh 10^8 base each (deleted after). Out: remote `reference/bench/runs/soak3/` (`<lang>.out`,
-  `<lang>.rc`, `done`).
-- soak3 result: J 62 cycles PASS, D 59 PASS, R 69 FAIL on "RSS GREW". Not a leak (each cycle is
-  a fresh process): per-cycle peak sits 300-670 MB, with 3 spikes ~1.2-1.3 GB at cycles 38/47/63,
-  already there 30 s after verify (verify RSS itself ~100 MB). Two spikes landing in the last third
-  tripped the thirds heuristic. Tracked as F-226 (FINDINGS.md).
-- F-226 hunt (11-20/21, remote, uncommitted remote edits in engine.rs COMPACT print + rss_scale.rs):
-  soak4 (Rust, rss per phase) was stopped by hand at cycle 24 (driver killed, child EPIPE), peak
-  ~550 MB. trace5 (MallocStackLogging, fresh base) caught 720 MB once, seed 119, footprint inflated
-  by stack logging. trace6 (CRYPTAND_HWM live-heap counter, seeds 201-260, 20 min each): live heap
-  never past 217 MB, so the spikes are not live Rust heap: suspect allocator retention or non-heap
-  memory, and the spike needs an aged db (soak3 cycles 38+), which trace runs on a fresh base lack.
-- soak5 (11-22/23, remote `runs/soak5/`, `~/soak5.sh`): Rust 24 h on the aged db, CRYPTAND_HWM + 1 s
-  RSS samples. 72 cycles all sound, fds 10, bytes flat; RSS FAIL again (thirds 1158 -> 1328 MB, top
-  process peaks 951-1343 MB) while live-heap HWM never past 203 MB in any cycle. Spikes are
-  allocator retention / non-heap, not engine-held memory.
-- F-226 root cause + fix (11-26, 91b7383, gate quick green on remote): each compaction output was a
-  fresh ~33 MB Vec, freed after write; macOS malloc keeps freed large blocks resident (vmmap
-  `MALLOC_LARGE (empty)`). Engine now reuses one `extent_buf`. **soak6 running** (launched 11-26,
-  `~/soak6.sh`, main clone at 91b7383, aged db): out `runs/soak6/` (`rust.out`, `rust.rc`, `done`,
-  `rss1s.csv`); done ~11-27 evening IST. PASS = rss thirds no longer GREW. Probe diff saved in
-  `~/cryptand-patches/f226-probes-11-26.diff` and `git stash` on remote.
-- soak6 PASS (11-27): 70 cycles all sound, RSS thirds 309 -> 275 MB, fds 9, bytes flat. 6.7 done
-  R+J+D (J/D from soak3), in RESULTS.md §8.
-- A1.4 done 11-28: Rust gained a maintained full-text index (`text.rs`, F-228); interop step 14 (text
-  write/mutate/search, 3 writers x 3 mutators x 3 readers) green in gate quick on remote; fails 23/36
-  with D's F-216 fix reverted. F-227 (J `blockFor` inclusive bound) fixed. F-229 fixed (D, human: J/R rule, 07 §3):
-  a stopword dropped from a phrase query leaves no gap; step 14 phrases include stopwords.
-
-- 6.8 (11-28, remote, `~/p2.sh`, out `runs/p2/`): new `cryptand-compare` bin `p2`, RocksDB with the
-  nitrite-rocksdb-adapter config. Cryptand FAILED: load WA 1.6 -> 6.0, file 131 GB for 64 GB, ENOSPC (F-230). Diagnosed: 1000 B
-  values sit under desktop vlog_min 2048 (inline, key-index WA 5.4x at 8 GB); separated 4 KB values give 2.6x
-  as P2 predicts. P2 text still assumes vlog_min 256.
-  fjall load WA 2.09, overwrite ~8 and climbing; RocksDB runs after it. 64 GB leaves too little
-  disk headroom (125 GB free): rerun Cryptand after F-230.
+- Human 12-08: WA, memory and speed must be optimized hard in R+J+D (WA 1.x), and the
+  three must run the same algorithm. Format/spec may change (unreleased). Decisions:
+  space budget <= 2x live, one value log (drop tiers/promotion/locality debt), algorithm
+  written as spec pseudocode first with no lead implementation. New `PLAN.md` (N0-N7);
+  1.0 plan archived at `reference/PLAN-1.0.md`, its history in git (<= 67d3cb9).
+- Remote D P2 39.6M (runs/p2i) stopped by hand 12-08 at 47.5M overwrites: file 116 GB,
+  RSS 1.35 GB (max 1.83), valloc 87 GB for 46.6 GB vlive. Db deleted; remote 106 GB free.
+- 1.0 state still true: gate green on 67d3cb9, CI 26/26 on 98b7ce4; P2 numbers in RESULTS §9.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -122,20 +39,15 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Open questions for the human
 
-
-
-
-- Schedule (human, 11-01): 6.7, 6.8, M7, M8 sequentially, ASAP.
+- None yet; N1 spec diff will need approval.
 
 ## Next action
 
-1. M9.4: D P2 at 39.6M **running** (12-08, `~/p2i.sh`, remote `runs/p2i/`, d7794f0: `dart-1000.out`,
-   `.rc`, `done`). Human 12-08: accept F-250's 6M cost (819 s at 64 MB cache); no more liveness work (a sorted
-   walk reads more leaves than lookups; seq-skip needs vlog seq, a format change). Disk risk: ~105 GB free,
-   D projected ~110 GB peak (R 83.5). Read result vs R/J in RESULTS §9. Then check F-245..F-250 in R and J.
-   Also open: cold segments reserve ~1.8x written.
+1. N0.1: align the three P2 tools' output and run each at 4 GB on remote for a baseline
+   (RESULTS §10). Then N0.2 `reference/DIVERGENCE.md`.
 
 ## Log
+- 12-08: human reset goals (WA 1.x, one algorithm); new PLAN.md; remote D P2 stopped.
 - 12-08: human accepted F-250 cost; D P2 39.6M launched (runs/p2i).
 - 12-08: F-251 forward-cursor liveness tried, 6M 819 -> 823 s, no gain; reverted and logged.
 - 12-07: F-250 re-profiled; 512 MB page cache probe 819 -> 699 s (late batches ~51 s); merge chosen as next step.
