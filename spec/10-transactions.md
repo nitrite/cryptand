@@ -401,12 +401,15 @@ every implementation counts the same:
   encryption), `len(CKE key)` for a delete, and `len(CKE start) + len(CKE end)`
   for a range delete; writes to index and other internal trees count the same
   way. A batch committed by a collection job (`vlog_move`, 04 §6.8) adds **no**
-  credit, does not run `maintain()` itself and emits no trace line.
+  credit, does not run `maintain()` itself, does not force step D (only the
+  job's final publish does, 04 §6.8) and emits no trace line.
 - **Step bytes** `n`, returned by `job.step(budget)`:
   - compaction: bytes of input records read (internal key + cell) plus bytes
-    of output records written. A step ends at the first output leaf-page
-    boundary (04 §5.2) at or after `n ≥ budget`, so `n` MAY exceed `budget`; the
-    overshoot is counted in full.
+    of output records written. Checked after each input record is consumed
+    (written or dropped): the step ends if `n ≥ budget` and no output leaf is
+    open (none started yet, or one was just emitted or closed by a segment
+    split). So `n` MAY exceed `budget`, the overshoot is counted in full, and a
+    step that only drops records ends as soon as `n ≥ budget`.
   - collection: in the SCAN phase, `scan_step(budget)` and `n` = record bytes
     read; in the MOVE phase, `move_step(budget)` and `n` = record bytes moved
     (Σ `e.len`). One phase per step; the step that finishes the scan does not
@@ -594,7 +597,8 @@ Events are delivered after durability, never before.
 ## 10. Close
 
 ```
-1. finish or abort in-flight transactions
+1. finish or abort in-flight transactions; abandon running maintenance jobs
+   (their unpublished outputs are debris, §4) and publish nothing more
 2. seal open value-log segments (`sealed_seq = next_seq`)
 3. flush memtables (policy; default: yes): one step-D flush, outside
    `maintain()`, adding no credit

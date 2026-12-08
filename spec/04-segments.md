@@ -886,8 +886,10 @@ session**; on open every unsealed segment is sealed at its `bytes` watermark
 
 **Open segments.** At most one open segment per stream. When an append would not
 fit the open segment's `capacity`, the segment is sealed and a new one opened
-with `capacity` = `vlog_segment_bytes` rounded up to whole pages, or the record's
-own size if larger (a record is never split).
+with `extent_pages = ceil(vlog_segment_bytes / page_size)`, or, when the record
+does not fit that, `ceil((record_len + data_offset) / page_size)` (a record is
+never split); `capacity` is then `extent_pages × page_size − data_offset` as in
+the head-page table.
 
 ### 6.3 Removed
 
