@@ -889,7 +889,11 @@ session**; on open every unsealed segment is sealed at its `bytes` watermark
 `data_offset + bytes` are freed (`01-container.md` §6) in the same commit and
 its tree-7 `pages` is lowered to match; `capacity` in the head page is not
 rewritten (it is identity), and a reader bounds records by tree 7, never by
-`capacity`. On an encrypted segment the freed tail held only debris whose
+`capacity`. Trimmed pages are **reclaimable at once** (`01-container.md` §6):
+they lie past every `bytes` watermark any snapshot can hold, so no reader can
+reach them. In a commit that both seals and opens, the trim comes first, then
+tail truncation, then the new segment's allocation, so a reopen reuses the old
+tail instead of leaving a hole. On an encrypted segment the freed tail held only debris whose
 nonces are never reused: the segment is sealed and its counter is not.
 
 **Open segments.** At most one open segment per stream. When an append would not

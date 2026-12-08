@@ -270,6 +270,9 @@ most-reclaimable extents first.
 **Reclamation rule.** An extent freed at `commit_id = N` may be reallocated once
 `N ≤ min_retained_commit`, the greatest commit id such that no live reader holds
 a snapshot at or below it.
+One exception: pages freed by a value-log seal trim (`04-segments.md` §6.2)
+are reclaimable in the commit that frees them, before that commit's
+allocations, since no snapshot can read past a segment's `bytes`.
 `N` is the `commit_id` of the last *published* superblock when the extent is
 freed, not the id of the commit in progress (F-225). Either tag is safe; an
 extent tagged one higher is only reclaimed one commit later.
