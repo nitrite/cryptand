@@ -39,11 +39,10 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Open questions for the human
 
-- Approve N1 draft (branch `spec-v2-draft`, 4ea337b; spec 00/01/04/10/12, `tools/gcsim.py`).
+- Approve N1 draft (branch `spec-v2-draft`, at its tip; spec 00/01/04/10/12, `tools/gcsim.py`).
   Points needing a decision: exact tree-7 counters cost one index lookup per write on
   the committer; `inline_max` 64 on mobile too (reverses 1.x read rationale);
-  `space_budget_pct` 150 everywhere (mobile was 120); one job at a time (no parallel
-  compaction); the space bound counts index bytes, so encrypted vlog sits at ~1.45x.
+  `space_budget_pct` 150 everywhere (mobile was 120); parallel compaction is deterministic (sets on disjoint levels, pick-order publish); the space bound counts index bytes, so encrypted vlog sits at ~1.45x.
 
 ## Next action
 
@@ -51,6 +50,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    promotion), merge `spec-v2-draft`, tick N1, start N2 trace vectors.
 
 ## Log
+- 12-08: N1 draft: human chose deterministic parallel compaction over one job at a time.
 - 12-08: N1 draft on `spec-v2-draft` (4ea337b); model: uniform 1.5x vlog WA 1.70 raw, 1.11 at 0.6 ratio.
 - 12-08: N0 done. RESULTS §10 baseline 4 GB: steady WA R 6.45, J 6.46, D 10.32; file/live ~2.8 all; RSS R 274 MB, J 3.4 GB, D 208 MB.
 - 12-08: N0.1 P2 tools aligned (8554b67: logical/device/wa in J+D); 4 GB baseline running on remote. N0.2 `reference/DIVERGENCE.md` written (all F-226..F-251 placed).
