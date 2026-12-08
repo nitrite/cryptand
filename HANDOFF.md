@@ -54,6 +54,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    make maintenance deterministic in all three.
 
 ## Log
+- 12-08: N3 started as 3 sessions (n3-rust/java/dart worktrees). Spec gaps they found fixed in 0a29d63 (human chose): byte measures 10 §6.1, GC trigger on tree-7 V/V_live, greedy segment packing, best-fit tie-break, normative LZ4 encoder for vlog records, seq||rflags in vlog AAD, 01 §2.1 typo. Rust adds LZ4 encoder vectors.
 - 12-08: N2 done: trace format (`reference/conformance/trace/README.md`), `--trace` runners in R/J/D oplog checkers, `trace/run.sh` in the interop gate (0 vectors until N3). Verify: Rust-recorded probe passes R; flipped L-tie-break in R fails at line 56. 1.x R/J/D differ at the first commit.
 - 12-08: human: aged-scan thresholds under review until N6.
 - 12-08: N1 approved by the human; 09/11/13/14 swept; spec-v2-draft merged (20b410e).
