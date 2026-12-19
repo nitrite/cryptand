@@ -52,6 +52,9 @@ import 'vlog.dart';
 /// in-memory engine has none.
 final Expando<Uint8List> _keyslots = Expando('cryptand keyslots');
 
+/// 14 §8.3 conversion phase per engine: 0 value log, 1 segments, 2 finish.
+final Expando<int> _convPhase = Expando('cryptand conversion phase');
+
 /// The writer handles this process holds, by resolved path (01 §10).
 final Map<String, RandomAccessFile> _writers = {};
 
@@ -1468,6 +1471,18 @@ extension ConvertApi on Database {
       int parallelism = 1,
       String label = 'keyslot 0'}) async {
     final e = engine;
+    // 14 §8.3: a decrypt still waiting for a snapshot's pinned encrypted
+    // segments has its keys and cipher = 1; encrypting again converts back
+    // under the same master key (the credential is not needed).
+    if (e.afterCommit != null && _decrypting && e.keys != null) {
+      if (kdf != Keyslot.kdfRaw) DatabaseFile._wipe(credential);
+      e.afterCommit = null;
+      _convPhase[e] = null;
+      e.store.writePlain = false;
+      e.vlog.writePlain = false;
+      e.commitSync();
+      return;
+    }
     try {
       _requireFile();
       if (e.keys != null || e.superblock!.cipher != 0) {
@@ -1490,6 +1505,8 @@ extension ConvertApi on Database {
       ..setRange(0, Keyslot.size, slot.encode());
     _keyslots[e] = area;
     e.featuresOptional |= _converting;
+    _convPhase[e] = null; // 14 §8.3 starts at (a)
+    e.afterCommit = null;
     // The switch is durable before the first nonce is handed out (14 §4.1
     // rule 1): the floor publish installKeys makes writes this superblock,
     // cipher = 1 with its keyslot, sealed, to both slots.
@@ -1537,6 +1554,8 @@ extension ConvertApi on Database {
     e.commitSync();
     e.vlog.sealOpen();
     e.featuresOptional |= _converting;
+    _convPhase[e] = null; // 14 §8.3 starts at (a)
+    e.afterCommit = null;
     e.installKeys(ring, nonces); // strict off: plaintext is now expected
     e.store.writePlain = true;
     e.vlog.writePlain = true;
@@ -1627,30 +1646,50 @@ extension ConvertApi on Database {
       throw const InvalidArgumentException(
           'the file is not encrypted, or is not unlocked; call encrypt() first');
     }
-    // 2.0: a commit flushes only over budget; conversion rewrites segments,
-    // so the memtable's pointers go into one first.
-    e.flushSync();
-    e.commitSync();
+    // 14 §8.3: a segment is in the old mode when its framing is not the
+    // target's.
+    final want = !_decrypting;
+    bool oldMode(VlogSegment v) => v.encrypted != want;
+    final trees = [
+      e.manifest.tree,
+      e.checkpoints.tree,
+      e.changeFeed.tree,
+      ...e.outerTrees.values,
+    ];
+    switch (_convPhase[e] ?? 0) {
+      case 0: // (a)-(d): value-log moves of current old-mode records
+        e.convertValueLog(oldMode);
+        _convPhase[e] = 1;
+        return true;
+      case 1: // (e): every segment to the last level, tree pages rewritten
+        e.convertSegments(trees);
+        _convPhase[e] = 2;
+        return true;
+    }
     final c = _census();
-    if (c.segments.isNotEmpty || c.vlogs > 0) {
-      // Every segment, every level, into the last level in one job, values
-      // moved (recluster): never a subset, or stale versions win (Rust M2.1).
-      final all = [for (var l = 0; l <= e.lastLevel; l++) ...e.refsAt(l)];
-      final job = e.beginCompaction(all, e.lastLevel, forceRecluster: true);
-      if (job != null) {
-        while (!e.stepCompaction(job)) {}
-        e.finishCompaction(job);
-      }
-    } else if (c.treePages > 0) {
-      for (final t in [
-        e.manifest.tree,
-        e.checkpoints.tree,
-        e.changeFeed.tree,
-        ...e.outerTrees.values,
-      ]) {
-        t.relocate();
-      }
-    } else if (_decrypting) {
+    if (c.segments.isNotEmpty || c.treePages > 0 || c.vlogs > 0) {
+      _convPhase[e] = 0; // written in the old mode since: go round again
+      return true;
+    }
+    // CONVERTING clears with no current object and no pinned retired segment
+    // in the old mode; a snapshot's pinned versions keep the old mode (and
+    // key) until it is released, and the first commit after finishes it.
+    _convPhase[e] = null;
+    if (e.retiredIn(oldMode)) {
+      e.afterCommit = () {
+        if (e.retiredIn(oldMode)) return;
+        e.afterCommit = null;
+        _finishConversion();
+      };
+      return false;
+    }
+    _finishConversion();
+    return false;
+  }
+
+  void _finishConversion() {
+    final e = engine;
+    if (_decrypting) {
       // Nothing encrypted remains: one superblock drops the cipher and the
       // keyslots together (14 §6.1), twice so neither slot keeps them; with
       // cipher = 0 `sb_mac` is written as zero (§6.2).
@@ -1662,19 +1701,14 @@ extension ConvertApi on Database {
         ..commitSync();
       e.store.writePlain = false;
       e.vlog.writePlain = false;
-      return false;
-    } else {
+    } else if (e.featuresOptional & _converting != 0) {
       // F-127: nothing plaintext remains; the MAC'd superblock now says so,
       // and from here a plaintext object is tampering.
-      if (e.featuresOptional & _converting != 0) {
-        e.featuresOptional &= ~_converting;
-        e
-          ..installKeys(e.keys!, e.nonces!)
-          ..commitSync();
-      }
-      return false;
+      e.featuresOptional &= ~_converting;
+      e
+        ..installKeys(e.keys!, e.nonces!)
+        ..commitSync();
     }
-    e.commitSync();
-    return true;
   }
+
 }

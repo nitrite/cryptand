@@ -274,8 +274,8 @@ class _Run {
         e.nowMs = clock;
       case 'reopen':
         if (snaps.isNotEmpty) throw ArgumentError('invalid log');
-        await e.commit();
-        await DatabaseFile.save(db, path);
+        // trace/README: sync commit, close (10 §10), open.
+        await e.commit(durability: Durability.sync);
         await e.close();
         db = await DatabaseFile.open(path, key: encrypted ? _key : null);
         e.nowMs = clock;

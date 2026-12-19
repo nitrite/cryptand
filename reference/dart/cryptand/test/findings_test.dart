@@ -373,7 +373,9 @@ void main() {
       for (var round = 0; round < 3; round++) {
         await db.encrypt(key, kdf: Keyslot.kdfRaw);
         await convert(db);
-        expect(db.fullyEncrypted, isTrue);
+        // 14 §8.3 (36a2642): the snapshot's pinned plaintext segments stay
+        // until it is released, so the file is not yet fully encrypted.
+        expect(db.fullyEncrypted, isFalse);
         snapOk('encrypted $round');
         await db.decrypt(confirmRemoveEncryption: true);
         await convert(db);
@@ -382,7 +384,12 @@ void main() {
       for (var i = 0; i < 300; i++) {
         expect(e.get(t, CNitriteId(i)), val(i.isEven ? i + 300 : i));
       }
+      await db.encrypt(key, kdf: Keyslot.kdfRaw);
+      await convert(db);
+      expect(db.fullyEncrypted, isFalse);
       e.release(snap);
+      await e.commit(); // the first commit after release finishes it
+      expect(db.fullyEncrypted, isTrue);
       await e.close();
     });
   });

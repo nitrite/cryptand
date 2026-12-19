@@ -152,6 +152,7 @@ final class VlogSegment {
     final tier = r.u8(); // stream
     r.u8(); // reserved (1.x heat_class)
     final codec = r.u8();
+    final encrypted = r.u8() == 1; // byte 39
     if (off != dataOffset) {
       throw CorruptionException('data_offset $off is not $dataOffset');
     }
@@ -164,7 +165,8 @@ final class VlogSegment {
         createdSeq: createdSeq,
         codec: codec,
         store: store)
-      ..startPage = startPage;
+      ..startPage = startPage
+      ..encrypted = encrypted;
     if (sealed && pages < s.pageCount) s._pages = pages; // trimmed at seal
     if (capacity < 0 || s.pageCount != pages) {
       throw CorruptionException(
@@ -735,6 +737,14 @@ final class ValueLog {
     required int seq,
   }) {
     final enc = crypto != null && !writePlain;
+    if (enc && rflags == rflagCompressed) {
+      // An encrypted segment is codec 0 (14 §5.3): a conversion move into it
+      // carries the raw value.
+      final r = ByteReader(stored, 0, stored.length);
+      final raw = r.uvar();
+      stored = lz4Decompress(Uint8List.sublistView(stored, r.position), raw);
+      rflags = 0;
+    }
     final need = stored.length + ckeKey.length + (enc ? 57 : 33);
     final seg = _segmentFor(VlogTier.survivor, 0, need);
     final ptr = seg.append(treeId, ckeKey, stored,

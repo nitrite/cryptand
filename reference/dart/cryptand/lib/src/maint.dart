@@ -634,3 +634,55 @@ extension _Maintain on Engine {
     return ckeLen + inline;
   }
 }
+
+/// 14 §8.3: the CFF 2.0 conversion phases `encrypt()` / `decrypt()` drive.
+extension EngineConvert on Engine {
+  /// (a) seal, (b) forced flush, (c) conditional moves of every current
+  /// record in a segment [oldMode] picks, (d) one forced flush at the
+  /// phase's publish, which frees the victims.
+  void convertValueLog(bool Function(VlogSegment) oldMode) {
+    vlog.sealOpen(); // (a)
+    _flushS(); // (b): an empty memtable writes no segment
+    _maintCommit();
+    final ids = vlog.segments.keys.toList()..sort();
+    final victims = [
+      for (final id in ids)
+        if (vlog.segments[id]!.bytes > 0 && oldMode(vlog.segments[id]!))
+          vlog.segments[id]!
+    ];
+    if (victims.isEmpty) return;
+    for (final v in victims) {
+      final j = _GJob(this, v); // (c): move commits never force step D
+      while (!j.done) {
+        j.step(1 << 62);
+      }
+    }
+    _flushS(); // (d)
+    for (final v in victims) {
+      _freeVlog(v); // a snapshot's pinned versions keep reading it (retired)
+    }
+    _maintCommit();
+  }
+
+  /// (e) one compaction job of every segment to the last level, pages in the
+  /// new mode; its publish commit rewrites every tree page in [trees]. No
+  /// forced flush.
+  void convertSegments(Iterable<CowTree> trees) {
+    final all = [...manifest.all];
+    if (all.isNotEmpty) {
+      final j = _Maintain(this)._job(all, lastLevel);
+      while (!j.done) {
+        j.step(1 << 62);
+      }
+      j.publish();
+    }
+    for (final t in trees) {
+      t.relocate();
+    }
+    _maintCommit();
+  }
+
+  /// Retired segments (pinned by a live snapshot) that [oldMode] picks.
+  bool retiredIn(bool Function(VlogSegment) oldMode) =>
+      vlog.retired.values.any((r) => oldMode(r.$1));
+}

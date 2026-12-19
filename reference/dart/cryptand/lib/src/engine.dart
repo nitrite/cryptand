@@ -671,6 +671,10 @@ final class Engine {
   final List<_Job> _running = [];
   bool _inMaint = false;
 
+  /// Run after each non-maintenance commit (a conversion finishing once a
+  /// snapshot releases its pinned old-mode segments, 14 §8.3).
+  void Function()? afterCommit;
+
   /// 04 §6.7 `live_key_bytes` (superblock offset 200), exact.
   int liveKeyBytes = 0;
   Durability _maintDurability = Durability.sync;
@@ -1409,6 +1413,7 @@ final class Engine {
       _batchLogical = 0;
       _maintDurability = durability;
       _maintain();
+      afterCommit?.call();
     }
     return id;
   }
