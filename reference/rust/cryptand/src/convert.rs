@@ -241,6 +241,8 @@ impl ConvertApi for Engine {
         self.drain_compaction()?;
         // Their records would be the wrong kind for an encrypted tail.
         self.seal_unsealed_vlog_segments()?;
+        // 14 §8.3 (b): one forced step-D flush, so the census sees every entry.
+        self.flush()?;
         let master = random_bytes::<32>();
         let slot = make_keyslot(&master, &self.sb.database_uuid, 0, credential, kdf, t_cost, m_cost_kib, lanes, "keyslot 0")?;
         self.sb.keyslots[..keyslot::SIZE].copy_from_slice(&slot.encode());
@@ -263,6 +265,7 @@ impl ConvertApi for Engine {
         }
         self.drain_compaction()?;
         self.seal_unsealed_vlog_segments()?;
+        self.flush()?; // 14 §8.3 (b)
         self.arm()?; // the cipher stays installed: encrypted pages must still read
         self.pager.write_clear = true;
         self.sb.set_feature(feature::CONVERTING, false);
@@ -343,12 +346,23 @@ impl ConvertApi for Engine {
         } else if c.plain_tree_pages > 0 {
             self.relocate_trees()?;
         } else if !c.plain_vlog.is_empty() {
-            // F-236: one segment at a time, each bounded by its own size.
-            for id in c.plain_vlog {
-                self.collect_segment(id)?;
-            }
-            // The rewrite moved pointers through the memtable.
-            self.flush()?;
+            // 14 §8.3 (c)-(d): move every old-mode record as collection moves
+            // (move commits force nothing), then one forced flush and the
+            // frees in the final publish.
+            let was = std::mem::replace(&mut self.in_maint, true);
+            let r = (|| -> Result<()> {
+                for &id in &c.plain_vlog {
+                    self.move_segment(id)?;
+                }
+                self.flush()?;
+                for &id in &c.plain_vlog {
+                    self.free_vlog(id)?;
+                }
+                self.commit(self.durability_achieved)?;
+                Ok(())
+            })();
+            self.in_maint = was;
+            r?;
         } else if self.pager.write_clear {
             // Nothing encrypted remains: one superblock drops the cipher and
             // the keyslots together, so no file ever says `cipher = 0` while

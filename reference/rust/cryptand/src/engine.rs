@@ -2904,7 +2904,9 @@ impl Engine {
         // deadline is older than the oldest live snapshot's wall clock.
         if reaches_last {
             if let Some(x) = rec.expiry_ms {
-                if x <= self.now() && seq <= min_retained {
+                // 04 §5: older than the oldest live snapshot's wall-clock floor.
+                let floor = self.live_snapshots.iter().map(|s| s.created_ms.max(0) as u64).fold(self.now(), u64::min);
+                if x <= floor && seq <= min_retained {
                     // 04 §6.7's one exception: an expired entry dropped while
                     // it is still its key's newest version was never
                     // superseded, so it leaves the counters now.
@@ -3198,6 +3200,8 @@ impl Engine {
         // Running outputs are written but not yet named by the manifest, so
         // nothing below would know to keep them.
         self.drain_running()?;
+        // 13 §5: shrink() seals the open value-log segments first.
+        self.seal_unsealed_vlog_segments()?;
         let before = self.pager.page_count;
         // What was freed since the last commit is reusable from the next. Every
         // commit but the one the truncate follows is at the durability the
@@ -3427,7 +3431,8 @@ impl Engine {
             checkpoint_root: self.checkpoints.root,
             changefeed_root: self.changefeed.root,
             root_nonces: self.root_nonces(),
-            created_ms: now_millis(),
+            // 04 §5: the expiry floor; the engine clock (a test clock if set).
+            created_ms: self.now() as i64,
         };
         self.live_snapshots.push(s);
         Ok(s)
@@ -3498,7 +3503,7 @@ impl Engine {
         self.checkpoint_floor.1.into_iter().collect()
     }
  pub fn oldest_snapshot_age_ms(&self) -> Option<i64> {
-        self.live_snapshots.iter().map(|s| now_millis() - s.created_ms).max()
+        self.live_snapshots.iter().map(|s| self.now() as i64 - s.created_ms).max()
     }
 
     pub fn live_snapshot_count(&self) -> usize {

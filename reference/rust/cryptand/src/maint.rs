@@ -566,6 +566,21 @@ impl Engine {
         self.publish()
     }
 
+    /// Runs every move of one segment's collection (conversion, 14 §8.3 (c)).
+    pub(crate) fn move_segment(&mut self, id: u64) -> Result<()> {
+        if !self.vlog_stats.get(&id).is_some_and(|s| !s.retired()) {
+            return Ok(());
+        }
+        if !self.vlog_stats[&id].sealed {
+            self.seal_vlog(id)?;
+        }
+        let mut j = self.start_collection(id);
+        while !j.done {
+            self.collection_step(&mut j, u64::MAX)?;
+        }
+        Ok(())
+    }
+
     /// 04 §6.8 Freeing: the publish forces the step-D flush first, so the
     /// moved pointers and the free land in one superblock.
     fn finish_collection(&mut self, victim: u64) -> Result<()> {
