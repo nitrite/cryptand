@@ -717,11 +717,23 @@ page and completes the conversion.
 **The value-log side of `encrypt()` / `decrypt()` (CFF 2.0, normative order).**
 (a) seal every open value-log segment; (b) force one step-D flush
 (`10-transactions.md` §2), so the census sees every entry; (c) move every
-record still in the old mode — live, and in retired segments a live snapshot
-still pins — into new segments in the new mode, as collection moves are
-(`04-segments.md` §6.8: conditional, no credit, move commits never force
-step D); (d) the final publish forces one step-D flush, as a collection
-publish does. A forced flush of an empty memtable writes no segment.
+current record still in the old mode into new segments in the new mode, as
+collection moves are (`04-segments.md` §6.8: conditional, no credit, move
+commits never force step D); (d) that phase's final publish forces one step-D
+flush, as a collection publish does; (e) one compaction job of every segment
+to the last level (as `compact()`, `10-transactions.md` §6.2) writes its pages
+in the new mode, and its publish commit rewrites every copy-on-write tree page
+in the new mode; it forces no flush. A forced flush of an empty memtable
+writes no segment.
+
+**Pinned old versions are not moved.** A version a live snapshot pins is an
+immutable entry that no conditional move can repoint, so its record stays in
+its retired segment, which is freed when the snapshot is released
+(`04-segments.md` §6.8). The writer keeps the old key in memory (or reads
+plaintext) for those segments until then. `CONVERTING` clears in the first
+commit after (e) in which no current object and no pinned retired segment is
+in the old mode, so the tamper rule above never meets a pinned plaintext
+record.
 
 ### 8.4 Conversion is resumable
 
