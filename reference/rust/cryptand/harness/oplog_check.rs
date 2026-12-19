@@ -238,7 +238,7 @@ impl Run {
                 use cryptand::backup::{Backup, BackupMode};
                 let dest = self.path.with_extension("bak");
                 let _ = std::fs::remove_file(&dest);
-                let mode = if self.encrypted { BackupMode::CiphertextCopy } else { BackupMode::Plain };
+                let mode = if self.e.sb.cipher != 0 { BackupMode::CiphertextCopy } else { BackupMode::Plain };
                 self.e.backup(&dest, mode).map_err(|e| format!("backup: {e}"))?;
             }
             "erase" if self.encrypted => {
@@ -253,7 +253,7 @@ impl Run {
                 }
                 self.e.commit(Durability::Sync).map_err(|e| format!("reopen commit: {e}"))?;
                 self.e.close(true).map_err(|e| format!("close: {e}"))?;
-                let key = self.encrypted.then_some(&KEY[..]);
+                let key = (self.e.sb.cipher != 0).then_some(&KEY[..]);
                 self.e = Engine::open(&self.path, key).map_err(|e| format!("open: {e}"))?;
                 self.e.now_ms = Some(self.clock);
                 self.digest_check()?;

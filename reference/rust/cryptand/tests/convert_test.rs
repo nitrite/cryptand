@@ -300,7 +300,8 @@ fn converts_under_live_snapshot() {
     }
     e.encrypt(&KEY, 0, 0, 0, 0).unwrap();
     while e.convert_step().unwrap() == Step::More {}
-    assert!(e.fully_encrypted().unwrap());
+    // 14 §8.3: the snapshot's pinned plaintext keeps CONVERTING until released.
+    assert!(!e.fully_encrypted().unwrap());
     for i in 0..300 {
         assert_eq!(e.get_at(T, &Value::NitriteId(i), Some(&snap)).unwrap(), Some(value(i)), "encrypted, snapshot: key {i}");
     }

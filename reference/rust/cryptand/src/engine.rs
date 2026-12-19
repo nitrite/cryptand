@@ -425,6 +425,9 @@ pub struct Engine {
     // ponytail: held until the engine is dropped; release it once no retired
     // segment remains if key lifetime after decrypt matters.
     pub(crate) read_only_keys: Vec<KeyRing>,
+    /// 14 §8.3 conversion phase, and a finish waiting for pinned segments.
+    pub(crate) conv_phase: u8,
+    pub(crate) conv_pending: bool,
     /// `(min seq, min commit_id)` over tree 8, cached; see
     /// [`Engine::refresh_checkpoint_floors`].
     checkpoint_floor: (Option<u64>, Option<u64>),
@@ -607,6 +610,8 @@ impl Engine {
             extent_buf: Vec::new(),
             keys: None,
             read_only_keys: Vec::new(),
+            conv_phase: 0,
+            conv_pending: false,
             checkpoint_floor: (None, None),
             persisted_free: (0, Vec::new()),
             changefeed_trees: HashSet::new(),
@@ -811,6 +816,8 @@ impl Engine {
             extent_buf: Vec::new(),
             keys,
             read_only_keys: Vec::new(),
+            conv_phase: 0,
+            conv_pending: false,
             checkpoint_floor: (None, None),
             persisted_free: (0, Vec::new()),
             changefeed_trees: HashSet::new(),
@@ -3531,6 +3538,11 @@ impl Engine {
         if !self.in_maint {
             self.earn_credit();
             self.maintain()?;
+            if self.conv_pending && !self.retired_old_mode()? {
+                self.conv_pending = false;
+                use crate::convert::ConvertApi;
+                while self.convert_step()? == crate::spaceapi::Step::More {}
+            }
         }
         Ok(id)
     }
