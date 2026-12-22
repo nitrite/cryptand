@@ -20,7 +20,7 @@ import 'package:cryptand/src/cow.dart' show writeTally;
 
 import '../bench/harness.dart';
 
-const barrier = 100000;
+final barrier = int.tryParse(Platform.environment['P2_BARRIER'] ?? '') ?? 100000;
 
 /// Whole-disk bytes written; `settle` syncs first (as Rust `device_written`).
 int deviceWritten(bool settle) {
@@ -62,7 +62,9 @@ void main(List<String> args) async {
   final vlen = int.parse(args[2]);
   final mult = int.parse(args[3]);
   final inlineMax = int.tryParse(Platform.environment['P2_VLOG_MIN'] ?? '');
-  const profile = Profile.desktop;
+  final profile = Platform.environment['P2_PROFILE'] == 'mobile'
+      ? Profile.mobile
+      : Profile.desktop;
   final seedDb = Database(
           engine: Engine(
               pageSize: profile.pageSize,
@@ -123,5 +125,7 @@ void main(List<String> args) async {
   for (final k in kinds) {
     stdout.writeln('written kind=$k bytes=${writeTally[k]}');
   }
+  stdout.writeln('space_peak=${e.spacePeak.toStringAsFixed(3)} '
+      'space_waits=${e.spaceWaits}');
   stdout.writeln('# done');
 }

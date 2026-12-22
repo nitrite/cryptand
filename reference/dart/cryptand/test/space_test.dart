@@ -165,6 +165,44 @@ void main() {
     });
   }
 
+  test('F-258: a writer at the hard space bound collects before it commits',
+      () async {
+    // 10 §6 / 04 §6.7: maintenance is starved (no credit, 1-byte steps), so
+    // only the writer's own wait can hold `used` to the bound.
+    final path =
+        '${Directory.systemTemp.createTempSync('cryptand-f258-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(
+            engine: Engine(
+                valueCodec: 0, pageSize: 4096, vlogSegmentBytes: 4 << 20)
+              ..setProfile(Profile.mobile)),
+        path);
+    final e = (await DatabaseFile.open(path)).engine
+      ..maintPace = 0
+      ..compactionStepBytes = 1;
+    final floor = 4 * e.vlog.segmentBytes + 4 * e.profile.segmentTargetBytes;
+    var worst = 0.0;
+    for (var round = 0; round < 40; round++) {
+      for (var i = 0; i < 400; i++) {
+        await e.put(16, CNitriteId(i), Uint8List(5000)..fillRange(0, 5000, round));
+      }
+      await e.commit();
+      final used = (e.store.pageCount - e.store.freedPages) * e.store.pageSize;
+      final r = used / floor;
+      if (r > worst) worst = r;
+    }
+    expect(e.spaceWaits, greaterThan(0), reason: 'the bound was never reached');
+    // One batch (2 MB) may sit over space_bound until the next commit's wait.
+    // 04 §6.7 (ab1db49): space_bound = pct × floor + 3 segments.
+    expect(worst,
+        lessThanOrEqualTo(1.5 + (3 * e.vlog.segmentBytes + 2.1e6) / floor));
+    for (var i = 0; i < 400; i += 37) {
+      expect(e.get(16, CNitriteId(i)), Uint8List(5000)..fillRange(0, 5000, 39));
+    }
+    expect(e.verifyStructure().findings, isEmpty);
+    await e.close();
+  });
+
   test('10 §5: a pending loop publish lost to a kill reopens pre-job', () async {
     // 83b9c5c: a publish inside maintain() writes no superblock; a kill
     // before the next commit loses the job and nothing else, and the extents

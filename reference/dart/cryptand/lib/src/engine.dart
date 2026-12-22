@@ -683,6 +683,12 @@ final class Engine {
   /// Superblock `compaction_jobs` (04 §5.1).
   int compactionJobs = Profile.desktop.compactionJobs;
 
+  /// Times a commit ran collection first at the hard space bound (10 §6).
+  int spaceWaits = 0;
+
+  /// Peak of (used − pct × max(L, floor)) / vlog_segment_bytes at commits.
+  double spacePeak = double.negativeInfinity;
+
   /// `maint_pace` from the superblock (01 §2); null takes the profile's.
   int? maintPace;
 
@@ -1328,6 +1334,7 @@ final class Engine {
 
   int _commitS({Durability durability = Durability.sync}) {
     if (_closed) throw const InvalidArgumentException('engine is closed');
+    if (!_inMaint && !_committing) _waitForSpace(); // 10 §6, F-258
     _publishDue = false;
     _committing = true;
     try {

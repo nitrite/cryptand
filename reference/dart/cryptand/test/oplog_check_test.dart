@@ -182,7 +182,22 @@ class _Run {
     return snaps[j['at']] ?? (throw ArgumentError('invalid log'));
   }
 
+  /// Peak of (used − pct × max(L, floor)) / vlog_segment_bytes (04 §6.7).
+  static double spacePeak = double.negativeInfinity;
+
+  /// 10 §6.1: a conformance vector MUST NOT reach the hard space bound.
   Future<void> step(Map<String, dynamic> j) async {
+    final e0 = e, w0 = e0.spaceWaits;
+    await _step(j);
+    for (final x in [e0, e]) {
+      if (x.spacePeak > spacePeak) spacePeak = x.spacePeak;
+    }
+    if (e0.spaceWaits > w0 || (!identical(e, e0) && e.spaceWaits > 0)) {
+      throw Diverged('the writer waited at the hard space bound (10 §6.1)');
+    }
+  }
+
+  Future<void> _step(Map<String, dynamic> j) async {
     switch (j['op']) {
       case 'put' || 'del':
         final seq = e.nextSeq;
@@ -578,6 +593,7 @@ Future<void> main([List<String> args = const []]) async {
           tmp.deleteSync(recursive: true);
         }
         _trace!.forEach(print);
+        stderr.writeln('space_peak ${_Run.spacePeak.toStringAsFixed(3)}');
       } else if (args[0] == '--after-kill') {
         print('ok state after line '
             '${await _tortureCheck(lines, args[2], int.parse(args[3]))}');

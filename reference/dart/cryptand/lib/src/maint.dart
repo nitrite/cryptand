@@ -322,12 +322,13 @@ extension _Maintain on Engine {
 
   int get _stepBytes => compactionStepBytes ?? profile.compactionStepBytes;
 
-  /// 10 §6.1: V + K > (pct − 10)% × max(L, space_floor). K counts published
+  /// 10 §6.1: V + K > (pct − 10)% × max(L, space_floor). V and K in pages
+  /// (an open value-log segment at its whole extent); K counts published
   /// manifest segments only.
   bool get _collectDue {
     var v = 0, raw = 0;
     for (final x in vlog.segments.values) {
-      v += x.bytes;
+      v += x.pageCount * pageSize; // 99dec05: extents, open at capacity
       raw += x.liveRaw;
     }
     var k = 0;
@@ -610,6 +611,44 @@ extension _Maintain on Engine {
       }
     }
     return spent;
+  }
+
+  /// 10 §6 / 04 §6.7: a writer at the hard space bound runs collection jobs
+  /// first, each committed so the freed space can be allocated (10 §5 MUST
+  /// 3), until it is under the bound or no eligible victim is left.
+  void _waitForSpace() {
+    final busy = {
+      for (final j in _running)
+        if (j is _GJob) j.victim.id
+    };
+    while (true) {
+      var raw = 0;
+      for (final x in vlog.segments.values) {
+        raw += x.liveRaw;
+      }
+      final l = raw + liveKeyBytes;
+      final floor = 4 * vlog.segmentBytes + 4 * _segTarget;
+      // used = pages − free extents in tree 1, unpublished outputs included.
+      final held = store.held.values.fold(0, (a, h) => a + h.$2);
+      final used = (store.pageCount - store.freedPages - held) * pageSize;
+      final over = used - spaceBudgetPct * (l > floor ? l : floor) / 100;
+      if (over / vlog.segmentBytes > spacePeak) spacePeak = over / vlog.segmentBytes;
+      // 04 §6.7 (ab1db49): space_bound adds three value-log segments.
+      if (over <= 3 * vlog.segmentBytes) return;
+      final v = _pickVictim(eligibleOnly: true, exclude: busy);
+      if (v == null) return; // the bound yields
+      spaceWaits++;
+      if (v.liveBytes > 0) {
+        final j = _GJob(this, v);
+        while (!j.done) {
+          j.step(1 << 62);
+        }
+      }
+      _flushS(); // 04 §6.8: forced step D in the commit that frees
+      _freeVlog(v);
+      coldCollections++;
+      _maintCommit();
+    }
   }
 
   /// 10 §6.2 `collect()`: seal, then collection jobs one at a time, trigger
