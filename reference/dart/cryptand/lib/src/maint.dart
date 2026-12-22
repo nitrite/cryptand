@@ -554,9 +554,12 @@ extension _Maintain on Engine {
   int _maintain() {
     var spent = 0;
     while (_credit > 0 || (_overshoot() && spent < _stepBytes)) {
+      // 10 §5 (83b9c5c): a publish in the loop writes no superblock of its
+      // own; the next commit, checkpoint or close carries it. A free is
+      // tagged with the last written commit id, so its extent stays out of
+      // the allocator until that superblock is written.
       if (_memBytes > _memBudget) {
         _flush2();
-        _maintCommit();
         continue;
       }
       if (_running.isEmpty) {
@@ -569,8 +572,7 @@ extension _Maintain on Engine {
           if (v.liveBytes == 0) {
             _flushS(); // 04 §6.8: freeing an empty segment forces step D
             _freeVlog(v);
-        coldCollections++;
-            _maintCommit();
+            coldCollections++;
             continue;
           }
           _running.add(_GJob(this, v));
@@ -594,7 +596,6 @@ extension _Maintain on Engine {
           _freeVlog(j.victim);
           coldCollections++;
         }
-        _maintCommit();
       }
     }
     return spent;

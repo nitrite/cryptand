@@ -160,6 +160,54 @@ void main() {
     });
   }
 
+  test('10 §5: a pending loop publish lost to a kill reopens pre-job', () async {
+    // 83b9c5c: a publish inside maintain() writes no superblock; a kill
+    // before the next commit loses the job and nothing else, and the extents
+    // it freed are not reused before a superblock carries the free.
+    final path =
+        '${Directory.systemTemp.createTempSync('cryptand-pend-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
+    final s1 = (await DatabaseFile.open(path)).engine..setProfile(Profile.mobile);
+    for (var i = 0; i < 140000; i++) {
+      await s1.put(16, CNitriteId(i), Uint8List(60)..fillRange(0, 60, 7));
+      if (i % 35000 == 34999) await s1.flush(); // four L0 segments, no credit
+    }
+    await s1.close();
+    final e = (await DatabaseFile.open(path)).engine..setProfile(Profile.mobile);
+    Set<int> ids(Engine x) => {
+          for (var l = 0; l <= x.lastLevel; l++)
+            for (final r in x.refsAt(l)) r.segmentId
+        };
+    final before = ids(e);
+    e.maybeCompact();
+    expect(e.maintIdle, isTrue);
+    final after = ids(e);
+    expect(after, isNot(before), reason: 'no job published');
+    // Allocate after the publish, still without a commit: value-log extents.
+    for (var i = 0; i < 300; i++) {
+      await e.put(17, CNitriteId(i), Uint8List(8000)..fillRange(0, 8000, 9));
+    }
+    final copy = '$path.crash';
+    File(path).copySync(copy); // a kill now
+    final c = (await DatabaseFile.open(copy)).engine;
+    expect(ids(c), before, reason: 'the crash kept the job');
+    expect(c.verifyStructure().findings, isEmpty);
+    for (var i = 0; i < 140000; i += 997) {
+      expect(c.get(16, CNitriteId(i)), Uint8List(60)..fillRange(0, 60, 7));
+    }
+    await c.close();
+    await e.commit(durability: Durability.full);
+    await e.close();
+    final back = (await DatabaseFile.open(path)).engine;
+    // The job's outputs, the inputs gone, plus the close's flush of the puts.
+    expect(ids(back).containsAll(after), isTrue);
+    expect(ids(back).intersection(before), isEmpty);
+    expect(back.verifyStructure().findings, isEmpty);
+    expect(back.get(17, CNitriteId(299)), Uint8List(8000)..fillRange(0, 8000, 9));
+    await back.close();
+  });
+
   test('F-182: a commit inside a compaction job leaks no pages', () async {
     // 01 §6 (CFF 2.0): a placed but unpublished output is listed free in
     // tree 1 from the next commit, so no persisted superblock leaks it.
