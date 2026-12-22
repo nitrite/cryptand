@@ -862,7 +862,8 @@ identity:
 | 38 | 1 | `codec` — the codec a compressed record in this segment uses (`01-container.md` §7) |
 | 39 | 1 | `encrypted` — 0 or 1 |
 | 40 | 8 | `nonce_base` — 0 if not encrypted (`14-security.md` §4.2) |
-| 48 | 16 | reserved |
+| 48 | 8 | `crc_seed` — the `commit_id` the segment was created under: the last published one plus 1. Kept when the extent is relocated |
+| 56 | 8 | reserved |
 
 Everything that changes as the segment fills or dies lives in tree 7 (§6.7).
 `data_offset` is 104 (40-byte page header plus this 64-byte header, rounded to 8).
@@ -881,8 +882,12 @@ bytes key_len             -- │ CKE(key); encrypted as one unit when the
 uvar  value_len           -- │ segment is encrypted (14-security.md §5.3)
 bytes value_len           -- ┘ value_len counts STORED bytes
 [u8   tag[16]]            -- iff encrypted
-u32   crc32c              -- over tree_id … tag, as stored
+u32   crc32c              -- over crc_seed (u64 LE), then tree_id … tag, as stored
 ```
+
+`crc_seed` is not stored in the record. It ties a record to one life of its
+extent: a record left there by a lost commit, even with the same key and `seq`,
+fails its checksum (`01-container.md` §2.2).
 
 When `rflags.COMPRESSED` is set, the value bytes are one block in the segment's
 `codec`, preceded by `uvar raw_len` (the decompressed length) inside the

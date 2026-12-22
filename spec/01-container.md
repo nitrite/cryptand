@@ -18,9 +18,13 @@ page 2+   pages and extents, in allocation order:
             · vector flat regions
 ```
 
-Slots A and B are written **alternately**: the commit at `commit_id = N` writes
-slot `A` if `N` is odd, slot `B` if `N` is even, so a crash during a superblock
-write leaves the previous superblock intact.
+**A commit writes the slot that does not hold the last synced superblock**
+(CFF 2.0). Call that superblock `S`: the newest one whose write was followed by a
+durable flush, `durability_achieved` ≥ `sync`. Synced commits therefore alternate
+slots; unsynced ones (`none`, `os`) overwrite the same slot until a synced commit
+succeeds in it and becomes the new `S`. A crash during a superblock write, or a
+power cut after any number of unsynced commits, leaves `S` intact. A new file's
+first superblock MUST be synced. A failed flush does not make a new `S`.
 
 Every write to the file is either an append into fresh space or an append into
 the open tail of a value-log segment. **No page that a live superblock
@@ -120,6 +124,8 @@ phone-written and a server-written database the same format.
 2. For each: verify `magic`, `checksum`, `version_major == 2`.
 3. Choose the valid slot with the greater `commit_id`. If neither is valid, the
    file is not a Cryptand database, or is corrupt beyond container-level repair.
+   If its `durability_achieved` is below `sync`, it MUST pass the check of
+   §2.2 after step 5, else the other slot is used.
 4. If `cipher ≠ 0`: unwrap the master key from a keyslot and **verify `sb_mac`
    before reading any other field** (`14-security.md` §6.2). A mismatch is
    tampering, reported distinctly from corruption; nothing further is read.
@@ -133,6 +139,42 @@ phone-written and a server-written database the same format.
    unsealed value-log segment (`14-security.md` §4.3).
 
 No log replay. Open is O(1) in database size.
+
+### 2.2 Checking an unsynced superblock
+
+After a power cut or an OS crash the newest superblock `U` can be valid while
+pages it names never reached the device. When `U` is unsynced, `S` is the other
+slot, and a writer or reader MUST check what was written between them before
+using `U`. A location is **new** when it is free in `S`'s tree 1, lies at or
+past `S.page_count`, or lies past the `bytes` watermark of a value-log segment
+that is unsealed in `S`. Nothing else can have been written since `S` (§6).
+
+1. Walk every tree and the manifest from `U`'s roots. A referenced page or
+   extent that is not new is unchanged since `S` and is not descended into.
+2. Every new page MUST lie inside the file, pass its `checksum` (and tag), and
+   carry `S.commit_id < commit_id ≤ U.commit_id`. The id is what exposes an old
+   page still in a reused place, whose checksum is good. This covers every
+   page of a new tree segment, and overflow chains.
+3. Every new blob MUST match its pointer's `crc32c`.
+4. Every value-log segment's new bytes, up to its watermark in `U`, MUST parse
+   as records with valid `crc32c`, and every `VLOG` pointer in a new page that
+   points into new bytes MUST resolve to a record with its key and `seq`. The
+   segment's `crc_seed` (`04-segments.md` §6.2) makes a leftover record fail.
+
+If all hold, `U` is used and nothing is lost: this is the process-crash case. If
+any fails, `S` is used, and everything past it is debris; it needs no check. If
+`S` is not a valid synced superblock, a failing `U` is reported as corruption.
+**Before its first unsynced superblock, a writer session MUST publish a synced
+one whose `commit_id` is the greatest id of either valid slot plus 2³²**, and so
+MUST a writer that fell back, before it writes anything else. A crash can leave
+pages of commits no superblock records; without the jump a later commit could
+reuse their ids, and rule 2 would accept them. This publish carries no batch,
+forces no step D, adds no credit and does not run `maintain()`. A session that
+only ever commits synced does not need it.
+
+A reader that joins a live writer (`13-operations.md` §8) skips the check: no
+crash lies between that writer and its superblock. The work is bounded by `sync_window` (`10-transactions.md` §7), not by the
+database. A clean close is synced, so it is never needed after one.
 
 ## 3. Page header
 
@@ -270,6 +312,10 @@ most-reclaimable extents first.
 **Reclamation rule.** An extent freed at `commit_id = N` may be reallocated once
 `N ≤ min_retained_commit`, the greatest commit id such that no live reader holds
 a snapshot at or below it.
+**Nothing `S` references is reused** (CFF 2.0): an extent that `S` (§1) still
+references, i.e. one freed after `S` was published, MUST NOT be reallocated until
+a later synced superblock is written, whatever `min_retained_commit` says. When
+every commit is synced this adds nothing: `S` is the last superblock.
 One exception: pages freed by a value-log seal trim (`04-segments.md` §6.2)
 are reclaimable in the commit that frees them, before that commit's
 allocations, since no snapshot can read past a segment's `bytes`.
@@ -312,6 +358,9 @@ an ordinary sequence of commits and is interruptible.
 `page_count` is free and reclaimable, a writer MUST lower `page_count` past it
 and SHOULD truncate the file to match, so the space bound of
 `04-segments.md` §6.7 is seen by the filesystem and not only by the free tree.
+The file MUST NOT be made shorter than the `page_count` of either slot's
+superblock, and only after a synced superblock: the older slot's free tree still
+names the extents past the cut, and it is what a torn newest slot falls back to.
 
 There is deliberately no chunk garbage collector. Freeing space never requires
 rewriting live pages.

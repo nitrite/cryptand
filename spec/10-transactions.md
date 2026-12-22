@@ -76,7 +76,7 @@ committer (one, background):
                   manifest tree. Every version resident in the memtable is
                   written; collapsing versions is compaction's job (04 §5)
   E. barrier      fdatasync
-  F. superblock   write the inactive slot with commit_id+1,
+  F. superblock   write the slot not holding S (01 §1) with commit_id+1,
                   visible_seq = the highest fully durable seq,
                   next_seq, and the new roots
   G. barrier      fdatasync; wake every writer waiting at or below visible_seq
@@ -295,11 +295,13 @@ There is no log to replay.
 ```
 1. read superblock slots A and B
 2. discard any slot failing magic / CRC / version checks
-3. pick the survivor with the greater commit_id
+3. pick the survivor with the greater commit_id; if it is unsynced, check
+   what was written since the synced one, or use that one (01 §2.2)
 4. treat everything at or past its page_count as debris
 ```
 
-That is the whole procedure, O(1) in database size. Compare: MVStore scans chunk
+That is the whole procedure, O(1) in database size (step 3's check is bounded
+by `sync_window`, §7). Compare: MVStore scans chunk
 headers, RocksDB and Fjall replay a journal, Hive reads every key of every box
 into memory.
 
@@ -354,9 +356,10 @@ Three MUSTs:
    space it waits for never becomes allocatable.
 
 A crash before that commit loses the job's work and nothing else. The loop MUST
-NOT instead write a superblock with weaker durability than the last one: the two
-slots alternate, so two unsynced publishes overwrite the last synced state, and
-a power cut can then leave neither slot valid. An fsync per job is safe but
+NOT instead write a superblock with weaker durability than the user's commits
+ask for: the last synced superblock would survive it (`01-container.md` §1), but
+a `sync` user's acknowledged commit could then need the check of
+`01-container.md` §2.2 to be reached. An fsync per job is safe but
 breaks the foreground stall budget (`12-profiles.md` §4).
 
 ## 6. Backpressure
@@ -521,7 +524,7 @@ their jobs, and each direct free, ends with a commit of its own.
 | mode | after data | after superblock | acknowledged data survives |
 |---|---|---|---|
 | `none` | — | — | process crash, not power loss |
-| `os` | — | — | process crash; ordering only |
+| `os` | — | — | process crash, not power loss |
 | `sync` *(default)* | `fdatasync` | `fdatasync` | OS crash and power loss on hardware that honours the flush |
 | `full` | full-device flush | full-device flush | power loss, unconditionally |
 
@@ -557,8 +560,19 @@ capability difference, not a conformance failure, and no requirement here is
 written against a particular language.
 
 `os` and `none` never risk structural corruption; they risk losing recent
-batches. That property comes from append-only and copy-on-write, and is worth
-stating to applications because it is not true of Hive's append-only file.
+batches. After a process crash, what had reached the file is kept; after a power
+cut or OS crash the database may return to its last synced superblock. That
+property comes from three rules together: the last synced superblock is never
+overwritten (`01-container.md` §1), nothing it references is reused (§6 there),
+and an unsynced one is checked before use (§2.2 there).
+
+**The sync window (CFF 2.0).** Let `w` be the bytes written to the file since the
+last synced superblock, superblocks excluded. `sync_window` is
+`vlog_segment_bytes`. A `none` or `os` commit that finds `w ≥ sync_window` MUST
+run its barriers and publish as `sync` does; it does not force step D. This
+bounds the check on open, the space held for the last synced state, and how much
+a power cut can lose. The writer that triggers it is not made to wait for more
+than its own mode promises.
 
 **What "recent batches" means here, exactly.** This format has no write-ahead
 log (§2.1), so a value's first durable home depends on its size:
