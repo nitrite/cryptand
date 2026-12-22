@@ -271,7 +271,8 @@ final class Engine {
         store = store ?? PageStore(pageSize: pageSize) {
     vlog = ValueLog(
       pageSize: pageSize,
-      segmentBytes: vlogSegmentBytes ?? (4 << 20),
+      // 12 §1: the default profile's (desktop, 64 MiB), F-256.
+      segmentBytes: vlogSegmentBytes ?? Profile.desktop.vlogSegmentBytes,
       cachePages: cachePages,
       store: this.store,
     );

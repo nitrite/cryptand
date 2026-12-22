@@ -13,11 +13,16 @@ void main() {
     // space_test. Before the fix: 460 MB at 100 and superlinear (1 GB at
     // 300). Then flat near 80 MB with tiered levels keeping every version;
     // since §5 drops a superseded version at any level (F-150), ~26 MB.
-    // 6d30513: collection starts at V + K > 140% of space_floor (151 MB on
-    // desktop), about cycle 211, so the plateau is sampled at 300 of 400.
+    // 6d30513: collection starts at V + K > 140% of space_floor. With 4 MiB
+    // value-log segments (explicit: desktop's default is 64 MiB) that is
+    // 4x4 + 4x32 MiB = 144 MiB, about cycle 211, so the plateau is sampled at
+    // 300 of 400. The 32 MiB segment target dominates the floor, so a smaller
+    // value-log segment cannot shorten the run much.
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f150-').path}/db.cryptand';
-    await DatabaseFile.save(Database(engine: Engine(valueCodec: 0)), path);
+    await DatabaseFile.save(
+        Database(engine: Engine(valueCodec: 0, vlogSegmentBytes: 4 << 20)),
+        path);
     var at100 = 0;
     for (var cycle = 0; cycle < 400; cycle++) {
       final e = (await DatabaseFile.open(path)).engine;
