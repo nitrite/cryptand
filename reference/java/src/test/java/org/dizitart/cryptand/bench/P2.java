@@ -223,6 +223,23 @@ public final class P2 {
         System.out.printf("cryptand-java_wa_steady=%.3f unit=ratio%n",
                 (double) (dev - loadDev) / (logical - loadLogical));
         System.out.printf("file_peak=%d%n", filePeak);
+        // G3 breakdown: live heap after a full GC, committed heap, and the JVM's
+        // native categories (run with -XX:NativeMemoryTracking=summary).
+        System.gc();
+        Runtime rt = Runtime.getRuntime();
+        System.out.printf("heap_live_mb=%d heap_committed_mb=%d%n",
+                (rt.totalMemory() - rt.freeMemory()) >> 20, rt.totalMemory() >> 20);
+        try {
+            Process nmt = new ProcessBuilder("jcmd", Long.toString(ProcessHandle.current().pid()),
+                    "VM.native_memory", "summary", "scale=MB").redirectErrorStream(true).start();
+            for (String line : new String(nmt.getInputStream().readAllBytes()).split("\n")) {
+                if (line.startsWith("Total") || line.startsWith("-") && line.contains("committed")) {
+                    System.out.println("nmt " + line.trim());
+                }
+            }
+        } catch (java.io.IOException noJcmd) {
+            System.out.println("nmt unavailable");
+        }
         System.out.println("# done");
     }
 
