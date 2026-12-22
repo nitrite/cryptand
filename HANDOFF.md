@@ -9,8 +9,8 @@
   (954acd9, checked here); J passed all 8 before its power-cut and shrink work, rerun owed.
 - NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
   superblock never overwritten nor its extents reused, check on open, `sync_window`, commit-id jump; four more
-  rules in ceff981. D done (9dfeabd, F-266 nonce raise fixed; its crash test and the
-  8 vectors run here) except two small gaps: page_count kept for the tail cut after a raise or session publish, and a second raise. R part-way (e1c32c5); J has it committed (7a727c9), not reviewed.
+  rules in ceff981. D done (8bb5892; F-266 and its two
+  follow-ups fixed; crash tests, analyzer and the 8 vectors run here, full suite reported green by D). R part-way (e1c32c5); J has it committed (7a727c9), not reviewed.
 - FINAL P2 for D (c092a60, 4 GB, `os`, run alone; logs `~/n3dart/runs/dart3_*.log`), L = 4.072 GB, limit 6.309 GB:
   random WA 2.275, file 6.186 GB (peak 6.253), RSS 466 MB, 1203 s; JSON WA 0.855, file 6.165 GB, RSS 459 MB, 920 s.
   Meets G1 and G2. Used is 1.38x L; the rest is reusable free gaps. R and J still owe theirs.
@@ -57,8 +57,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N3: R finishes power-cut safety and the vector rules; J does shrink and reruns the vectors; D closes the last two F-266 gaps,
-   R and J check the same cases. The remote is free: R and J each run P2 at 4 GB, `os`, random + JSON, one at a time. Then review the
+1. N3: R finishes power-cut safety and the vector rules; J does shrink and reruns the vectors; D is done; R and J check the
+   F-266 cases (raise mid-commit, mid-publish, page_count per slot). The remote is free: R and J each run P2 at 4 GB, `os`, random + JSON, one at a time. Then review the
    branches and ask the human about merging them.
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
