@@ -104,6 +104,9 @@ public final class FileCipher implements PageCrypto, AutoCloseable {
         return publishedFloor;
     }
 
+    /** Tests only: a small mid-session raise step, so raises land inside commits. */
+    public static volatile long raiseGapForTest = Security.NONCE_GAP;
+
     /** §4.1's rules 2 and 3: allocate below the published floor, and publish before crossing it. */
     public long allocateNonce() {
         while (true) {
@@ -116,7 +119,7 @@ public final class FileCipher implements PageCrypto, AutoCloseable {
             }
             synchronized (this) {
                 if (Long.compareUnsigned(v, publishedFloor) >= 0 && publisher != null) {
-                    long floor = addSaturating(maxUnsigned(v, publishedFloor), Security.NONCE_GAP);
+                    long floor = addSaturating(maxUnsigned(v, publishedFloor), raiseGapForTest);
                     if (floor == publishedFloor) {
                         throw new InvalidArgumentException(
                                 "the 64-bit nonce space of this database is exhausted");

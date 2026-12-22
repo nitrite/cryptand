@@ -152,6 +152,7 @@ class OplogCheckTest {
         /** Last seq → first seq of each user batch. */
         final TreeMap<Long, Long> batchFirst = new TreeMap<>();
         final Map<Long, Snapshot> snaps = new HashMap<>();
+        long committedSeq = 0;
         final Map<Long, Model> snapModels = new HashMap<>();
         long clock;
         /** Run the background compactor's round after every op, at a deterministic point. */
@@ -344,7 +345,7 @@ class OplogCheckTest {
                     if (snaps.containsKey(id)) {
                         throw new IllegalArgumentException("invalid log");
                     }
-                    Snapshot s = e.pin();
+                    Snapshot s = e.pin(committedSeq);
                     // A snapshot sees the published superblock's visible_seq: some earlier step's tip.
                     Map.Entry<Long, Long> inside = batchFirst.ceilingEntry(s.seq());
                     if (inside != null && inside.getValue() <= s.seq() && s.seq() < inside.getKey()) {
@@ -380,6 +381,7 @@ class OplogCheckTest {
                 case "gc":
                     if (snaps.isEmpty()) { // collect() refuses under a live snapshot
                         e.collect();
+                        committedSeq = e.visibleSeq();
                     }
                     break;
                 case "encrypt":
@@ -389,6 +391,7 @@ class OplogCheckTest {
                             // until nothing plaintext remains
                         }
                         encrypted = true;
+                        committedSeq = e.visibleSeq(); // conversion commits
                     }
                     break;
                 case "decrypt":
@@ -398,11 +401,13 @@ class OplogCheckTest {
                             // until nothing encrypted remains
                         }
                         encrypted = false;
+                        committedSeq = e.visibleSeq();
                     }
                     break;
                 case "rotate":
                     if (encrypted && snaps.isEmpty()) {
                         e = Engine.rotateMasterKey(e, null, KEY.clone());
+                        committedSeq = e.visibleSeq();
                     }
                     break;
                 case "backup": {
@@ -437,11 +442,19 @@ class OplogCheckTest {
                     break;
                 default: throw new Diverged("unknown op " + j.get("op"));
             }
+            // oplog README: a snapshot sees only what a commit-like op committed.
+            switch (j.get("op").asText()) {
+                case "commit": case "checkpoint": case "compact": case "shrink": case "reopen":
+                    committedSeq = e.visibleSeq();
+                    break;
+                default:
+                    break;
+            }
             if (maintain) {
                 // CFF 2.0: the loop runs inside commits (10 §6.2); nothing to add between ops.
             }
-            // Nothing below the published visible_seq can be snapshotted again.
-            Long floor = history.floorKey(Snapshot.of(e.superblock()).seq());
+            // Nothing below the last committed seq can be snapshotted again.
+            Long floor = history.floorKey(committedSeq);
             if (floor != null) {
                 history.headMap(floor).clear();
                 batchFirst.headMap(floor).clear();

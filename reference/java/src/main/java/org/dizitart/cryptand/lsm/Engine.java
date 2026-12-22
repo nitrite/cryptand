@@ -2023,8 +2023,17 @@ public final class Engine implements AutoCloseable {
 
     /** Pins a snapshot against version collapsing and page reuse. It MUST be released. */
     public Snapshot pin() {
+        return pin(visibleSeq);
+    }
+
+    /**
+     * Op-log runners: a snapshot at an earlier {@code seq <= visibleSeq}, where
+     * the log's last {@code commit} left it (oplog README: a snapshot sees only
+     * committed writes, and every put here is already acked).
+     */
+    public Snapshot pin(long seq) {
         // 10 §1: an in-process snapshot sees the in-process visible_seq.
-        Snapshot s = new Snapshot(visibleSeq, sb.commitId, sb.catalogRoot, sb.freelistRoot, sb.attributesRoot,
+        Snapshot s = new Snapshot(Math.min(seq, visibleSeq), sb.commitId, sb.catalogRoot, sb.freelistRoot, sb.attributesRoot,
                 sb.manifestRoot, sb.vlogStatsRoot, sb.checkpointRoot, sb.changefeedRoot, sb.rootNonces);
         long[] e = {s.seq(), s.commitId(), options.clock.getAsLong()};
         synchronized (pinEntries) {

@@ -417,4 +417,40 @@ class UnsyncedCutTest {
             }
         }
     }
+
+    /**
+     * 14 §4.1 rule 3 in the middle of a commit: the synced raise takes the id
+     * the commit's earlier pages carry, so they are not newer than S. The §2.2
+     * check of the commit that follows must still accept it after a kill.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS})
+    void aMidCommitNonceRaiseKeepsTheNextCommit(int durability, @TempDir Path dir) {
+        org.dizitart.cryptand.crypto.FileCipher.raiseGapForTest = 16;
+        try {
+            for (long seed = 0; seed < 4; seed++) {
+                long[] rng = {seed + 301};
+                Path p = dir.resolve("raise-" + durability + "-" + seed + ".cff");
+                TreeMap<Long, byte[]> model = new TreeMap<>();
+                List<TreeMap<Long, byte[]>> history = new ArrayList<>();
+                Engine e = Engine.create(p, options(durability, true, true));
+                workload(e, rng, model, history);
+                e.commitNow(true);
+                // A last commit that wrote pages under the current id is not synced on its own.
+                byte[] tail = new byte[600];
+                java.util.Arrays.fill(tail, (byte) seed);
+                tail[0] = 42;
+                e.batch().put(TREE, k(299), tail).commit();
+                model.put(299L, tail);
+                e.commitNow(true);
+                e.abandon();
+                try (Engine back = Engine.open(p, options(durability, true, false))) {
+                    cleanOrFail(back, "seed " + seed);
+                    assertTrue(same(read(back), model), "seed " + seed + ": the kill lost acked batches");
+                }
+            }
+        } finally {
+            org.dizitart.cryptand.crypto.FileCipher.raiseGapForTest = org.dizitart.cryptand.crypto.Security.NONCE_GAP;
+        }
+    }
 }
