@@ -433,10 +433,12 @@ final class PageStore {
 
   /// Whether the next superblock is the first to name an extent whose writing
   /// began before S: it MUST then be synced (01 §6). Value-log segments are
-  /// exempt (S's watermark separates their bytes) — ponytail: not exempted
-  /// here, which only syncs a commit more often.
+  /// exempt (S's watermark separates their bytes): see [exemptFromSync].
   bool get namesAcrossSync => _allocS.entries
       .any((e) => e.value < syncedCommit && !held.containsKey(e.key));
+
+  /// 01 §6: a value-log segment's appends are exempt from the spanning rule.
+  void exemptFromSync(int start) => _allocS.remove(start);
 
   int _allocExtent(int pages) {
     if (lowFirst) {

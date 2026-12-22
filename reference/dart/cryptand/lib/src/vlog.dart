@@ -117,6 +117,7 @@ final class VlogSegment {
     // 04 §6.2 (CFF 2.0): the commit_id the segment is created under.
     crcSeed = this.store.commitId;
     startPage = this.store.allocExtent(pageCount);
+    this.store.exemptFromSync(startPage); // 01 §6
     _writeHeadPage();
   }
 

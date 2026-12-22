@@ -32,7 +32,7 @@ Future<void> main(List<String> args) async {
   for (var c = 0; c < 60; c++) {
     final commit = e.commitId + 1, s = e.store.syncedCommit;
     for (var i = 0; i < 600; i++) {
-      final k = BigInt.from(_next()).remainder(BigInt.from(3000)).toInt();
+      final k = BigInt.from(_next()).toUnsigned(64).remainder(BigInt.from(3000)).toInt();
       final v = Uint8List(2000);
       for (var j = 0; j < 2000; j++) {
         v[j] = _next() & 0xff;
