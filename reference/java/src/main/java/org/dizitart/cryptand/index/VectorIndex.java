@@ -231,15 +231,21 @@ public final class VectorIndex {
             throw new InvalidArgumentException("vector has " + vector.length
                     + " dimensions, index " + name + " declares " + dim);
         }
-        long slot = docToSlot.get(nitriteId);
-        if (slot == 0) {
-            slot = nextSlot++;
-            growTo(slot);
+        // 09 §6 (CFF 2.0, F-265): a changed vector takes a new slot. Slots are
+        // written in place before the commit, and the old one may still be
+        // mapped by either superblock slot, a snapshot or a checkpoint.
+        Engine.Batch b = db.engine().batch();
+        long old = docToSlot.get(nitriteId);
+        if (old != 0) {
+            live.clear((int) old); // treated as deleted; never reused (no consolidation)
+            b.remove(slotToDocTree, Cke.encode(Value.integer(NumType.U64, old)));
         }
+        long slot = nextSlot++;
+        growTo(slot);
         region.write(db.engine().pager(), slot, vector);
+        db.engine().requireSyncedCommit(); // 09 §6: region bytes have no checksum
         map(slot, nitriteId);
         link(slot, vector);
-        Engine.Batch b = db.engine().batch();
         b.put(slotToDocTree, Cke.encode(Value.integer(NumType.U64, slot)),
                 Cve.encode(new Value.NitriteId(nitriteId)));
         b.put(docToSlotTree, Cke.encode(new Value.NitriteId(nitriteId)),
@@ -282,6 +288,7 @@ public final class VectorIndex {
             VectorRegion old = region;
             region = old.relocate(pager);
             region.liveCount = old.liveCount;
+            db.engine().requireSyncedCommit(); // 09 §6
             pager.freeExtent(old.startPage, old.pages);
             Map<String, Value> params = new LinkedHashMap<>(descriptor.params().fields());
             params.put("vector_region", Value.integer(NumType.U64, region.startPage));
@@ -305,6 +312,7 @@ public final class VectorIndex {
         }
         pager.freeExtent(region.startPage, region.pages);
         region = bigger;
+        db.engine().requireSyncedCommit(); // 09 §6
         Map<String, Value> params = new LinkedHashMap<>(descriptor.params().fields());
         params.put("vector_region", Value.integer(NumType.U64, region.startPage));
         Map<String, Value> fields = new LinkedHashMap<>(descriptor.document().fields());
@@ -740,7 +748,8 @@ public final class VectorIndex {
     public synchronized void rebuild() {
         live.clear();
         docToSlot.clear();
-        nextSlot = 1;
+        // 09 §6: nextSlot is not reset; the old slots may still be mapped by
+        // either superblock slot, a snapshot or a checkpoint.
         entry = 0;
         adjacency.clear();
         Engine.Batch clear = db.engine().batch();

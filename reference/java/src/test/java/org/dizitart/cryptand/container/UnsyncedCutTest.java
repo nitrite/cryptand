@@ -336,4 +336,85 @@ class UnsyncedCutTest {
             cleanOrFail(back, "seal");
         }
     }
+
+    /**
+     * 10 §2.3: step D and the superblock's visible_seq cover only complete
+     * batches, with no gap below. Writers race a background committer; the
+     * process is killed mid-stream; every batch comes back whole or not at
+     * all, and each writer's visible batches are a prefix of what it wrote.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS})
+    void aKillLeavesNoHalfBatchAndNoGap(int durability, @TempDir Path dir) throws Exception {
+        final int writers = 4;
+        final int perBatch = 8;
+        for (int round = 0; round < 4; round++) {
+            Path p = dir.resolve("batches-" + durability + "-" + round + ".cff");
+            Engine.Options o = options(durability, false, true);
+            o.memtableEntries = 16; // step D runs often, mid-stream
+            o.backgroundCompaction = true;
+            Engine e = Engine.create(p, o);
+            java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+            List<Thread> ts = new ArrayList<>();
+            for (int t = 0; t < writers; t++) {
+                final int w = t;
+                Thread th = new Thread(() -> {
+                    try {
+                        for (int b = 0; !stop.get(); b++) {
+                            Engine.Batch batch = e.batch();
+                            for (int i = 0; i < perBatch; i++) {
+                                batch.put(TREE, k((long) w << 40 | (long) b << 8 | i), Cke.encode(Value.i64(b)));
+                            }
+                            batch.commit();
+                        }
+                    } catch (RuntimeException killed) {
+                        // the engine was abandoned under it
+                    }
+                });
+                th.start();
+                ts.add(th);
+            }
+            Thread.sleep(300 + 150L * round);
+            e.abandon(); // the process dies
+            stop.set(true);
+            for (Thread th : ts) {
+                th.join(5000);
+            }
+            try (Engine back = Engine.open(p, options(durability, false, false))) {
+                cleanOrFail(back, "round " + round);
+                // A later commit lifts visible_seq past whatever the kill left
+                // above it: nothing a half batch flushed may surface then.
+                back.batch().put(TREE, k(-1), new byte[] {1}).commit();
+                back.commitNow(true);
+                for (int w = 0; w < writers; w++) {
+                    boolean ended = false;
+                    for (int b = 0; b < 1_000_000; b++) {
+                        int present = 0;
+                        for (int i = 0; i < perBatch; i++) {
+                            if (back.get(TREE, k((long) w << 40 | (long) b << 8 | i)) != null) {
+                                present++;
+                            }
+                        }
+                        assertTrue(present == 0 || present == perBatch, "round " + round + " writer " + w
+                                + " batch " + b + ": half a batch (" + present + " of " + perBatch + ")");
+                        if (present == 0) {
+                            ended = true;
+                        } else {
+                            assertTrue(!ended, "round " + round + " writer " + w + " batch " + b
+                                    + " is visible above a missing one");
+                        }
+                        if (ended && b > 64 && present == 0) {
+                            // look a little past the first gap, then stop
+                            boolean any = false;
+                            for (int c = b; c < b + 64 && !any; c++) {
+                                any = back.get(TREE, k((long) w << 40 | (long) c << 8)) != null;
+                            }
+                            assertTrue(!any, "writer " + w + ": a batch above the gap at " + b);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1704,7 +1704,9 @@ public final class Engine implements AutoCloseable {
         // 01 §1 / 10 §7: synced when the mode is, when forced (a new file, a
         // clean close, both-slot publishes, the jump), or once sync_window bytes
         // were written since S.
-        boolean synced = file.achieved() >= Superblock.Durability.SYNC || forceSynced || jumpTo != 0 || syncNext
+        long wanted = syncWanted.get();
+        boolean synced = file.achieved() >= Superblock.Durability.SYNC || forceSynced || jumpTo != 0
+                || wanted > syncCovered
                 || pager.bytesWritten() - bytesAtS >= Integer.toUnsignedLong(sb.vlogSegmentBytes);
         int slot = 1 - sSlot;
         try {
@@ -1756,7 +1758,7 @@ public final class Engine implements AutoCloseable {
                 sSlot = slot;
                 sCommit = sb.commitId;
                 bytesAtS = pager.bytesWritten();
-                syncNext = false;
+                syncCovered = Math.max(syncCovered, wanted);
             } else {
                 pager.sync();
                 file.write(offset, sealSuperblock());
@@ -4630,6 +4632,11 @@ public final class Engine implements AutoCloseable {
     }
 
     /** Stops the committer and compactor; nothing but the caller writes after. */
+    /** Tests: stop the committer and compactor, so nothing publishes until {@link #abandon}. */
+    public void stopCommitterForTest() {
+        stopBackground();
+    }
+
     private void stopBackground() {
         closing = true;
         signalVisible();
@@ -5152,8 +5159,18 @@ public final class Engine implements AutoCloseable {
     private volatile boolean forceSynced;
     /** 10 §1: the superblock's visible_seq, the last step-D flush carried. */
     private long diskVisible;
-    /** 01 §6: the next superblock first names an extent written across S, so it is synced. */
-    private boolean syncNext;
+    /**
+     * Requests for a synced publish (01 §6 an extent written across S, 09 §6
+     * vector region bytes): a publish is synced while {@code syncWanted} is
+     * ahead of what a synced publish already covered. Raised after the write.
+     */
+    private final java.util.concurrent.atomic.AtomicLong syncWanted = new java.util.concurrent.atomic.AtomicLong();
+    private long syncCovered;
+
+    /** The next superblock is synced whatever the mode, without forcing step D (09 §6). */
+    public void requireSyncedCommit() {
+        syncWanted.incrementAndGet();
+    }
     /** Non-zero for 01 §2.2's commit_id jump. */
     private long jumpTo;
 
@@ -6854,7 +6871,7 @@ public final class Engine implements AutoCloseable {
         /** The manifest edit (10 §5); the caller commits. */
         void publish() {
             if (startS != sCommit && !outputs.isEmpty()) {
-                syncNext = true;
+                requireSyncedCommit();
             }
             for (SegmentMeta m : inputs) {
                 manifest.remove(m);
