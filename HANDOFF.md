@@ -3,7 +3,7 @@
 ## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: d713b83.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: fbca8e5.
   F-261 (tail truncation) fixed in R b4a220f, J 0364d96, D 5861f03; all must keep both slots' page_count.
   Vectors at D 29863cb: R (2d43b84, also its own 3) and D (8bb5892) replayed here, all pass; J reports all 8 pass (11de2ed).
 - NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
@@ -64,6 +64,10 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-23: human: the superblock carrying a collection's free is synced (04 §6.8), so its extent is reusable at once; G2 stays 1.5x + 3.
+  Cause of J's 9 MB: freed segments wait for the next sync. Scratch Rust, 1 GB: peak 4 MB under the limit to 38 MB under, 132 to 173 syncs.
+  A commit larger than a segment on a small database can still go over. J JSON P2: WA 0.827, peak 6.201 GB.
+  Next: all three land this and d713b83, then the last P2 each.
 - 12-23: J random P2 with the tie fix: WA 2.231, page_count peak 6,318,227,456, still 8.9 MB over G2 (one 64 MB segment added at ~11M ops
   with ~580 MB free). J is finding out why; R and D are one segment from the limit too. D filter bits fixed (F-271, 9b36273, checked).
 - 12-23: human: the new vector prints extent page counts, not positions (exact positions matched R/D for 60 commits, not 400; tree packing
