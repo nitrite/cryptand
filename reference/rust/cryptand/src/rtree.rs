@@ -992,7 +992,7 @@ impl SpatialIndex {
         let boxes = self.boxes(doc)?;
         self.remove(e, id, previous)?;
         for b in boxes {
-            self.tree.insert(&mut e.pager, e.sb.commit_id, b, id)?;
+            self.tree.insert(&mut e.pager, e.sb.commit_id + 1, b, id)?;
         }
         Ok(())
     }
@@ -1000,7 +1000,7 @@ impl SpatialIndex {
     pub fn remove(&mut self, e: &mut crate::engine::Engine, id: i64, previous: Option<&Value>) -> Result<()> {
         if let Some(p) = previous {
             for b in self.boxes(p)? {
-                self.tree.remove(&mut e.pager, e.sb.commit_id, b, id)?;
+                self.tree.remove(&mut e.pager, e.sb.commit_id + 1, b, id)?;
             }
         }
         Ok(())
@@ -1009,7 +1009,7 @@ impl SpatialIndex {
     /// Writes the copied nodes back and republishes the root; the engine's
     /// commit runs it before the catalog is published.
     pub fn commit(&mut self, e: &mut crate::engine::Engine) -> Result<()> {
-        let root = self.tree.commit(&mut e.pager, e.sb.commit_id)?;
+        let root = self.tree.commit(&mut e.pager, e.sb.commit_id + 1)?;
         let d = &self.descriptor;
         if d.root() != Some(root.0) || d.root_nonce() != root.1 || d.entries() != self.tree.len() {
             self.descriptor = d

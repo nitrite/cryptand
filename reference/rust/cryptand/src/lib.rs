@@ -68,6 +68,7 @@ pub mod stats;
 pub mod store;
 pub mod text;
 pub mod txn;
+pub mod unsynced;
 pub mod unicode;
 pub mod unicode_tables;
 pub mod value;

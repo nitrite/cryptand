@@ -146,6 +146,9 @@ pub struct Pager {
     pub last_slot: usize,
     /// 10 §7: bytes written to the file since `S`, superblocks excluded.
     pub written_since_s: u64,
+    /// 09 §6: a vector region was written since the last superblock; region
+    /// bytes have no checksum, so the commit that publishes them is synced.
+    pub region_written: bool,
     pub page_reads: u64,
     /// Reads issued by `read_at`, each one syscall (F-237's control).
     pub read_calls: u64,
@@ -288,6 +291,7 @@ impl Pager {
             slot_synced: [false; 2],
             last_slot: 1,
             written_since_s: 0,
+            region_written: false,
             page_reads: 0,
             read_calls: 0,
             page_writes: 0,
@@ -362,6 +366,16 @@ impl Pager {
     /// Pages in free extents, reclaimable or not (04 §6.7 `used`).
     pub fn free_pages(&self) -> u64 {
         self.free.values().map(|&n| n as u64).sum()
+    }
+
+    /// Extents freed at `from` or later now wait for `to`: a nonce raise
+    /// published a superblock that still names them (F-266).
+    pub fn restamp_free(&mut self, from: u64, to: u64) {
+        let moved: Vec<_> = self.free.range((from, 0)..).map(|(&k, &n)| (k, n)).collect();
+        for (k, n) in moved {
+            self.free.remove(&k);
+            self.free.insert((to.max(k.0), k.1), n);
+        }
     }
 
     pub fn free_list(&self) -> Vec<FreeExtent> {
@@ -1203,6 +1217,7 @@ impl Pager {
         buf: &[u8],
         encrypted: bool,
     ) -> Result<()> {
+        self.region_written = true;
         let base = head_page * self.page_size as u64 + data_offset;
         if !encrypted {
             return self.write_at(base + plain_off, buf);

@@ -182,6 +182,7 @@ impl Region {
             next_region: 0,
         };
         let page = header.encode(pager.page_size, pages);
+        pager.region_written = true;
         pager.write_page(start, &page)?;
         Ok(Region { start_page: start, pages, header, encrypted })
     }
@@ -204,6 +205,7 @@ impl Region {
         let len = self.header.slot_count * self.header.stride as u64;
         let pages = (1 + len.div_ceil(pager.chunk_bytes(encrypted) as u64)) as u32;
         let start = pager.alloc_extent(pages)?;
+        pager.region_written = true;
         pager.write_page(start, &self.header.encode(pager.page_size, pages))?;
         let out = Region { start_page: start, pages, header: self.header.clone(), encrypted };
         let ps = pager.page_size as u64;
@@ -982,6 +984,9 @@ impl VectorIndex {
             ix.map(slot, doc);
             ix.next_slot = ix.next_slot.max(slot + 1);
         }
+        // An unmapped slot stays in the graph (one adjacency entry per slot
+        // ever used) and must not be handed out again (09 §6).
+        ix.next_slot = ix.next_slot.max(ix.adjacency.len() + 1);
         Ok(ix)
     }
 
@@ -1030,15 +1035,13 @@ impl VectorIndex {
         if v.len() != self.dim as usize {
             return invalid(format!("vector has {} dimensions, index {} declares {}", v.len(), self.name, self.dim));
         }
-        let slot = match self.doc_slot.get(&id) {
-            Some(&s) => s,
-            None => {
-                let s = self.next_slot;
-                self.next_slot += 1;
-                self.grow_to(e, s)?;
-                s
-            }
-        };
+        // 09 §6 (F-265): a changed vector takes a new slot. Slots are written
+        // in place before the commit, and the old one may still be mapped by
+        // the other superblock slot, a snapshot or a checkpoint.
+        self.remove(e, id)?;
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.grow_to(e, slot)?;
         self.region.write_slot(&mut e.pager, slot, &v)?;
         self.map(slot, id);
         self.link(e, slot, v)?;
@@ -1095,7 +1098,7 @@ impl VectorIndex {
 
     /// Writes the graph's copied pages back and republishes the descriptor.
     pub fn commit(&mut self, e: &mut crate::engine::Engine) -> Result<()> {
-        let root = self.adjacency.commit(&mut e.pager, e.sb.commit_id)?;
+        let root = self.adjacency.commit(&mut e.pager, e.sb.commit_id + 1)?;
         let d = &self.descriptor;
         let eps = if self.entry == 0 { vec![] } else { vec![u64v(self.entry)] };
         let changed = d.root() != Some(root.0)
@@ -1126,7 +1129,7 @@ impl VectorIndex {
 
     fn set_adjacency(&mut self, e: &mut crate::engine::Engine, slot: u64, n: Vec<u64>) -> Result<()> {
         let v = Adjacency { neighbours: n }.encode_value();
-        self.adjacency.put(&mut e.pager, e.sb.commit_id, &adjacency_key(0, slot), &v)
+        self.adjacency.put(&mut e.pager, e.sb.commit_id + 1, &adjacency_key(0, slot), &v)
     }
 
     fn vector(&self, pager: &mut Pager, slot: u64, cache: &mut Option<&mut std::collections::HashMap<u64, Vec<f32>>>) -> Result<Vec<f32>> {

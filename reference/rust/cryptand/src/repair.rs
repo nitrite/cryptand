@@ -34,7 +34,7 @@ impl EngineRepair for Engine {
     fn rebuild_manifest(&mut self) -> Result<RepairReport> {
         let mut rep = RepairReport::default();
         let mut fresh = Manifest::new((0, 0));
-        fresh.tree.commit_id = self.sb.commit_id;
+        fresh.tree.commit_id = self.sb.commit_id + 1;
         // A retired segment's extent is freed but is never overwritten until it
         // is reallocated, so the file still holds its `SEGMENT_HEADER` page. The
         // free tree is a separate root and survives a lost manifest, so it is
@@ -233,7 +233,7 @@ impl Engine {
             &mut self.vlog_stats_tree,
             crate::cow::CowTree::new(crate::catalog::tree_id::VLOG_STATS, 0, 0),
         );
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         let r = t.put(&mut self.pager, &key, &v);
         self.vlog_stats_tree = t;
         r

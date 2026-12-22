@@ -154,7 +154,7 @@ impl Checkpoints for Engine {
             expires,
         };
         let mut t = std::mem::replace(&mut self.checkpoints, crate::cow::CowTree::new(tree_id::CHECKPOINTS, 0, 0));
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         let r = t.put(&mut self.pager, &key_of(name), &c.encode());
         self.checkpoints = t;
         r?;
@@ -190,7 +190,7 @@ impl Checkpoints for Engine {
 
     fn drop_checkpoint(&mut self, name: &str) -> Result<bool> {
         let mut t = std::mem::replace(&mut self.checkpoints, crate::cow::CowTree::new(tree_id::CHECKPOINTS, 0, 0));
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         let r = t.remove(&mut self.pager, &key_of(name));
         self.checkpoints = t;
         let removed = r?;

@@ -90,7 +90,7 @@ impl ChangeFeed for Engine {
             .map(|c| c.seq)
             .collect();
         let mut t = std::mem::replace(&mut self.changefeed, CowTree::new(tree_id::CHANGE_FEED, 0, 0));
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         let mut n = 0;
         for seq in &doomed {
             if t.remove(&mut self.pager, &feed_key(tree, *seq))? {

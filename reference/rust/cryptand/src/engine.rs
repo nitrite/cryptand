@@ -679,7 +679,7 @@ impl Engine {
 
     /// `01-container.md` §2.1 and `10-transactions.md` §4 — no log replay.
     pub fn open(path: &Path, key: Option<&[u8]>) -> Result<Engine> {
-        Engine::open_with(path, key, false)
+        Engine::open_with(path, key, false, None)
     }
 
     /// Opens a handle that **writes nothing**, at open or afterwards.
@@ -693,15 +693,22 @@ impl Engine {
     /// Writes are refused at [`Engine::arm`], which every write path calls, so
     /// the guarantee is one check rather than a list.
     pub fn open_read_only(path: &Path, key: Option<&[u8]>) -> Result<Engine> {
-        Engine::open_with(path, key, true)
+        Engine::open_with(path, key, true, None)
     }
 
-    fn open_with(path: &Path, key: Option<&[u8]>, read_only: bool) -> Result<Engine> {
-        let mut sb = read_superblock(path)?;
+    /// `fixed`: open at exactly this superblock, read-only, with no sidecar
+    /// — the two handles 01 §2.2's check compares.
+    fn open_with(path: &Path, key: Option<&[u8]>, read_only: bool, fixed: Option<Superblock>) -> Result<Engine> {
+        let checked = fixed.is_some();
+        let read_only = read_only || checked;
+        let mut sb = match fixed {
+            Some(sb) => sb,
+            None => choose_superblock(path, key)?,
+        };
         // `13-operations.md` §8: a reader pins its superblock in the sidecar
         // before it reads a single page of it.
-        let mp = if read_only {
-            let (a, pinned) = attach_reader(path, sb)?;
+        let mp = if read_only && !checked {
+            let (a, pinned) = attach_reader(path, sb, key)?;
             sb = pinned;
             Some(a)
         } else {
@@ -939,7 +946,8 @@ impl Engine {
     /// memory, stamped with this commit (01 §3; F-221: they carried 0).
     /// Runs before anything reads those trees' pages or roots.
     pub(crate) fn flush_reserved(&mut self) -> Result<()> {
-        let c = self.sb.commit_id;
+        // 01 §3: the commit that publishes it (§2.2 needs S < commit_id).
+        let c = self.sb.commit_id + 1;
         for t in [&mut self.catalog.tree, &mut self.catalog.by_id, &mut self.attributes.tree] {
             t.commit_id = c;
             t.flush(&mut self.pager)?;
@@ -1096,9 +1104,18 @@ impl Engine {
         // overwrote the live slot (a torn write fell back to a commit whose
         // freed pages may be reused), and with the pager's `page_count` it
         // published, without referencing them, every page allocated since.
+        let before = self.sb.commit_id;
         self.sb.commit_id += 1;
         let published = self.sb.page_count;
         let r = self.write_superblock_at(Durability::Sync, published);
+        if r.is_ok() && !session {
+            // F-266: a raise inside a unit of work. What it already freed is
+            // still named by this superblock, and the pages it already wrote
+            // carry an id at or below this one, so its commit is synced (no
+            // unsynced U could pass 01 §2.2 with them).
+            self.pager.restamp_free(before, self.sb.commit_id);
+            self.next_sb_synced = true;
+        }
         if r.is_err() {
             // F-095: an unpublished floor is no floor. Left raised, the next
             // `arm` allocated above what a crash would reissue; and a skipped
@@ -1114,6 +1131,19 @@ impl Engine {
 
     /// Reserves `n` nonce values without handing any out, so a page-write loop
     /// that cannot stop halfway does not have to publish mid-extent.
+    /// Test hook: leaves `left` nonces in the window, so the next raise comes
+    /// inside the work that follows (F-266).
+    #[cfg(feature = "faults")]
+    pub fn narrow_nonce_window(&mut self, left: u64) {
+        if let Some(c) = &self.pager.crypto {
+            self.nonce_next = c.next;
+        }
+        self.nonce_limit = self.nonce_next + left;
+        if let Some(c) = &mut self.pager.crypto {
+            c.limit = self.nonce_limit;
+        }
+    }
+
     pub fn ensure_nonces(&mut self, n: u64) -> Result<()> {
         if self.sb.cipher == 0 || self.keys.is_none() {
             return Ok(());
@@ -1464,7 +1494,7 @@ impl Engine {
             ("key".into(), Value::Bytes(cke_key.to_vec())),
         ]));
         let mut t = std::mem::replace(&mut self.changefeed, CowTree::new(tree_id::CHANGE_FEED, 0, 0));
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         let r = t.put(&mut self.pager, &key, &v);
         self.changefeed = t;
         self.sb.set_feature(feature::CHANGEFEED, false);
@@ -1690,7 +1720,7 @@ impl Engine {
         let Some(s) = self.vlog_stats.get(&id).cloned() else { return Ok(()) };
         let key = cke::encode(&Value::Int { w: NumType::U64, neg: false, mag: id as u128 })?;
         let mut t = std::mem::replace(&mut self.vlog_stats_tree, CowTree::new(tree_id::VLOG_STATS, 0, 0));
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         // F-043: a retired segment's extent is free, so tree 7 must not name it
         // (04 §11 invariant 8b: once reused, the head says another segment).
         // The in-memory entry stays for snapshots older than the collection.
@@ -1916,7 +1946,7 @@ impl Engine {
             0,
             self.filter_bits_at(0),
         )?;
-        b.commit_id = self.sb.commit_id;
+        b.commit_id = self.sb.commit_id + 1;
         self.sb.next_segment_id += 1;
         Ok(b)
     }
@@ -1939,7 +1969,7 @@ impl Engine {
         let r = SegmentRef::of(&seg, level, group, start, nonce);
         self.admit(r.segment_id, Arc::new(seg));
         let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
-        m.tree.commit_id = self.sb.commit_id;
+        m.tree.commit_id = self.sb.commit_id + 1;
         let res = m.add(&mut self.pager, &r);
         self.manifest = m;
         res?;
@@ -3134,7 +3164,7 @@ impl Engine {
                         job.target_group,
                         self.filter_bits_at(job.target_level),
                     )?;
-                    b.commit_id = self.sb.commit_id;
+                    b.commit_id = self.sb.commit_id + 1;
                     job.builder = Some(b);
                 }
                 let bytes = (e.internal_key.len()
@@ -3217,7 +3247,7 @@ impl Engine {
             self.held_outputs.remove(&r.start_page);
         }
         let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
-        m.tree.commit_id = self.sb.commit_id;
+        m.tree.commit_id = self.sb.commit_id + 1;
         // M2.3: an edit below can fail (ENOSPC writing a tree page) with the
         // inputs already removed; the manifest then named neither inputs nor
         // outputs and the next commit published the loss. Copy-on-write leaves
@@ -3407,7 +3437,7 @@ impl Engine {
     pub(crate) fn relocate_trees(&mut self) -> Result<()> {
         self.arm()?;
         self.flush_reserved()?;
-        let commit_id = self.sb.commit_id;
+        let commit_id = self.sb.commit_id + 1; // 01 §3: the publishing commit
         for t in [
             &mut self.catalog.tree,
             &mut self.catalog.by_id,
@@ -3453,7 +3483,7 @@ impl Engine {
                     self.arm()?;
                     self.pager.move_segment(start, to, pages, r.nonce)?;
                     let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
-                    m.tree.commit_id = self.sb.commit_id;
+                    m.tree.commit_id = self.sb.commit_id + 1;
                     let moved = SegmentRef { start_page: to, nonce: self.pager.written_nonce, ..r.clone() };
                     let res = m.remove(&mut self.pager, &r).and_then(|_| m.add(&mut self.pager, &moved));
                     self.manifest = m;
@@ -3682,10 +3712,13 @@ impl Engine {
         if !self.in_maint && matches!(durability, Durability::Sync | Durability::Full) {
             self.flush()?;
         }
-        // 10 §7 sync window (f0c4f7d) and 01 §6's spanning extents: a none
-        // or os commit publishes as sync — barriers only, no step D.
+        // 10 §7 sync window (f0c4f7d), 01 §6's spanning extents and 09 §6's
+        // vector regions: a none or os commit publishes as sync — barriers
+        // only, no step D.
         let durability = if durability < Durability::Sync
-            && (self.next_sb_synced || self.pager.written_since_s >= self.sb.vlog_segment_bytes as u64)
+            && (self.next_sb_synced
+                || self.pager.region_written
+                || self.pager.written_since_s >= self.sb.vlog_segment_bytes as u64)
         {
             Durability::Sync
         } else {
@@ -3891,7 +3924,7 @@ impl Engine {
             self.pager.free_extent(p, 1, self.sb.commit_id);
         }
         self.pager.coalesce_reclaimable();
-        self.freelist.commit_id = self.sb.commit_id;
+        self.freelist.commit_id = self.sb.commit_id + 1;
         let entries = free_entries(&self.persisted_list())?;
         let need = self.freelist.pages_needed(&mut self.pager, entries)?;
         if let Some(taken) = if need == 0 { None } else { self.pager.take_for_free_tree(need) } {
@@ -3974,6 +4007,7 @@ impl Engine {
         self.pager.slot_synced[slot] = self.durability_achieved >= Durability::Sync;
         if self.pager.slot_synced[slot] {
             self.pager.written_since_s = 0;
+            self.pager.region_written = false;
             self.next_sb_synced = false;
         }
         let floor = self.pager.floor_asked();
@@ -4214,7 +4248,8 @@ pub struct ScanCursor {
 
 /// `01-container.md` §2.1 steps 1-3: the valid superblock slot with the
 /// greater `commit_id`.
-fn read_superblock(path: &Path) -> Result<Superblock> {
+/// Both slots, `(A, B)`, each `None` when invalid.
+fn read_slots(path: &Path) -> Result<(Option<Superblock>, Option<Superblock>)> {
         // Read both slots without knowing the page size yet: slot A is always
         // at offset 0 and is exactly 4096 bytes.
         let mut probe = Pager::open_shared(path, 4096, u64::MAX)?;
@@ -4238,28 +4273,43 @@ fn read_superblock(path: &Path) -> Result<Superblock> {
                 }
             }
         }
-        // Step 3: the valid slot with the greater commit_id.
-        Ok(match (a, b) {
-            (Some(x), Some(y)) => {
-                if x.commit_id >= y.commit_id {
-                    x
-                } else {
-                    y
-                }
-            }
-            (Some(x), None) => x,
-            (None, Some(y)) => y,
-            (None, None) => {
-                return corrupt("neither superblock slot is valid: not a Cryptand database")
-            }
-        })
+        Ok((a, b))
+}
+
+fn read_superblock(path: &Path) -> Result<Superblock> {
+    match read_slots(path)? {
+        (Some(x), Some(y)) => Ok(if x.commit_id >= y.commit_id { x } else { y }),
+        (Some(x), None) | (None, Some(x)) => Ok(x),
+        (None, None) => corrupt("neither superblock slot is valid: not a Cryptand database"),
+    }
+}
+
+/// 01 §2.1 step 3 with §2.2: the valid slot with the greater commit_id; if it
+/// is unsynced and the other is a valid synced `S`, it is used only if what
+/// was written since `S` checks out, else `S` is.
+fn choose_superblock(path: &Path, key: Option<&[u8]>) -> Result<Superblock> {
+    let (a, b) = read_slots(path)?;
+    let (u, s) = match (a, b) {
+        (Some(x), Some(y)) => if x.commit_id >= y.commit_id { (x, Some(y)) } else { (y, Some(x)) },
+        (Some(x), None) | (None, Some(x)) => (x, None),
+        (None, None) => return corrupt("neither superblock slot is valid: not a Cryptand database"),
+    };
+    let synced = |sb: &Superblock| sb.durability_achieved >= Durability::Sync as u8;
+    let Some(s) = s.filter(|s| !synced(&u) && synced(s)) else { return Ok(u) };
+    // ponytail: a reader joining a live writer runs the check too; a race
+    // with that writer can only fall back to S, never misread (13 §8).
+    let ok = (|| -> Result<()> {
+        let since = crate::unsynced::SinceS::of(&Engine::open_with(path, key, true, Some(s.clone()))?);
+        Engine::open_with(path, key, true, Some(u.clone()))?.check_since(&since)
+    })();
+    Ok(if ok.is_ok() { u } else { s })
 }
 
 /// `13-operations.md` §8, a read-only open: claim a slot for `sb`, then
 /// re-read the superblock and re-pin until the claim covers the current one
 /// (the writer may have computed a floor between our read and the claim).
 /// No slot means volatile mode, with its reason.
-fn attach_reader(path: &Path, mut sb: Superblock) -> Result<(multiproc::Attached, Superblock)> {
+fn attach_reader(path: &Path, mut sb: Superblock, key: Option<&[u8]>) -> Result<(multiproc::Attached, Superblock)> {
     use multiproc::{Attached, ReaderMode, Sidecar, VolatileReason};
     let Some(sc) = Sidecar::open_reader(path, multiproc::DEFAULT_READER_HEARTBEAT_MS)? else {
         return Ok((Attached::reader(None, ReaderMode::Volatile(VolatileReason::SidecarReadOnly)), sb));
@@ -4269,7 +4319,7 @@ fn attach_reader(path: &Path, mut sb: Superblock) -> Result<(multiproc::Attached
         return Ok((Attached::reader(Some(sc), ReaderMode::Volatile(why)), sb));
     };
     loop {
-        let cur = read_superblock(path)?;
+        let cur = choose_superblock(path, key)?;
         if cur.commit_id == slot.commit_id {
             return Ok((Attached::reader(Some(sc), ReaderMode::Slotted(slot)), sb));
         }

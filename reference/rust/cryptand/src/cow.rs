@@ -364,6 +364,44 @@ impl CowTree {
         self.reach(pager, self.root_link(), out, 0, &mut Default::default())
     }
 
+    /// 01 §2.2 rule 1–2: walk from the root, descending only into pages
+    /// `is_new` names; each such page passes its checksum (and tag), belongs
+    /// to this tree and carries `lo < commit_id <= hi`.
+    pub fn check_new(&self, pager: &mut Pager, is_new: &dyn Fn(u64) -> bool, lo: u64, hi: u64) -> Result<()> {
+        if self.root == 0 {
+            return Ok(());
+        }
+        self.check_from(pager, self.root_link(), is_new, lo, hi, 0)
+    }
+
+    fn check_from(
+        &self,
+        pager: &mut Pager,
+        (page_id, nonce): (u64, u64),
+        is_new: &dyn Fn(u64) -> bool,
+        lo: u64,
+        hi: u64,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return too_deep();
+        }
+        if !is_new(page_id) {
+            return Ok(());
+        }
+        let (h, page) = pager.read_bound(page_id, nonce)?;
+        if h.tree_id != self.tree_id || h.commit_id <= lo || h.commit_id > hi {
+            return corrupt(format!("page {page_id}: tree {} commit {} is not new in ({lo}, {hi}]", h.tree_id, h.commit_id));
+        }
+        let n = CowNode::decode(&page, page_id)?;
+        if !n.is_leaf {
+            for p in &n.payloads {
+                self.check_from(pager, link(p)?, is_new, lo, hi, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
     fn reach(
         &self,
         pager: &mut Pager,

@@ -31,6 +31,7 @@ pub struct Plan {
 }
 
 struct Pending {
+    index: u64,
     offset: u64,
     old: Vec<u8>,
     new: Vec<u8>,
@@ -92,7 +93,7 @@ pub(crate) fn before_write(path: &Path, file: &File, offset: u64, data: &[u8]) -
             let have = ((len - offset) as usize).min(data.len());
             file.read_exact_at(&mut old[..have], offset)?;
         }
-        s.pending.push(Pending { offset, old, new: data.to_vec() });
+        s.pending.push(Pending { index: n, offset, old, new: data.to_vec() });
         Ok(())
     })
     .unwrap_or(Ok(()))
@@ -156,6 +157,29 @@ pub fn crash(path: &Path, seed: u64) -> Result<usize> {
             p.new.len()
         };
         file.write_all_at(&p.new[..keep], p.offset)?;
+    }
+    file.sync_all()?;
+    Ok(dropped)
+}
+
+/// A power cut that keeps of each un-fsynced write the first
+/// `keep(i, offset, len)` bytes (0 drops it, `len` keeps it whole); `i`
+/// counts the writes since `arm`, as `counts` does.
+pub fn crash_keep(path: &Path, keep: impl Fn(u64, u64, usize) -> usize) -> Result<usize> {
+    let state = {
+        let mut g = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_mut().and_then(|m| m.remove(path))
+    };
+    let Some(state) = state else { return Ok(0) };
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    for p in state.pending.iter().rev() {
+        file.write_all_at(&p.old, p.offset)?;
+    }
+    let mut dropped = 0;
+    for p in &state.pending {
+        let n = keep(p.index, p.offset, p.new.len()).min(p.new.len());
+        file.write_all_at(&p.new[..n], p.offset)?;
+        dropped += (n < p.new.len()) as usize;
     }
     file.sync_all()?;
     Ok(dropped)
