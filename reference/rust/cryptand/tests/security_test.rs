@@ -161,7 +161,7 @@ fn no_nonce_is_ever_issued_twice_across_repeated_crashes() {
             let at = s.start_page * 8192 + cryptand::vlog::DATA_OFFSET as u64 + off;
             let want = ((s.bytes - off) as usize).min(1 << 16);
             let raw = e.pager.read_at(at, want).unwrap();
-            let rec = cryptand::vlog::decode_record(&raw, true).unwrap();
+            let rec = cryptand::vlog::decode_record(e.vlog_seed_of(s.segment_id).unwrap(), &raw, true).unwrap();
             let nonce = rec.nonce.unwrap();
             assert!(seen.insert(nonce), "value-log nonce {nonce} was issued twice");
             off += rec.total_len as u64;

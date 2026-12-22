@@ -390,6 +390,7 @@ pub struct Engine {
     pub(crate) vlog_enc: HashMap<u64, bool>,
     /// Head byte 38 (`codec`) per value-log segment, read once.
     vlog_codec: HashMap<u64, u8>,
+    vlog_seed: HashMap<u64, u64>,
     /// Value-log segments whose tree-7 entry has changed since the last commit.
     /// `10-transactions.md` §2.3 invariant 2 puts the durable `bytes`
     /// watermark in tree 7 precisely so advancing it is an ordinary
@@ -604,6 +605,7 @@ impl Engine {
             vlog_tail: BTreeMap::new(),
             vlog_enc: HashMap::new(),
             vlog_codec: HashMap::new(),
+            vlog_seed: HashMap::new(),
             vlog_dirty: HashSet::new(),
             now_ms: None,
             visible_seq: 0,
@@ -824,6 +826,7 @@ impl Engine {
             vlog_tail: BTreeMap::new(),
             vlog_enc: HashMap::new(),
             vlog_codec: HashMap::new(),
+            vlog_seed: HashMap::new(),
             vlog_dirty: HashSet::new(),
             now_ms: None,
             visible_seq: sb.visible_seq,
@@ -1494,7 +1497,9 @@ impl Engine {
             codec: if sealed { codec::NONE } else { self.sb.value_codec },
             encrypted: sealed,
             nonce_base,
+            crc_seed: self.sb.commit_id + 1,
         };
+        self.vlog_seed.insert(id, head.crc_seed);
         self.vlog_enc.insert(id, head.encrypted);
         self.vlog_codec.insert(id, head.codec);
         let page = head.encode(self.pager.page_size, pages);
@@ -1564,6 +1569,7 @@ impl Engine {
         let mut seg = self.current_vlog(tier, want)?;
         let record = loop {
             let encrypted = self.vlog_encrypted(seg)?;
+            let seed = self.vlog_seed_of(seg)?;
             let s = &self.vlog_stats[&seg];
             let room = s.pages as u64 * self.pager.page_size as u64 - DATA_OFFSET as u64;
             let len = if encrypted { enc_len } else { plain_len };
@@ -1577,9 +1583,9 @@ impl Engine {
                 let offset = *self.vlog_tail.get(&seg).unwrap();
                 let ring = self.keys.as_ref().unwrap();
                 let ct = ring.encrypt_vlog(seg, DATA_OFFSET as u64 + offset, tree, seq, rflags, counter, cke_key, stored)?;
-                vlog::encode_record_encrypted(tree, counter, seq, rflags, &ct)
+                vlog::encode_record_encrypted(seed, tree, counter, seq, rflags, &ct)
             } else {
-                vlog::encode_record(tree, seq, rflags, cke_key, stored)
+                vlog::encode_record(seed, tree, seq, rflags, cke_key, stored)
             };
         };
         self.append_raw(seg, &record)
@@ -1706,7 +1712,7 @@ impl Engine {
         let at = stats.start_page * self.pager.page_size as u64 + p.offset as u64;
         let raw = self.pager.read_at(at, p.len as usize)?;
         let encrypted = self.vlog_encrypted(p.segment_id)?;
-        let rec = vlog::decode_record(&raw, encrypted)?;
+        let rec = vlog::decode_record(self.vlog_seed_of(p.segment_id)?, &raw, encrypted)?;
         if encrypted {
             let open = |ring: &KeyRing| {
                 ring.decrypt_vlog(p.segment_id, p.offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), &raw)
@@ -1725,6 +1731,19 @@ impl Engine {
             let codec = self.vlog_codec_of(p.segment_id)?;
             vlog::raw_value(rec.rflags, codec, rec.value)
         }
+    }
+
+    /// Value-log segment `id`'s `crc_seed` (head offset 48), read once.
+    pub fn vlog_seed_of(&mut self, id: u64) -> Result<u64> {
+        if let Some(&c) = self.vlog_seed.get(&id) {
+            return Ok(c);
+        }
+        let Some(start) = self.vlog_stats.get(&id).map(|s| s.start_page) else {
+            return corrupt(format!("unknown value-log segment {id}"));
+        };
+        let c = vlog::VlogHead::parse(&self.pager.read_page_clear(start)?)?.crc_seed;
+        self.vlog_seed.insert(id, c);
+        Ok(c)
     }
 
     /// Head byte 38 of value-log segment `id`, read once.
@@ -1747,7 +1766,7 @@ impl Engine {
         let at = stats.start_page * self.pager.page_size as u64 + p.offset as u64;
         let raw = self.pager.read_at(at, p.len as usize)?;
         let encrypted = self.vlog_encrypted(p.segment_id)?;
-        vlog::decode_record(&raw, encrypted)
+        vlog::decode_record(self.vlog_seed_of(p.segment_id)?, &raw, encrypted)
     }
 
     /// Whether value-log segment `id` is encrypted: head byte 39 (F-073).
@@ -1763,7 +1782,8 @@ impl Engine {
         let Some(start) = self.vlog_stats.get(&id).map(|s| s.start_page) else {
             return corrupt(format!("unknown value-log segment {id}"));
         };
-        let mut e = vlog::VlogHead::parse(&self.pager.read_page_clear(start)?)?.encrypted;
+        let vh = vlog::VlogHead::parse(&self.pager.read_page_clear(start)?)?;
+        let mut e = vh.encrypted;
         if !e && self.keys.is_some() {
             // ponytail: F-076, Dart (and the frozen `v1.0-encrypted` golden
             // file) write byte 39 = 0 over encrypted records. A segment never
@@ -1778,7 +1798,7 @@ impl Engine {
                     if len <= bytes - n as u64 {
                         let total = n + len as usize;
                         let raw = self.pager.read_at(base, total)?;
-                        e = vlog::decode_record(&raw, false).is_err();
+                        e = vlog::decode_record(vh.crc_seed, &raw, false).is_err();
                     }
                 }
             }

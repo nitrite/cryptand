@@ -520,7 +520,7 @@ fn value_log_record_length_near_two_to_the_64_is_corrupt() {
     b.push(0x01);
     b.extend_from_slice(&[0u8; 16]);
     for encrypted in [false, true] {
-        assert!(matches!(cryptand::vlog::decode_record(&b, encrypted), Err(cryptand::Error::Corrupt(_))));
+        assert!(matches!(cryptand::vlog::decode_record(0, &b, encrypted), Err(cryptand::Error::Corrupt(_))));
     }
 }
 

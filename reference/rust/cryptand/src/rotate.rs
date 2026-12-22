@@ -160,6 +160,8 @@ pub fn rotate_master_key(
         }
         for (id, start, bytes) in vlogs {
             let base = start * ps + DATA_OFFSET as u64;
+            f.read_exact_at(&mut buf, start * ps)?;
+            let seed = vlog::VlogHead::parse(&buf)?.crc_seed;
             let mut off = 0u64;
             while off < bytes {
                 let mut head = vec![0u8; ((bytes - off) as usize).min(10)];
@@ -173,12 +175,12 @@ pub fn rotate_master_key(
                 }
                 let mut raw = vec![0u8; n + len as usize];
                 f.read_exact_at(&mut raw, base + off)?;
-                let rec = vlog::decode_record(&raw, true)?;
+                let rec = vlog::decode_record(seed, &raw, true)?;
                 let at = DATA_OFFSET as u64 + off;
                 let counter = rec.nonce.unwrap_or(0);
                 let (k, v) = old.decrypt_vlog(id, at, rec.tree_id, counter, &raw)?;
                 let ct = new.encrypt_vlog(id, at, rec.tree_id, rec.seq, rec.rflags, counter, &k, &v)?;
-                let out = vlog::encode_record_encrypted(rec.tree_id, counter, rec.seq, rec.rflags, &ct);
+                let out = vlog::encode_record_encrypted(seed, rec.tree_id, counter, rec.seq, rec.rflags, &ct);
                 debug_assert_eq!(out.len(), raw.len());
                 f.write_all_at(&out, base + off)?;
                 off += rec.total_len as u64;

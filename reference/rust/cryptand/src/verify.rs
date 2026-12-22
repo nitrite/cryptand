@@ -360,7 +360,7 @@ impl EngineVerify for Engine {
                             raw = self.pager.read_at(at, whole)?;
                         }
                     }
-                    let rec = match vlog::decode_record(&raw, false) {
+                    let rec = match vlog::decode_record(self.vlog_seed_of(id)?, &raw, false) {
                         Ok(x) => x,
                         Err(e) => {
                             r.add(Class::Corruption, format!("value-log segment {id}: {e}"));

@@ -7,7 +7,7 @@
 
 use crate::container::{page_flags, page_type, u32le, u64le, PageHeader, PAGE_HEADER_BYTES};
 use crate::error::{corrupt, invalid, Result};
-use crate::hash::crc32c;
+use crate::hash::crc32c_seeded;
 use crate::varint::{get_uvar, put_uvar};
 
 pub const VLOG_MAGIC: [u8; 8] = [0x43, 0x52, 0x59, 0x5F, 0x56, 0x4C, 0x47, 0x1A];
@@ -95,6 +95,10 @@ pub struct VlogHead {
     pub codec: u8,
     pub encrypted: bool,
     pub nonce_base: u64,
+    /// 04 §6.2 (f0c4f7d): the commit_id the segment was created under (the
+    /// last published one plus 1); every record's crc32c covers it first.
+    /// Kept when the extent is relocated.
+    pub crc_seed: u64,
 }
 
 impl VlogHead {
@@ -111,6 +115,7 @@ impl VlogHead {
         page[b + 38] = self.codec;
         page[b + 39] = u8::from(self.encrypted);
         page[b + 40..b + 48].copy_from_slice(&self.nonce_base.to_le_bytes());
+        page[b + 48..b + 56].copy_from_slice(&self.crc_seed.to_le_bytes());
         PageHeader {
             page_type: page_type::VLOG_SEGMENT,
             flags: page_flags::EXTENT_HEAD,
@@ -141,6 +146,7 @@ impl VlogHead {
             codec: page[b + 38],
             encrypted: page[b + 39] != 0,
             nonce_base: u64le(page, b + 40),
+            crc_seed: u64le(page, b + 48),
         })
     }
 }
@@ -237,7 +243,7 @@ pub fn raw_value(rflags: u8, codec: u8, stored: Vec<u8>) -> Result<Vec<u8>> {
 /// §6.2's record framing. `record_len`, `nonce`, `tree_id`, `seq`, `rflags`
 /// and `crc32c` stay in the clear so a segment can be walked, and damage in it
 /// bounded, without the key.
-pub fn encode_record(tree_id: u32, seq: u64, rflags: u8, key: &[u8], stored: &[u8]) -> Vec<u8> {
+pub fn encode_record(seed: u64, tree_id: u32, seq: u64, rflags: u8, key: &[u8], stored: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(key.len() + stored.len() + 24);
     body.extend_from_slice(&tree_id.to_le_bytes());
     body.extend_from_slice(&seq.to_le_bytes());
@@ -246,7 +252,7 @@ pub fn encode_record(tree_id: u32, seq: u64, rflags: u8, key: &[u8], stored: &[u
     body.extend_from_slice(key);
     put_uvar(&mut body, stored.len() as u64);
     body.extend_from_slice(stored);
-    let crc = crc32c(&body);
+    let crc = crc32c_seeded(seed, &body);
     body.extend_from_slice(&crc.to_le_bytes());
     let mut out = Vec::with_capacity(body.len() + 10);
     put_uvar(&mut out, body.len() as u64);
@@ -257,14 +263,14 @@ pub fn encode_record(tree_id: u32, seq: u64, rflags: u8, key: &[u8], stored: &[u
 /// Encrypted framing (`14-security.md` §5.3): the counter is in the clear
 /// immediately after `record_len`, so one record decrypts without reading any
 /// other — which is exactly what a point read does.
-pub fn encode_record_encrypted(tree_id: u32, nonce_counter: u64, seq: u64, rflags: u8, ciphertext_with_tag: &[u8]) -> Vec<u8> {
+pub fn encode_record_encrypted(seed: u64, tree_id: u32, nonce_counter: u64, seq: u64, rflags: u8, ciphertext_with_tag: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(ciphertext_with_tag.len() + 32);
     body.extend_from_slice(&nonce_counter.to_le_bytes());
     body.extend_from_slice(&tree_id.to_le_bytes());
     body.extend_from_slice(&seq.to_le_bytes());
     body.push(rflags);
     body.extend_from_slice(ciphertext_with_tag);
-    let crc = crc32c(&body[8..]);
+    let crc = crc32c_seeded(seed, &body[8..]);
     body.extend_from_slice(&crc.to_le_bytes());
     let mut out = Vec::new();
     put_uvar(&mut out, body.len() as u64);
@@ -274,20 +280,20 @@ pub fn encode_record_encrypted(tree_id: u32, nonce_counter: u64, seq: u64, rflag
 
 /// Rewrites an **unencrypted** record's `seq` in place and its CRC with it
 /// (§6.8 `move_step`: stored value and `rflags` unchanged, same length).
-pub fn reseq_record(rec: &mut [u8], seq: u64) -> Result<()> {
+pub fn reseq_record(seed: u64, rec: &mut [u8], seq: u64) -> Result<()> {
     let (len, n) = get_uvar(rec)?;
     let end = n + len as usize;
     if end > rec.len() || len < 17 {
         return corrupt("value-log record too short to reseq");
     }
     rec[n + 4..n + 12].copy_from_slice(&seq.to_le_bytes());
-    let crc = crc32c(&rec[n..end - 4]);
+    let crc = crc32c_seeded(seed, &rec[n..end - 4]);
     rec[end - 4..end].copy_from_slice(&crc.to_le_bytes());
     Ok(())
 }
 
 /// Decodes the record at the start of `b`. `encrypted` selects the framing.
-pub fn decode_record(b: &[u8], encrypted: bool) -> Result<VlogRecord> {
+pub fn decode_record(seed: u64, b: &[u8], encrypted: bool) -> Result<VlogRecord> {
     let (len, n) = get_uvar(b)?;
     let len = len as usize;
     if len > b.len() - n {
@@ -307,7 +313,7 @@ pub fn decode_record(b: &[u8], encrypted: bool) -> Result<VlogRecord> {
     };
     let crc_at = rest.len() - 4;
     let stored = u32le(rest, crc_at);
-    if crc32c(&rest[..crc_at]) != stored {
+    if crc32c_seeded(seed, &rest[..crc_at]) != stored {
         return corrupt("value-log record CRC mismatch");
     }
     let payload = &rest[..crc_at];

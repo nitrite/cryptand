@@ -145,7 +145,7 @@ impl EngineRepair for Engine {
                     Ok(b) => b,
                     Err(_) => break,
                 };
-                match vlog::decode_record(&raw, head.encrypted) {
+                match vlog::decode_record(head.crc_seed, &raw, head.encrypted) {
                     Ok(rec) => {
                         off += rec.total_len as u64;
                         records += 1;

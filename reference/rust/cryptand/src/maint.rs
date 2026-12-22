@@ -116,7 +116,7 @@ impl Engine {
         let at = stats.start_page * self.pager.page_size as u64 + p.offset as u64;
         let raw = self.pager.read_at(at, p.len as usize)?;
         let encrypted = self.vlog_encrypted(p.segment_id)?;
-        let rec = vlog::decode_record(&raw, encrypted)?;
+        let rec = vlog::decode_record(self.vlog_seed_of(p.segment_id)?, &raw, encrypted)?;
         let (key, stored) = if encrypted {
             let Some(ring) = self.keys.as_ref() else { return Err(crate::error::Error::CannotUnlock) };
             ring.decrypt_vlog(p.segment_id, p.offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), &raw)?
