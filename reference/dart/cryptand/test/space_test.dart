@@ -260,7 +260,8 @@ void main() {
       }
       await e.commit();
     }
-    expect(e.store.pageCount, pages, reason: 'freed space was not reused');
+    expect(e.store.pageCount, lessThanOrEqualTo(pages),
+        reason: 'freed space was not reused');
     for (var i = 0; i < 400; i += 37) {
       expect(e.get(16, CNitriteId(i)), Uint8List(5000)..fillRange(0, 5000, 59));
     }
@@ -688,5 +689,38 @@ void main() {
     final r = e.verifyStructure();
     expect(r.isSound, isTrue);
     expect(r.of(FindingClass.warning).map((f) => f.invariant), ['11.11']);
+  });
+
+  test('F-261: a free reclaimable tail is cut after a commit (01 §6)',
+      () async {
+    final path =
+        '${Directory.systemTemp.createTempSync('cryptand-f261-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(
+            engine: Engine(valueCodec: 0, pageSize: 4096)
+              ..setProfile(Profile.mobile)),
+        path);
+    final e = (await DatabaseFile.open(path)).engine;
+    for (var i = 0; i < 2000; i++) {
+      await e.put(16, CNitriteId(i), Uint8List(5000));
+    }
+    await e.commit();
+    final big = File(path).lengthSync();
+    for (var i = 0; i < 2000; i++) {
+      await e.remove(16, CNitriteId(i));
+    }
+    await e.commit();
+    await e.collect();
+    for (var i = 0; i < 6; i++) {
+      await e.put(16, CNitriteId(1), Uint8List(10));
+      await e.commit();
+    }
+    expect(File(path).lengthSync(), lessThan(big ~/ 4));
+    expect(File(path).lengthSync(), e.store.pageCount * e.store.pageSize);
+    expect(e.verifyStructure().isSound, isTrue);
+    await e.close();
+    final r = (await DatabaseFile.open(path)).engine;
+    expect(r.get(16, CNitriteId(1)), Uint8List(10));
+    await r.close();
   });
 }

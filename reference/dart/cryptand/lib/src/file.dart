@@ -133,6 +133,8 @@ abstract final class DatabaseFile {
     if (durable) store.sync();
     fileWrite(raf, sb.commitId.isOdd ? 0 : store.pageSize, image);
     if (durable) store.sync();
+    // 01 §6 (F-261): the filesystem sees the cut once the superblock is out.
+    if (raf.lengthSync() > want) raf.truncateSync(want);
     // The nonce floor rewrites both slots from this, so it must be the latest.
     e.superblock = sb;
   }
@@ -226,6 +228,8 @@ abstract final class DatabaseFile {
             row(x.commitId, x.startPage, x.pages),
           for (final h in store.held.entries) row(h.value.$1, h.key, h.value.$2),
         ]..sort((a, b) => compareKeys(a.$1, b.$1));
+    // 01 §6 (F-261): the free reclaimable tail goes before tree 1 records it.
+    store.cutFreeTail();
     // F-163 (Rust F-080): tree 1 goes into an extent taken off the list
     // before the snapshot; fresh end-of-file pages grew the file each save.
     final need = free.pagesNeeded(rows());

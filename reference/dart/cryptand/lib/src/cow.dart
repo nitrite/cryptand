@@ -487,6 +487,26 @@ final class PageStore {
     _pageCount = top;
   }
 
+  /// 01 §6 tail truncation (CFF 2.0, F-261): while the extent ending at
+  /// `page_count` is free and reclaimable, lower `page_count` past it.
+  void cutFreeTail() {
+    while (true) {
+      (int, int)? tail;
+      for (final e in _free.entries) {
+        if (e.key.$2 + e.value == _pageCount &&
+            e.key.$1 <= minRetainedCommit &&
+            e.key.$1 < commitId - 1) {
+          tail = e.key;
+          break;
+        }
+      }
+      if (tail == null) return;
+      _free.remove(tail);
+      _pageCount = tail.$2;
+      if (file == null) _pages.length = _pageCount;
+    }
+  }
+
   void truncateFile() => file?.truncateSync(_pageCount * pageSize);
 
   /// F-163 (F-080's Rust `take_for_free_tree`): the lowest reclaimable
