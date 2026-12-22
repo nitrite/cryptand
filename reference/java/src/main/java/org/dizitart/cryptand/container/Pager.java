@@ -517,16 +517,7 @@ public final class Pager {
                 return low;
             }
         }
-        int best = -1;
-        for (int i = 0; i < free.size(); i++) {
-            FreeExtent e = free.get(i);
-            if (e.commitId() > minRetainedCommit || e.pages() < pages) {
-                continue;
-            }
-            if (best < 0 || e.pages() < free.get(best).pages()) {
-                best = i;
-            }
-        }
+        int best = bestFit(free, pages, minRetainedCommit);
         if (best >= 0) {
             FreeExtent e = free.remove(best);
             if (e.pages() > pages) {
@@ -537,6 +528,37 @@ public final class Pager {
         long start = pageCount;
         pageCount += pages;
         return start;
+    }
+
+    /**
+     * 01 §6 (normative in CFF 2.0): the smallest reclaimable extent that fits;
+     * ties go to the first in tree-1 key order, lowest commit_id then lowest
+     * start_page. {@code -1} when none fits.
+     */
+    static int bestFit(List<FreeExtent> free, int pages, long minRetainedCommit) {
+        int best = -1;
+        for (int i = 0; i < free.size(); i++) {
+            FreeExtent e = free.get(i);
+            if (e.commitId() > minRetainedCommit || e.pages() < pages) {
+                continue;
+            }
+            if (best < 0) {
+                best = i;
+                continue;
+            }
+            FreeExtent b = free.get(best);
+            int c = Integer.compare(e.pages(), b.pages());
+            if (c == 0) {
+                c = Long.compare(e.commitId(), b.commitId());
+            }
+            if (c == 0) {
+                c = Long.compare(e.startPage(), b.startPage());
+            }
+            if (c < 0) {
+                best = i;
+            }
+        }
+        return best;
     }
 
     /**

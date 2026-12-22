@@ -323,6 +323,17 @@ public final class Superblock {
      * does not make the slot invalid and hand the open to the older one (F-129).
      */
     public static Superblock decodeSlot(byte[] slot) {
+        Superblock sb = parse(slot);
+        sb.check();
+        return sb;
+    }
+
+    /** A field-for-field copy, unchecked: a writer's in-memory state may be mid-change (encrypt()). */
+    public Superblock copy() {
+        return parse(encode());
+    }
+
+    private static Superblock parse(byte[] slot) {
         if (slot.length < BYTES) {
             throw new LimitException("superblock slot is " + slot.length + " bytes, need " + BYTES);
         }
@@ -403,8 +414,6 @@ public final class Superblock {
             sb.rootNonces[i] = v;
         }
         sb.keyslots = Arrays.copyOfRange(slot, 3512, 3512 + 576);
-
-        sb.check();
         return sb;
     }
 

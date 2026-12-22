@@ -373,7 +373,7 @@ public final class Engine implements AutoCloseable {
         this.nextSeq = new AtomicLong(sb.nextSeq);
         this.visibleSeq = sb.visibleSeq;
         this.diskVisible = sb.visibleSeq;
-        this.lastWritten = Superblock.decode(sb.encode());
+        this.lastWritten = sb.copy();
         // A reopened database has already published everything up to
         // `visible_seq`. Starting the contiguous-prefix tracker at zero would
         // make the first commit of the new session publish `visible_seq = 0`
@@ -724,7 +724,9 @@ public final class Engine implements AutoCloseable {
             // F-268: a raise can come while a commit has already put new roots
             // into `sb`. It republishes the last published superblock, never
             // that half-built one, under the next id with the raised nonce.
-            Superblock r = Superblock.decode(lastWritten.encode());
+            // Outside a publish, sb is whole (encrypt() sets its cipher fields
+            // and then raises): use it as it stands.
+            Superblock r = (building ? lastWritten : sb).copy();
             r.nextNonce = floor;
             r.commitId = sb.commitId + 1;
             // 01 §1: never the slot holding S; 14 §4.1: a raise is synced in every mode.
@@ -752,6 +754,9 @@ public final class Engine implements AutoCloseable {
 
     /** The last superblock written to a slot: what a nonce raise republishes. */
     private Superblock lastWritten;
+
+    /** A publish has started putting new roots into sb and not yet written it. */
+    private boolean building;
 
     /** The superblock image, MAC'd when the file is encrypted and plain when it is not. */
     private byte[] sealSuperblock() {
@@ -1666,6 +1671,15 @@ public final class Engine implements AutoCloseable {
     }
 
     private void publishSuperblock0(long visible, boolean allowRegression) {
+        building = true;
+        try {
+            publishSuperblock1(visible, allowRegression);
+        } finally {
+            building = false;
+        }
+    }
+
+    private void publishSuperblock1(long visible, boolean allowRegression) {
         long published = allowRegression ? visible : Math.max(visibleSeq, visible);
         for (Runnable hook : commitHooks) {
             hook.run();
@@ -1781,7 +1795,7 @@ public final class Engine implements AutoCloseable {
                 pager.sync();
             }
             slotPageCounts[slot] = sb.pageCount;
-            this.lastWritten = Superblock.decode(sb.encode());
+            this.lastWritten = sb.copy();
         } catch (RuntimeException x) {
             sb.commitId = durableCommit;
             sb.minRetainedCommit = durableMinRetained;
@@ -6252,6 +6266,10 @@ public final class Engine implements AutoCloseable {
                     flushShards(target);
                     publishSynced(target); // 01 §2.2: a clean close is synced
                     cutTail(); // 01 §6: other free extents at the tail
+                    // 10 §10 step 4 (bd033b0): release the tail the other slot still names.
+                    if (slotPageCounts[1 - sSlot] > slotPageCounts[sSlot]) {
+                        publishSynced(target);
+                    }
                     pager.truncateFile(); // the file follows page_count (01 §6 SHOULD)
                 } finally {
                     structure.unlock();

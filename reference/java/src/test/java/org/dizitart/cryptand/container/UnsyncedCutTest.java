@@ -592,4 +592,36 @@ class UnsyncedCutTest {
             }
         }
     }
+
+    /** 10 §10 step 4 (bd033b0): after a clean close, neither slot names a tail the file no longer has. */
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS})
+    void aCleanCloseLeavesBothSlotsAtTheTruncatedLength(int durability, @TempDir Path dir) throws Exception {
+        Path p = dir.resolve("close-" + durability + ".cff");
+        try (Engine e = Engine.create(p, options(durability, false, true))) {
+            java.util.Random rnd = new java.util.Random(3);
+            for (int b = 0; b < 40; b++) {
+                Engine.Batch batch = e.batch();
+                for (int i = 0; i < 20; i++) {
+                    byte[] v = new byte[2000];
+                    rnd.nextBytes(v);
+                    batch.put(TREE, k(b * 20 + i), v);
+                }
+                batch.commit();
+            }
+            e.commitNow(true);
+            Engine.Batch del = e.batch();
+            for (int i = 0; i < 800; i++) {
+                del.remove(TREE, k(i));
+            }
+            del.commit();
+            e.compact();
+        }
+        byte[] raw = java.nio.file.Files.readAllBytes(p);
+        Superblock a = Superblock.decode(Arrays.copyOfRange(raw, 0, Superblock.BYTES));
+        int ps = a.pageSize();
+        Superblock b = Superblock.decode(Arrays.copyOfRange(raw, ps, ps + Superblock.BYTES));
+        assertEquals(a.pageCount, b.pageCount, "the slots disagree on page_count after a clean close");
+        assertEquals(a.pageCount * (long) ps, raw.length, "the file is not truncated to page_count");
+    }
 }
