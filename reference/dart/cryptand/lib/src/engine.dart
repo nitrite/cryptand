@@ -477,6 +477,11 @@ final class Engine {
   /// The greatest commit_id either slot held at open (10 §2 F's jump base).
   int slotCeiling = 0;
 
+  /// 10 §10 step 4: after the final synced superblock, if the other slot names
+  /// more pages, the same superblock with the next commit_id goes there too
+  /// and the file is cut to page_count. Set by `DatabaseFile`.
+  void Function()? releaseTail;
+
   /// 10 §2 F: this session has not yet published its first unsynced
   /// superblock, before which a synced one jumps commit_id by 2^32.
   bool needJump = true;
@@ -1588,7 +1593,13 @@ final class Engine {
       // maintain(), no credit; one last commit puts both into tree 7.
       vlog.sealOpen();
       if (flushMemtable) _flushS();
-      if (flushMemtable && publisher != null) _maintCommit();
+      if (flushMemtable && publisher != null) {
+        // 10 §10 step 4 (bd033b0): the final superblock, synced; if the
+        // other slot names more pages, one more synced superblock to it,
+        // and the file is cut to page_count. No batch, step D or credit.
+        _shrinkCommit();
+        releaseTail?.call();
+      }
     } finally {
       // The handle, and with it the writer lock, goes even when the last
       // commit fails, as Rust's drop releases it.

@@ -485,7 +485,8 @@ abstract final class DatabaseFile {
       ..slotCeiling = sb.commitId
       ..writtenAtSync = bytesWrittenTo(raf)
       ..store.syncedCommit = sb.commitId
-      ..publisher = (_) => _publishInPlace(db);
+      ..publisher = ((_) => _publishInPlace(db))
+      ..releaseTail = () => _releaseTail(raf, e);
     _attachWriter(e, path);
     return db;
   }
@@ -955,6 +956,7 @@ abstract final class DatabaseFile {
           ..multiproc = mp
           ..currentFloor = () => _readSuperblock(raf).minRetainedCommit;
       } else if (!readOnly) {
+        db.engine.releaseTail = () => _releaseTail(raf, db.engine);
         _attachWriter(db.engine, path);
       }
       return db
@@ -1414,6 +1416,30 @@ abstract final class DatabaseFile {
   /// Both slots, because the floor is the one field a crash must never see go
   /// backwards, and a slot that still holds the old value is a slot §2.1 step
   /// 3 could pick.
+  static void _releaseTail(RandomAccessFile raf, Engine e) {
+    final (_, a, b) = _readSlots(raf);
+    final sb = e.superblock!;
+    if (((e.syncedSlot == 0 ? b : a)?.pageCount ?? 0) <= sb.pageCount) return;
+    final id = e.commitId + 1;
+    final image = sb.encode();
+    ByteData.view(image.buffer, image.offsetInBytes, image.length)
+        .setUint64(Sb.commitId, id, Endian.little);
+    sealSuperblock(image, e.keys);
+    final slot = 1 - e.syncedSlot;
+    final k = writeKind;
+    writeKind = 'superblock';
+    try {
+      fileWrite(raf, slot * sb.pageSize, image);
+    } finally {
+      writeKind = k;
+    }
+    fileSync(raf);
+    e
+      ..commitId = id
+      ..syncedSlot = slot;
+    raf.truncateSync(sb.pageCount * sb.pageSize); // 01 §6
+  }
+
   /// 14 §4.1: the persisted `next_nonce` is the greatest of either valid slot.
   static int _persistedNonce(RandomAccessFile raf) {
     final (_, a, b) = _readSlots(raf);

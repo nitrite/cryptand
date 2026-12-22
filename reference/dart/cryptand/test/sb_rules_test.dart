@@ -29,6 +29,7 @@ void main() {
   vectorGraphCheck();
   syncedPageCountRules();
   reopenSlotCheck();
+  cleanCloseTail();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -448,5 +449,29 @@ void reopenSlotCheck() {
     expect(c.vectorIndexes.single.region.readVector(3), [3.0, 0.0],
         reason: 'slot 3 was overwritten');
     await db.engine.close();
+  });
+}
+
+void cleanCloseTail() {
+  test('10 §10 step 4: a clean close releases the tail the other slot names',
+      () async {
+    final (path, e) = await _fresh(64 << 20);
+    for (var i = 0; i < 300; i++) {
+      await e.put(16, CNitriteId(i), Uint8List(3000));
+    }
+    await e.commit(durability: Durability.sync);
+    for (var i = 0; i < 300; i++) {
+      await e.remove(16, CNitriteId(i));
+    }
+    await e.compact();
+    await e.commit(durability: Durability.sync); // frees, not yet cuttable
+    await e.close(); // the final commit cuts; the other slot names more
+    final b = File(path).readAsBytesSync();
+    final pages = [0, 4096].map((o) =>
+        Superblock.tryDecode(Uint8List.sublistView(b, o, o + 4096))!.pageCount);
+    final big = pages.reduce((x, y) => x > y ? x : y);
+    expect(b.length, big * 4096, reason: 'not cut to page_count');
+    expect(pages.toSet().length, 1, reason: 'the other slot still names $pages');
+    expect(b.length, lessThan(300 * 3000), reason: 'nothing was released');
   });
 }
