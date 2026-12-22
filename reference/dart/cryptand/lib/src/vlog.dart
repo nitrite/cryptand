@@ -294,6 +294,7 @@ final class VlogSegment {
       flags: PageFlags.extentHead,
       treeId: TreeId.noTree,
       extentPages: pageCount,
+      commitId: crcSeed, // 01 §3: the commit that wrote it (§2.2 checks it)
       payloadLen: 64,
     ).writeInto(page);
     store.writeClear(startPage, page);

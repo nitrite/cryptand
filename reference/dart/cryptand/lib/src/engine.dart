@@ -465,6 +465,31 @@ final class Engine {
   /// failure the chapter exists to prevent.
   Durability durabilityAchieved = Durability.none;
 
+  /// 01 §1 (CFF 2.0): S, the last synced superblock, and the slot (0 = A,
+  /// 1 = B) holding it. Every commit writes the other slot. Set by
+  /// `DatabaseFile` on a writable file.
+  int syncedSlot = 1;
+
+  /// S's page_count: 01 §6 never cuts the file below it.
+  int syncedPageCount = 0;
+
+  /// The greatest commit_id either slot held at open (10 §2 F's jump base).
+  int slotCeiling = 0;
+
+  /// 10 §2 F: this session has not yet published its first unsynced
+  /// superblock, before which a synced one jumps commit_id by 2^32.
+  bool needJump = true;
+
+  /// [bytesWrittenTo] the file when S was published (10 §7 `sync_window`).
+  int writtenAtSync = 0;
+
+  /// 10 §7: an os/none commit is upgraded to a synced superblock once this
+  /// many bytes (superblocks excluded) were written since S.
+  bool get _syncWindowDue {
+    final f = store.file;
+    return f != null && bytesWrittenTo(f) - writtenAtSync >= vlog.segmentBytes;
+  }
+
   /// M5 step 5: set by `DatabaseFile` on a writable file. [commit] calls it
   /// after the barriers to write the trees and the superblock (Rust
   /// `Engine::commit` step G). `null` in memory and read-only.
@@ -1403,6 +1428,16 @@ final class Engine {
   }
 
   int _commit(Durability durability) {
+    // 10 §2 F: before this session's first unsynced superblock, a synced one
+    // whose commit_id jumps past either slot's by 2^32, so no page a lost
+    // commit wrote can carry an id an unsynced superblock of this session
+    // would accept (01 §2.2). It carries no batch: visibleSeq is unchanged.
+    if (needJump &&
+        publisher != null &&
+        store.file != null &&
+        durability.code < Durability.sync.code) {
+      jumpPublish();
+    }
     // B/C: barrier over the open value-log segments' tails BEFORE anything
     // names them (§2.3 invariant 1).
     //
@@ -1425,7 +1460,12 @@ final class Engine {
       _flushS();
     }
 
-    // E: barrier over the segment and manifest writes.
+    // E: barrier over the segment and manifest writes. 10 §7 sync_window: an
+    // os/none commit past the window publishes a synced superblock (no
+    // step D forced: that decision is above).
+    if (durability.code < Durability.sync.code && _syncWindowDue) {
+      durability = Durability.sync;
+    }
     _barrier(durability);
 
     // F/G: publish. Everything at or below `sequenced` is now durable.
@@ -1467,6 +1507,29 @@ final class Engine {
       afterCommit?.call();
     }
     return id;
+  }
+
+  /// 10 §2 F: a synced superblock, commit_id past either slot's by 2^32,
+  /// carrying no batch.
+  void jumpPublish() {
+    final saved = commitId;
+    vlog.flushTails();
+    _barrier(Durability.sync);
+    try {
+      _refreshReaderPin();
+      commitId = (slotCeiling > commitId ? slotCeiling : commitId) + (1 << 32);
+      _refreshRetention(publishing: true);
+      publisher!.call(Durability.sync);
+    } catch (_) {
+      commitId = saved;
+      _refreshRetention();
+      rethrow;
+    } finally {
+      multiproc?.sidecar?.releaseClaims();
+    }
+    needJump = false;
+    store.published();
+    _refreshRetention();
   }
 
   /// §7: an implementation records what it actually performed.

@@ -46,9 +46,16 @@ FileHook? fileHook;
 final Map<String, int> writeTally = {};
 String writeKind = 'cow';
 
+/// 10 §7 `sync_window`: bytes written to each file, superblocks excluded.
+final Expando<int> _written = Expando();
+int bytesWrittenTo(RandomAccessFile f) => _written[f] ?? 0;
+
 void fileWrite(RandomAccessFile f, int pos, List<int> bytes) {
   fileHook?.beforeWrite(f, pos, bytes);
   writeTally[writeKind] = (writeTally[writeKind] ?? 0) + bytes.length;
+  if (writeKind != 'superblock') {
+    _written[f] = bytesWrittenTo(f) + bytes.length;
+  }
   f
     ..setPositionSync(pos)
     ..writeFromSync(bytes);
@@ -191,6 +198,13 @@ final class PageStore {
   /// The commit a `free()` is attributed to. Starts at 1 for the same reason
   /// [Engine.commitId] does: commit 0 is the empty database nothing wrote.
   int commitId = 1;
+
+  /// 01 §6 (CFF 2.0): S, the last synced superblock's commit_id. Nothing S
+  /// references — an extent tagged at or above it — is reused until a later
+  /// synced superblock, so a power cut can always fall back to S. In sync
+  /// mode it equals the published id, which the `commitId - 1` guard already
+  /// covers. Unbounded in memory, where nothing survives a cut.
+  int syncedCommit = 1 << 62;
 
   /// §5.2's page cipher. `null` on an unencrypted database.
   PageCrypto? crypto;
@@ -422,7 +436,11 @@ final class PageStore {
       // prefix and the first one past it ends the search. `continue` walked
       // every unreclaimable extent on each allocation: quadratic in a
       // session's frees (4000 vector puts with early write-backs, 206 s).
-      if (e.key.$1 > minRetainedCommit || e.key.$1 >= commitId - 1) break;
+      if (e.key.$1 > minRetainedCommit ||
+          e.key.$1 >= commitId - 1 ||
+          e.key.$1 >= syncedCommit) {
+        break;
+      }
       if (e.value >= pages && e.value < bestPages) {
         bestKey = e.key;
         bestPages = e.value;
@@ -455,7 +473,11 @@ final class PageStore {
   int? allocBelow(int pages, int limit) {
     (int, int)? best;
     for (final e in _free.entries) {
-      if (e.key.$1 > minRetainedCommit || e.key.$1 >= commitId - 1) continue;
+      if (e.key.$1 > minRetainedCommit ||
+          e.key.$1 >= commitId - 1 ||
+          e.key.$1 >= syncedCommit) {
+        continue;
+      }
       if (e.value >= pages &&
           e.key.$2 < limit &&
           (best == null || e.key.$2 < best.$2)) {
@@ -488,6 +510,14 @@ final class PageStore {
 
   /// 01 §6 tail truncation (CFF 2.0, F-261): while the extent ending at
   /// `page_count` is free and reclaimable, lower `page_count` past it.
+  /// Whether [page] lies in a free extent (01 §2.2's "free in S's tree 1").
+  bool isFreePage(int page) {
+    final start = _free.byStart.lastKeyBefore(page + 1);
+    if (start == null) return false;
+    final k = _free.byStart[start]!;
+    return page < start + _free[k]!;
+  }
+
   void cutFreeTail() {
     while (true) {
       // F-199: the extent ending at page_count is the one with the highest
@@ -497,7 +527,8 @@ final class PageStore {
       final k = _free.byStart[last]!;
       if (k.$2 + _free[k]! != _pageCount ||
           k.$1 > minRetainedCommit ||
-          k.$1 >= commitId - 1) {
+          k.$1 >= commitId - 1 ||
+          k.$1 >= syncedCommit) {
         return;
       }
       _free.remove(k);
@@ -514,7 +545,11 @@ final class PageStore {
   (int, int, int)? takeForFreeTree(int pages) {
     (int, int)? best;
     for (final e in _free.entries) {
-      if (e.key.$1 > minRetainedCommit || e.key.$1 >= commitId - 1) continue;
+      if (e.key.$1 > minRetainedCommit ||
+          e.key.$1 >= commitId - 1 ||
+          e.key.$1 >= syncedCommit) {
+        continue;
+      }
       if (e.value > pages && (best == null || e.key.$2 < best.$2)) {
         best = e.key;
       }
@@ -600,7 +635,8 @@ final class PageStore {
   /// allocation grew the file, and tree 1 (rebuilt at the end of the file
   /// each commit) grew with the list.
   void coalesceReclaimable() {
-    bool ok((int, int) k) => k.$1 <= minRetainedCommit && k.$1 < commitId - 1;
+    bool ok((int, int) k) =>
+        k.$1 <= minRetainedCommit && k.$1 < commitId - 1 && k.$1 < syncedCommit;
     final runs = [
       for (final e in _free.entries)
         if (ok(e.key)) (e.key.$2, e.key.$2 + e.value, e.key.$1)
@@ -1473,6 +1509,26 @@ final class CowTree {
   /// against the free tree and report leaks (neither reachable nor free) and
   /// double-allocations". A verifier cannot do that without asking each tree
   /// which pages it holds, and there was no way to ask.
+  /// 01 §2.2: the pages reachable from the root, descending only into pages
+  /// [descend] accepts (the "new" ones); each is loaded, so checked.
+  Iterable<int> pagesWhere(bool Function(int) descend) sync* {
+    _published();
+    if (root == 0 || !descend(root)) return;
+    final todo = [_rootLink];
+    final seen = <int>{};
+    while (todo.isNotEmpty) {
+      final link = todo.removeLast();
+      _visit(seen, link.$1); // a cycle is corruption
+      yield link.$1;
+      final n = _load(link);
+      if (n.isLeaf) continue;
+      for (var i = 0; i < n.count; i++) {
+        final c = _Node.link(n.payloads[i]);
+        if (descend(c.$1)) todo.add(c);
+      }
+    }
+  }
+
   Iterable<int> reachablePages() sync* {
     _published();
     if (root == 0) return;

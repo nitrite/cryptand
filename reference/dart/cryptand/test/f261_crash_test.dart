@@ -38,11 +38,12 @@ void main() {
     }
     expect(len, lessThan(prev), reason: 'no commit cut the tail');
     final torn = e.commitId; // the cutting commit: tear its slot
+    final tornSlot1 = e.syncedSlot;
     final crash = '$path.crash'; // the file as a power loss leaves it
     File(path).copySync(crash);
     await e.close();
     final raf = File(crash).openSync(mode: FileMode.append);
-    raf.setPositionSync(torn.isOdd ? 0 : 4096);
+    raf.setPositionSync(tornSlot1 * 4096);
     raf.writeFromSync(Uint8List(64)..fillRange(0, 64, 0xEE));
     raf.closeSync();
     e = (await DatabaseFile.open(crash)).engine;
@@ -92,24 +93,27 @@ void main() {
     await e.collect();
     var len = File(path).lengthSync();
     var prev = len;
-    for (var n = 0; n < 12 && len >= prev; n++) {
+    var prevS = 0;
+    for (var n = 0; n < 60 && len >= prev; n++) {
       prev = len;
+      prevS = e.store.syncedCommit;
       await e.put(16, CNitriteId(5000 + n), Uint8List(10));
       // `os` never truncates; only a synced commit may cut (10 §7).
       await e.commit(durability: n % 3 == 2 ? Durability.sync : Durability.os);
       len = File(path).lengthSync();
     }
     expect(len, lessThan(prev), reason: 'no commit cut the tail');
-    final torn = e.commitId; // the cutting commit: tear its slot
+    final tornSlot = e.syncedSlot; // the cutting commit's slot: tear it
     final crash = '$path.crash'; // the file as a power loss leaves it
     File(path).copySync(crash);
     await e.close();
     final raf = File(crash).openSync(mode: FileMode.append);
-    raf.setPositionSync(torn.isOdd ? 0 : 4096);
+    raf.setPositionSync(tornSlot * 4096);
     raf.writeFromSync(Uint8List(64)..fillRange(0, 64, 0xEE));
     raf.closeSync();
     e = (await DatabaseFile.open(crash)).engine;
-    expect(e.commitId, torn - 1, reason: 'the previous superblock');
+    // CFF 2.0: the other slot holds S, the previous synced superblock.
+    expect(e.commitId, prevS, reason: 'the previous synced superblock');
     final v0 = e.verifyStructure();
     expect(v0.isSound, isTrue, reason: '$v0');
     for (var i = 0; i < 100; i++) {

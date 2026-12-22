@@ -42,6 +42,7 @@ import 'errors.dart';
 import 'profile.dart';
 import 'rtree.dart' show RTreeNode;
 import 'security.dart';
+import 'segment.dart' show ValueKind, parseInternalKey;
 import 'txn.dart';
 import 'value.dart';
 import 'vlog.dart';
@@ -132,14 +133,31 @@ abstract final class DatabaseFile {
     final prevPages = e.superblock?.pageCount ?? 0;
     final durable = e.durabilityAchieved == Durability.sync;
     if (durable) store.sync();
-    fileWrite(raf, sb.commitId.isOdd ? 0 : store.pageSize, image);
-    if (durable) store.sync();
+    // 01 §1 (CFF 2.0): the slot not holding S; unsynced commits overwrite it.
+    final slot = 1 - e.syncedSlot;
+    final k = writeKind;
+    writeKind = 'superblock';
+    try {
+      fileWrite(raf, slot * store.pageSize, image);
+    } finally {
+      writeKind = k;
+    }
+    if (durable) {
+      store.sync();
+      e
+        ..syncedSlot = slot
+        ..writtenAtSync = bytesWrittenTo(raf);
+      store.syncedCommit = sb.commitId;
+    }
     // 01 §6 (F-261): the filesystem sees the cut once a synced superblock
     // names it, and never below the other slot's page_count, so a torn
     // newest slot falls back to a superblock whose pages are all in the file.
-    final keep = (prevPages > store.pageCount ? prevPages : store.pageCount) *
-        store.pageSize;
+    // CFF 2.0: the other slot holds S, the last synced superblock.
+    final other = durable ? e.syncedPageCount : prevPages;
+    final keep =
+        (other > store.pageCount ? other : store.pageCount) * store.pageSize;
     if (durable && raf.lengthSync() > keep) raf.truncateSync(keep);
+    if (durable) e.syncedPageCount = sb.pageCount;
     // The nonce floor rewrites both slots from this, so it must be the latest.
     e.superblock = sb;
   }
@@ -441,7 +459,13 @@ abstract final class DatabaseFile {
               0,
               (floor) => _publishNonceFloor(raf, e.superblock!, ring, floor)));
     final db = Database(engine: e);
-    e.publisher = (_) => _publishInPlace(db);
+    // Both slots hold the first superblock, synced (01 §2.2: it MUST be).
+    e
+      ..syncedPageCount = sb.pageCount
+      ..slotCeiling = sb.commitId
+      ..writtenAtSync = bytesWrittenTo(raf)
+      ..store.syncedCommit = sb.commitId
+      ..publisher = (_) => _publishInPlace(db);
     _attachWriter(e, path);
     return db;
   }
@@ -865,7 +889,43 @@ abstract final class DatabaseFile {
       // 13 §8: a reader pins its superblock before it reads a page of it.
       Superblock? pinned;
       if (readOnly) (mp, pinned) = _attachReader(raf, path);
+      // 01 §2.1 step 3 (CFF 2.0): an unsynced newest superblock U is used only
+      // if it passes §2.2 against S; a reader joining a writer skips it.
+      var sSlot = 0;
+      Superblock? s;
+      var fellBack = false;
+      var ceiling = 0;
+      if (!readOnly) {
+        final (newest, a, b) = _readSlots(raf);
+        ceiling = [a?.commitId ?? 0, b?.commitId ?? 0].reduce(math.max);
+        final uSlot = newest.commitId == a?.commitId ? 0 : 1;
+        final other = uSlot == 0 ? b : a;
+        if (newest.durabilityAchieved >= Durability.sync.code) {
+          (s, sSlot) = (newest, uSlot);
+        } else {
+          final sValid = other != null &&
+              other.durabilityAchieved >= Durability.sync.code &&
+              other.commitId < newest.commitId;
+          if (_unsyncedHolds(raf, path, key, newest, sValid ? other : null)) {
+            (s, sSlot) = sValid ? (other, 1 - uSlot) : (newest, uSlot);
+          } else if (sValid) {
+            (s, sSlot, pinned, fellBack) = (other, 1 - uSlot, other, true);
+          } else {
+            throw const CorruptionException('01 §2.2: the unsynced superblock '
+                'fails its check and no synced superblock is left');
+          }
+        }
+      }
       final db = _openOn(raf, path, key, readOnly: readOnly, pinned: pinned);
+      if (s != null) {
+        final e = db.engine
+          ..syncedSlot = sSlot
+          ..syncedPageCount = s.pageCount
+          ..slotCeiling = ceiling
+          ..writtenAtSync = bytesWrittenTo(raf);
+        e.store.syncedCommit = s.commitId;
+        if (fellBack) e.jumpPublish(); // 10 §2 F: after a fall-back
+      }
       if (mp != null) {
         db.engine
           ..multiproc = mp
@@ -885,9 +945,97 @@ abstract final class DatabaseFile {
     }
   }
 
+  /// 01 §2.2: whether the unsynced superblock [u] holds against [s], the last
+  /// synced one (null: none valid, so every location reachable is checked).
+  /// Only what was written after S is read: pages at "new" locations (free in
+  /// S's tree 1 or at or past its page_count) must pass checksum/tag and carry
+  /// S < commit_id <= U; new value-log bytes must parse; a VLOG pointer into
+  /// them must resolve to its own key and seq. Dart writes no blobs.
+  static bool _unsyncedHolds(RandomAccessFile raf, String path, List<int>? key,
+      Superblock u, Superblock? s) {
+    try {
+      final ue = _openOn(raf, path, key, readOnly: true, pinned: u).engine;
+      final se = s == null
+          ? null
+          : _openOn(raf, path, key, readOnly: true, pinned: s).engine;
+      final lo = s?.commitId ?? 0;
+      bool isNew(int p) =>
+          se == null || p >= s!.pageCount || se.store.isFreePage(p);
+      bool pageOk(int p) {
+        final h = PageHeader.read(ue.store.readClear(p), pageId: p);
+        return h.commitId > lo && h.commitId <= u.commitId;
+      }
+
+      final trees = <CowTree>[
+        ue.manifest.tree,
+        ue.freelist,
+        ue.checkpoints.tree,
+        ue.changeFeed.tree,
+        ...ue.outerTrees.values,
+      ];
+      for (final t in trees) {
+        for (final p in t.pagesWhere(isNew)) {
+          if (!pageOk(p)) return false;
+        }
+      }
+      // Value-log bytes past S's watermark of a segment unsealed in S.
+      final from = <int, int>{}; // segment id -> first new offset
+      for (final seg in ue.vlog.segments.values) {
+        final raw = se == null ? null : _vlogWritten[se]?[seg.id];
+        var start = 0;
+        if (raw != null) {
+          final d = decodeValue(raw) as CDoc;
+          if ((d['sealed'] as CBool?)?.value ?? false) continue;
+          start = ((d['bytes']! as CInt).magnitude).lo;
+        } else if (!pageOk(seg.startPage)) {
+          return false;
+        }
+        from[seg.id] = start;
+        var off = VlogSegment.dataOffset + start;
+        while (off < VlogSegment.dataOffset + seg.bytes) {
+          off += seg.recordAt(off, crypto: ue.vlog.crypto).$1.len;
+        }
+      }
+      // New LSM segments: every page, and their pointers into new bytes.
+      for (final ref in ue.manifest.all) {
+        if (!isNew(ref.startPage)) continue;
+        for (var p = ref.startPage; p < ref.startPage + ref.pages; p++) {
+          if (!pageOk(p)) return false;
+        }
+        final c = ue.segment(ref).cursor()..seekFirst();
+        while (c.isValid) {
+          final rec = c.record();
+          if (rec.valueKind == ValueKind.vlog) {
+            final ptr = VlogPointer.decode(rec.value);
+            final f = from[ptr.segmentId];
+            if (f != null && ptr.offset >= VlogSegment.dataOffset + f) {
+              final k = parseInternalKey(c.key());
+              final r = ue.vlog.segments[ptr.segmentId]!
+                  .recordAt(ptr.offset, crypto: ue.vlog.crypto)
+                  .$2;
+              if (r.seq != k.seq ||
+                  r.treeId != k.treeId ||
+                  !_sameBytes(r.key, k.cke)) {
+                return false;
+              }
+            }
+          }
+          c.next();
+        }
+      }
+      return true;
+    } on CryptandException {
+      return false;
+    }
+  }
+
   /// `01-container.md` §2.1 steps 1-3: the valid slot with the greater
   /// `commit_id`.
-  static Superblock _readSuperblock(RandomAccessFile raf) {
+  static Superblock _readSuperblock(RandomAccessFile raf) => _readSlots(raf).$1;
+
+  /// [_readSuperblock], with both slots as decoded (null where invalid).
+  static (Superblock, Superblock?, Superblock?) _readSlots(
+      RandomAccessFile raf) {
     final fileLen = raf.lengthSync();
     final head = (1 << 16) + Sb.size;
     raf.setPositionSync(0);
@@ -922,9 +1070,12 @@ abstract final class DatabaseFile {
     if (fileLen < 2 * pageSize) {
       throw const CorruptionException('file is shorter than its two slots');
     }
-    return Superblock.open(
-      Uint8List.sublistView(bytes, 0, Sb.size),
-      Uint8List.sublistView(bytes, pageSize, pageSize + Sb.size),
+    final ra = Uint8List.sublistView(bytes, 0, Sb.size);
+    final rb = Uint8List.sublistView(bytes, pageSize, pageSize + Sb.size);
+    return (
+      Superblock.open(ra, rb),
+      Superblock.tryDecode(ra),
+      Superblock.tryDecode(rb)
     );
   }
 
