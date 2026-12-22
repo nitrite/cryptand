@@ -386,7 +386,7 @@ public final class Vlog {
         boolean enc = open.seg.encrypted != 0;
         // Clear records do not depend on the offset, so they are encoded (and
         // compressed) before the reservation.
-        byte[] clear = enc ? null : rec.encode(open.seg.codec);
+        byte[] clear = enc ? null : rec.encode(open.seg.codec, open.seg.crcSeed);
         int size = !enc ? clear.length : VlogSegment.encryptedRecordSize(cke, rec.value());
         long offset = open.tail.getAndAdd(size);
         long end = offset + size;
@@ -415,7 +415,7 @@ public final class Vlog {
         }
         byte[] record = !enc
                 ? clear
-                : VlogSegment.encodeEncrypted(rec, open.seg.segmentId, offset, cipher, cipher.allocateNonce());
+                : VlogSegment.encodeEncrypted(rec, open.seg.segmentId, offset, cipher, cipher.allocateNonce(), open.seg.crcSeed);
         if (record.length != size) {
             throw new IllegalStateException("value-log record sized " + size
                     + " but encoded to " + record.length);
@@ -499,6 +499,7 @@ public final class Vlog {
         s.encrypted = seals() ? 1 : 0;
         s.codec = seals() ? Superblock.Codec.NONE : valueCodec;
         s.nonceBase = seals() ? cipher.allocateNonce() : 0;
+        s.crcSeed = pager.writeCommitId(); // 04 §6.2: the last published commit_id plus 1
         s.startPage = start;
         s.pages = pages;
 
@@ -523,7 +524,7 @@ public final class Vlog {
         h.pageType = PageHeader.Type.VLOG_SEGMENT;
         h.flags = PageHeader.Flags.EXTENT_HEAD;
         h.extentPages = pages;
-        h.commitId = pager.commitId();
+        h.commitId = pager.writeCommitId();
         byte[] payload = seg.encodeHeadPayload();
         h.payloadLen = payload.length;
         byte[] page = new byte[pager.pageSize()];
@@ -850,7 +851,7 @@ public final class Vlog {
         // F-127: a strict file has no plaintext segment, whatever byte 39 says.
         boolean enc = seg.encrypted != 0 || pager.strict();
         if (enc && cipher != null && readOnlyCiphers.isEmpty()) {
-            return VlogSegment.decodeEncryptedRecord(buf, 0, buf.length, seg.segmentId, offset, cipher);
+            return VlogSegment.decodeEncryptedRecord(buf, 0, buf.length, seg.segmentId, offset, cipher, seg.crcSeed);
         }
         if (enc) {
             List<FileCipher> rings = new ArrayList<>();
@@ -868,7 +869,7 @@ public final class Vlog {
             org.dizitart.cryptand.TamperingException first = null;
             for (FileCipher c : rings) {
                 try {
-                    return VlogSegment.decodeEncryptedRecord(buf, 0, buf.length, seg.segmentId, offset, c);
+                    return VlogSegment.decodeEncryptedRecord(buf, 0, buf.length, seg.segmentId, offset, c, seg.crcSeed);
                 } catch (org.dizitart.cryptand.TamperingException x) {
                     first = first == null ? x : first;
                 }
@@ -881,14 +882,14 @@ public final class Vlog {
             // record whose CRC fails is tried as encrypted, whose tag is the
             // authority. Drop the fallback once Dart writes the byte (M5).
             try {
-                return VlogSegment.decodeRecord(buf, 0, buf.length, seg.codec);
+                return VlogSegment.decodeRecord(buf, 0, buf.length, seg.codec, seg.crcSeed);
             } catch (RuntimeException clearFailed) {
-                return VlogSegment.decodeEncryptedRecord(buf, 0, buf.length, seg.segmentId, offset, cipher);
+                return VlogSegment.decodeEncryptedRecord(buf, 0, buf.length, seg.segmentId, offset, cipher, seg.crcSeed);
             }
         }
         return keysOnly
-                ? VlogSegment.decodeRecordKeyOnly(buf, 0, buf.length)
-                : VlogSegment.decodeRecord(buf, 0, buf.length, seg.codec);
+                ? VlogSegment.decodeRecordKeyOnly(buf, 0, buf.length, seg.crcSeed)
+                : VlogSegment.decodeRecord(buf, 0, buf.length, seg.codec, seg.crcSeed);
     }
 
     synchronized boolean isOpen(long id) {

@@ -190,6 +190,14 @@ public final class PageFile implements AutoCloseable {
         if (achievedDurability < Superblock.Durability.SYNC) {
             return;
         }
+        forceSync();
+    }
+
+    /**
+     * 01 §1 (CFF 2.0): a synced superblock under {@code none}/{@code os} (the
+     * first, the sync window's, the commit_id jump) flushes whatever the mode.
+     */
+    public void forceSync() {
         try {
             Hook h = hook;
             if (h != null) {

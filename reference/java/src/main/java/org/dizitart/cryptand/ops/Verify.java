@@ -188,6 +188,68 @@ public final class Verify {
         this.pager = engine.pager();
     }
 
+    /** 01 §2.2: set when checking an unsynced superblock against {@code S}; -1 otherwise. */
+    private long sCommit = -1;
+    private long sPageCount;
+    private List<long[]> sFree = List.of();
+
+    /**
+     * 01 §2.2's check of an unsynced newest superblock {@code U} (the engine's)
+     * against the last synced one {@code S}: everything §9 checks, plus the
+     * commit id of every new page and the seq of every VLOG pointer.
+     * ponytail: walks the whole database, not only what is new since S; bound
+     * it by sync_window if open after a power cut is ever too slow.
+     */
+    public static boolean unsyncedClean(Engine engine, long sCommit, long sPageCount, List<long[]> sFree) {
+        Verify v = new Verify(engine);
+        v.sCommit = sCommit;
+        v.sPageCount = sPageCount;
+        v.sFree = sFree;
+        Report r;
+        try {
+            r = v.go();
+            v.checkNewPages();
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return r.clean() && v.findings.stream().allMatch(f -> f.kind() == Kind.WARNING);
+    }
+
+    private boolean isNew(long p) {
+        if (p >= sPageCount) {
+            return true;
+        }
+        for (long[] e : sFree) {
+            if (p >= e[0] && p < e[0] + e[1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void checkNewPages() {
+        long uCommit = engine.superblock().commitId;
+        for (Run r : owned) {
+            if (r.what == null || r.what.startsWith("superblock") || r.what.equals("blob")) {
+                continue; // a blob's pointer crc32c covers it (rule 3)
+            }
+            // A value-log segment and a vector region carry one header, on their first page.
+            boolean headOnly = r.what.contains("value-log segment") || r.what.startsWith("vector region");
+            long end = headOnly ? r.start + 1 : r.end;
+            for (long p = r.start; p < end; p++) {
+                if (!isNew(p)) {
+                    continue;
+                }
+                long c = PageHeader.parse(pager.readRaw(p), 0).commitId; // the walk above checked contents
+                if (Long.compareUnsigned(c, sCommit) <= 0 || Long.compareUnsigned(c, uCommit) > 0) {
+                    findings.add(new Finding(Kind.CORRUPTION, "new page " + p + " of " + r.what
+                            + " carries commit_id " + Long.toUnsignedString(c) + ", outside ("
+                            + sCommit + ", " + uCommit + "] (01 §2.2)"));
+                }
+            }
+        }
+    }
+
     /**
      * Runs the pass against a consistent view.
      *
@@ -475,6 +537,10 @@ public final class Verify {
                     // A dead cell may point into a collected segment whose
                     // extent has since been reused (F-037 keeps it readable
                     // for old snapshots); no reader resolves it.
+                    if (sCommit >= 0 && rec.seq() != Ikey.seqOf(cell.key()) && !isDead(cell)) {
+                        findings.add(new Finding(Kind.CORRUPTION, "a VLOG pointer in segment "
+                                + m.segmentId + " resolves to a record with a different seq (01 §2.2)"));
+                    }
                     if (BtreePage.memcmp(rec.key(), cke) != 0 && !isDead(cell)) {
                         findings.add(new Finding(Kind.CORRUPTION, "a VLOG pointer in segment "
                                 + m.segmentId + " resolves to a record with a different key"));

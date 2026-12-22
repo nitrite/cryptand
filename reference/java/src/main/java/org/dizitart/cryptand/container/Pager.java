@@ -374,6 +374,11 @@ public final class Pager {
         return commitId;
     }
 
+    /** 01 §3: a page's commit_id is the commit that writes it, the one being built. */
+    public long writeCommitId() {
+        return commitId + 1;
+    }
+
     public void setCommitId(long id) {
         this.commitId = id;
     }
@@ -1170,8 +1175,16 @@ public final class Pager {
         return pageBytesWritten;
     }
 
+    private final java.util.concurrent.atomic.AtomicLong bytesWritten = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Every byte written through the pager: 10 §7's sync window counts these. */
+    public long bytesWritten() {
+        return bytesWritten.get();
+    }
+
     public void writeAt(long offset, byte[] bytes) {
         file.write(offset, bytes);
+        bytesWritten.addAndGet(bytes.length);
         long first = offset / pageSize;
         long last = (offset + Math.max(1, bytes.length) - 1) / pageSize;
         synchronized (cache) {
@@ -1273,6 +1286,7 @@ public final class Pager {
         byte[] page = buildPage(pageId, h, payload);
         file.write(offsetOf(pageId), page);
         pageBytesWritten += page.length;
+        bytesWritten.addAndGet(page.length);
         invalidate(pageId);
         if (pageId >= pageCount) {
             pageCount = pageId + 1;
@@ -1292,7 +1306,7 @@ public final class Pager {
      * <em>other</em> language, several steps later.
      */
     public byte[] buildExtentPage(long pageId, PageHeader h, byte[] payload) {
-        return buildExtentPage(pageId, h, payload, commitId);
+        return buildExtentPage(pageId, h, payload, writeCommitId());
     }
 
     /**
@@ -1351,7 +1365,7 @@ public final class Pager {
 
     /** Settles every header field and returns the bytes to store after it. */
     private byte[] prepareBody(long pageId, PageHeader h, byte[] payload) {
-        return prepareBody(pageId, h, payload, commitId);
+        return prepareBody(pageId, h, payload, writeCommitId());
     }
 
     private byte[] prepareBody(long pageId, PageHeader h, byte[] payload, long commit) {

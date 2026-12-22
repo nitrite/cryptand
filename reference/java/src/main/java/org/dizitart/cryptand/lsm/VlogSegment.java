@@ -61,6 +61,8 @@ public final class VlogSegment {
     public int codec;
     public int encrypted;
     public long nonceBase;
+    /** Head offset 48: the commit_id the segment was created under (01 §2.2). */
+    public long crcSeed;
 
     public long startPage;
     public int pages;
@@ -72,7 +74,8 @@ public final class VlogSegment {
         w.u32(dataOffset);
         w.u8(tier).u8(heatClass).u8(codec).u8(encrypted);
         w.u64(nonceBase);
-        for (int i = 0; i < 16; i++) {
+        w.u64(crcSeed);
+        for (int i = 0; i < 8; i++) {
             w.u8(0);
         }
         if (w.length() != HEAD_BYTES) {
@@ -98,6 +101,7 @@ public final class VlogSegment {
         s.codec = r.u8();
         s.encrypted = r.u8();
         s.nonceBase = r.u64();
+        s.crcSeed = r.u64();
         return s;
     }
 
@@ -157,7 +161,7 @@ public final class VlogSegment {
          *   uvar key_len, key, uvar value_len, stored value, u32 crc32c
          * </pre>
          */
-        public byte[] encode(int codec) {
+        public byte[] encode(int codec, long crcSeed) {
             byte[] stored = value;
             int rflags = 0;
             if (codec == Superblock.Codec.LZ4 && value.length > 0) {
@@ -177,7 +181,7 @@ public final class VlogSegment {
             body.uvar(key.length).bytes(key);
             body.uvar(stored.length).bytes(stored);
             byte[] b = body.toBytes();
-            int crc = Crc32c.of(b, 0, b.length);
+            int crc = Crc32c.seeded(crcSeed, b, 0, b.length);
             ByteWriter out = new ByteWriter(b.length + 16);
             out.uvar(b.length + 4L);
             out.bytes(b).u32(crc);
@@ -227,7 +231,7 @@ public final class VlogSegment {
      * that these are not the same thing.
      */
     public static byte[] encodeEncrypted(Record rec, long segmentId, long offset,
-                                         FileCipher cipher, long counter) {
+                                         FileCipher cipher, long counter, long crcSeed) {
         ByteWriter pt = new ByteWriter(rec.key().length + rec.value().length + 8);
         pt.uvar(rec.key().length).bytes(rec.key());
         pt.uvar(rec.value().length).bytes(rec.value());
@@ -238,7 +242,7 @@ public final class VlogSegment {
         ByteWriter covered = new ByteWriter(ct.length + 13);
         covered.u32(rec.treeId()).u64(rec.seq()).u8(0).bytes(ct);
         byte[] c = covered.toBytes();
-        int crc = Crc32c.of(c, 0, c.length);
+        int crc = Crc32c.seeded(crcSeed, c, 0, c.length);
         ByteWriter out = new ByteWriter(c.length + 24);
         out.uvar(8L + c.length + 4L).u64(counter).bytes(c).u32(crc);
         return out.toBytes();
@@ -266,7 +270,7 @@ public final class VlogSegment {
     }
 
     public static Record decodeEncryptedRecord(byte[] buf, int off, int limit,
-                                               long segmentId, long offsetInExtent, FileCipher cipher) {
+                                               long segmentId, long offsetInExtent, FileCipher cipher, long crcSeed) {
         ByteReader r = new ByteReader(buf, off, limit - off);
         long recordLen = r.uvar();
         if (recordLen < 22 || recordLen > r.remaining()) {
@@ -280,7 +284,7 @@ public final class VlogSegment {
         int crcAt = coveredStart + coveredLen;
         int stored = (buf[crcAt] & 0xFF) | ((buf[crcAt + 1] & 0xFF) << 8)
                 | ((buf[crcAt + 2] & 0xFF) << 16) | ((buf[crcAt + 3] & 0xFF) << 24);
-        int actual = Crc32c.of(buf, coveredStart, coveredLen);
+        int actual = Crc32c.seeded(crcSeed, buf, coveredStart, coveredLen);
         if (stored != actual) {
             throw new CorruptionException(String.format(
                     "value-log record checksum mismatch: stored %08x, computed %08x", stored, actual));
@@ -328,15 +332,15 @@ public final class VlogSegment {
      * <p>The returned record's {@code value()} is empty, not absent — a caller
      * that needs the value must use {@link #decodeRecord}.
      */
-    public static Record decodeRecordKeyOnly(byte[] buf, int off, int limit) {
-        return decodeClear(buf, off, limit, Superblock.Codec.NONE, true);
+    public static Record decodeRecordKeyOnly(byte[] buf, int off, int limit, long crcSeed) {
+        return decodeClear(buf, off, limit, Superblock.Codec.NONE, true, crcSeed);
     }
 
-    public static Record decodeRecord(byte[] buf, int off, int limit, int codec) {
-        return decodeClear(buf, off, limit, codec, false);
+    public static Record decodeRecord(byte[] buf, int off, int limit, int codec, long crcSeed) {
+        return decodeClear(buf, off, limit, codec, false, crcSeed);
     }
 
-    private static Record decodeClear(byte[] buf, int off, int limit, int codec, boolean keysOnly) {
+    private static Record decodeClear(byte[] buf, int off, int limit, int codec, boolean keysOnly, long crcSeed) {
         ByteReader r = new ByteReader(buf, off, limit - off);
         long recordLen = r.uvar();
         if (recordLen < 14 || recordLen > r.remaining()) {
@@ -348,7 +352,7 @@ public final class VlogSegment {
         int crcAt = bodyStart + bodyLen;
         int stored = (buf[crcAt] & 0xFF) | ((buf[crcAt + 1] & 0xFF) << 8)
                 | ((buf[crcAt + 2] & 0xFF) << 16) | ((buf[crcAt + 3] & 0xFF) << 24);
-        int actual = Crc32c.of(buf, bodyStart, bodyLen);
+        int actual = Crc32c.seeded(crcSeed, buf, bodyStart, bodyLen);
         if (stored != actual) {
             throw new CorruptionException(String.format(
                     "value-log record checksum mismatch: stored %08x, computed %08x", stored, actual));

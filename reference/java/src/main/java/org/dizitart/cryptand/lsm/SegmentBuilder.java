@@ -393,7 +393,7 @@ public final class SegmentBuilder {
         head.pageType = PageHeader.Type.SEGMENT_HEADER;
         head.flags = PageHeader.Flags.EXTENT_HEAD;
         head.extentPages = pages;
-        long commit = pager.commitId(); // one for the whole extent (F-128)
+        long commit = pager.writeCommitId(); // one for the whole extent (F-128)
         byte[] headPage = pager.buildExtentPage(start, head, meta.encodeHeadPayload(), commit);
         meta.nonce = head.nonce; // F-128: what the manifest entry records
         System.arraycopy(headPage, 0, chunk, 0, headPage.length);

@@ -202,8 +202,11 @@ class MultiprocTest {
                     }
                 }
             });
+            // A reused page in headerless value-log bytes fails its checksum
+            // before its commit_id can be read: as loud, named less precisely.
             assertTrue(x.getMessage().contains("reclaimed under")
-                    || x.getMessage().contains("slot was reclaimed"), x.getMessage());
+                    || x.getMessage().contains("slot was reclaimed")
+                    || x.getMessage().contains("page checksum mismatch"), x.getMessage());
         }
     }
 

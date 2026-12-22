@@ -48,6 +48,21 @@ class TailCutTest {
             e.commitNow(false); // plain commits (none/os: no step D forced); stop at the one that cuts
             cut = e.pager().pageCount();
         }
+        if (durability < Superblock.Durability.SYNC) {
+            // 01 §6: the frees are newer than S, so no unsynced commit may reuse
+            // them or cut past them; the cut waits for a synced superblock.
+            assertTrue(cut >= peak / 2, "an unsynced commit cut what S references: " + cut + " of " + peak);
+            e.abandon();
+            try (Engine back = Engine.open(f, o)) {
+                assertTrue(Verify.run(back).clean(), Verify.run(back).toString());
+                back.compact(); // close is synced: the cut happens there
+            }
+            try (Engine back = Engine.open(f, o)) {
+                assertTrue(back.pager().pageCount() < peak / 2, "close did not cut: " + back.pager().pageCount());
+                assertTrue(Verify.run(back).clean(), Verify.run(back).toString());
+            }
+            return;
+        }
         assertTrue(cut < peak / 2, "page_count not lowered by commits: " + cut + " of " + peak);
         long commit = e.superblock().commitId;
         int ps = e.superblock().pageSize();

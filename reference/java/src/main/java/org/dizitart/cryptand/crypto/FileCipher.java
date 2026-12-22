@@ -91,6 +91,19 @@ public final class FileCipher implements PageCrypto, AutoCloseable {
         publishedFloor = floor;
     }
 
+    /**
+     * §4.1 rule 1 as 01 §2.2's session publish carries it: the caller writes
+     * {@code persisted + 2^20} in that one synced superblock, so nothing is
+     * published here. {@code persisted} is the greatest of either valid slot.
+     */
+    public long attachForSessionPublish(NoncePublisher publisher, long persisted) {
+        this.publisher = publisher;
+        long p = maxUnsigned(nextNonce.get(), persisted);
+        nextNonce.set(p);
+        publishedFloor = addSaturating(p, Security.NONCE_GAP);
+        return publishedFloor;
+    }
+
     /** §4.1's rules 2 and 3: allocate below the published floor, and publish before crossing it. */
     public long allocateNonce() {
         while (true) {

@@ -1,0 +1,339 @@
+package org.dizitart.cryptand.container;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.TreeMap;
+import org.dizitart.cryptand.key.Cke;
+import org.dizitart.cryptand.lsm.Engine;
+import org.dizitart.cryptand.ops.Verify;
+import org.dizitart.cryptand.value.Value;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * f0c4f7d / ceff981 (01 §1, §2.2, §6; 10 §7): os and none commits survive a
+ * power cut that keeps any subset of their unsynced writes. The file reopens,
+ * verifies clean, and holds a state some prefix of the acknowledged batches
+ * left; a process kill loses nothing that reached a superblock. A second
+ * session after the cut, cut again, is the crc_seed case.
+ */
+class UnsyncedCutTest {
+
+    private static final int TREE = TreeId.FIRST_USER_TREE;
+
+    private static byte[] k(long n) {
+        return Cke.encode(Value.i64(n));
+    }
+
+    private static Engine.Options options(int durability, boolean encrypted, boolean create) {
+        Engine.Options o = new Engine.Options();
+        o.profile = Profile.MOBILE;
+        o.durability = durability;
+        o.memtableEntries = 64;
+        o.backgroundCompaction = false; // seeds must replay
+        if (encrypted) {
+            o.rawKey = new byte[32];
+            Arrays.fill(o.rawKey, (byte) 9);
+            o.encrypt = create;
+        }
+        return o;
+    }
+
+    /** One session of batches; {@code history} gets the model after each acked batch. */
+    @SuppressWarnings("unchecked")
+    private static void workload(Engine e, long[] rng, TreeMap<Long, byte[]> model,
+                                 List<TreeMap<Long, byte[]>> history) {
+        e.superblock().vlogSegmentBytes = 1 << 18; // a 256 KiB sync window: several per session
+        for (int batch = 0; batch < 120; batch++) {
+            Engine.Batch b = e.batch();
+            long n = 1 + Long.remainderUnsigned(Faults.splitmix(rng), 12);
+            for (long i = 0; i < n; i++) {
+                long r = Faults.splitmix(rng);
+                long key = Long.remainderUnsigned(r, 300);
+                if (Long.remainderUnsigned(r, 6) == 0) {
+                    model.remove(key);
+                    b.remove(TREE, k(key));
+                } else {
+                    int len = Long.remainderUnsigned(r, 3) == 0 ? 40 : 600 + (int) Long.remainderUnsigned(r >>> 20, 3000);
+                    byte[] v = new byte[len];
+                    new java.util.Random(r).nextBytes(v); // incompressible: the sync window is crossed
+                    model.put(key, v);
+                    b.put(TREE, k(key), v);
+                }
+            }
+            b.commit();
+            history.add((TreeMap<Long, byte[]>) model.clone());
+            long r = Faults.splitmix(rng);
+            if (Long.remainderUnsigned(r, 9) == 0) {
+                e.commitNow(Long.remainderUnsigned(r >>> 8, 2) == 0);
+            }
+            if (Long.remainderUnsigned(r >>> 16, 23) == 0) {
+                e.compact();
+            }
+        }
+    }
+
+    private static TreeMap<Long, byte[]> read(Engine e) {
+        TreeMap<Long, byte[]> got = new TreeMap<>();
+        for (long i = 0; i < 300; i++) {
+            byte[] v = e.get(TREE, k(i));
+            if (v != null) {
+                got.put(i, v);
+            }
+        }
+        return got;
+    }
+
+    private static boolean same(TreeMap<Long, byte[]> a, TreeMap<Long, byte[]> b) {
+        if (!a.keySet().equals(b.keySet())) {
+            return false;
+        }
+        for (Long key : a.keySet()) {
+            if (!Arrays.equals(a.get(key), b.get(key))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The newest history index {@code got} equals, or -1. */
+    private static int match(TreeMap<Long, byte[]> got, List<TreeMap<Long, byte[]>> history) {
+        for (int i = history.size() - 1; i >= 0; i--) {
+            if (same(got, history.get(i))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static void cleanOrFail(Engine e, String ctx) {
+        Verify.Report r = Verify.run(e);
+        List<String> bad = new ArrayList<>();
+        for (Verify.Finding f : r.findings()) {
+            if (f.kind() != Verify.Kind.POLICY && f.kind() != Verify.Kind.WARNING) {
+                bad.add(f.toString());
+            }
+        }
+        assertTrue(bad.isEmpty(), ctx + ": verify: " + bad);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS})
+    void aPowerCutKeepsAPrefixAndASecondCutToo(int durability, @TempDir Path dir) throws Exception {
+        for (long seed = 0; seed < 12; seed++) {
+            boolean enc = seed % 3 == 2;
+            long[] rng = {seed * 7919 + durability};
+            Path p = dir.resolve("cut-" + durability + "-" + seed + ".cff");
+            TreeMap<Long, byte[]> model = new TreeMap<>();
+            List<TreeMap<Long, byte[]>> history = new ArrayList<>();
+            history.add(new TreeMap<>());
+
+            Engine e = Engine.create(p, options(durability, enc, true));
+            Faults.arm(p, new Faults.Plan());
+            workload(e, rng, model, history);
+            e.abandon();
+            int dropped = Faults.crash(p, Faults.splitmix(rng));
+            String ctx = "seed " + seed + " mode " + durability + " enc=" + enc + " dropped=" + dropped;
+
+            int at;
+            try (Engine back = Engine.open(p, options(durability, enc, false))) {
+                cleanOrFail(back, ctx + " first cut");
+                at = match(read(back), history);
+                assertTrue(at >= 0, ctx + ": state after the first cut is no prefix of the acked batches");
+            }
+
+            // Session 2 from the state the cut left, then a second cut.
+            TreeMap<Long, byte[]> model2 = new TreeMap<>(history.get(at));
+            List<TreeMap<Long, byte[]>> history2 = new ArrayList<>();
+            history2.add(new TreeMap<>(model2));
+            Engine e2 = Engine.open(p, options(durability, enc, false));
+            Faults.arm(p, new Faults.Plan());
+            workload(e2, rng, model2, history2);
+            e2.abandon();
+            dropped = Faults.crash(p, Faults.splitmix(rng));
+            try (Engine back = Engine.open(p, options(durability, enc, false))) {
+                cleanOrFail(back, ctx + " second cut, dropped=" + dropped);
+                assertTrue(match(read(back), history2) >= 0,
+                        ctx + ": state after the second cut is no prefix of session 2's batches");
+            } finally {
+                Faults.disarm(p);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS})
+    void aProcessKillLosesNothingThatReachedASuperblock(int durability, @TempDir Path dir) {
+        for (long seed = 0; seed < 4; seed++) {
+            long[] rng = {seed + 101};
+            Path p = dir.resolve("kill-" + durability + "-" + seed + ".cff");
+            TreeMap<Long, byte[]> model = new TreeMap<>();
+            List<TreeMap<Long, byte[]>> history = new ArrayList<>();
+            Engine e = Engine.create(p, options(durability, seed % 2 == 1, true));
+            workload(e, rng, model, history);
+            e.commitNow(true); // step D: every acked batch is in a root
+            e.abandon(); // the process dies; every write reached the file
+            try (Engine back = Engine.open(p, options(durability, seed % 2 == 1, false))) {
+                cleanOrFail(back, "seed " + seed);
+                assertTrue(same(read(back), model), "seed " + seed + ": a process kill lost acked batches");
+            }
+        }
+    }
+
+    private static void batch(Engine e, long seed) {
+        java.util.Random rnd = new java.util.Random(seed);
+        Engine.Batch b = e.batch();
+        for (int i = 0; i < 40; i++) {
+            byte[] v = new byte[500];
+            rnd.nextBytes(v);
+            b.put(TREE, k(1000 + i), v);
+        }
+        b.commit();
+        e.commitNow(true);
+    }
+
+    /**
+     * 01 §2.2's session publish (+2^32) and 04 §6.2's crc_seed. Session A's
+     * superblocks are lost and its pages kept; session B, from the same state,
+     * makes the same moves in the same places, and keeps only its superblocks
+     * ({@code records = false}) or also its whole pages but not its value-log
+     * records ({@code records = true}). A's leftovers then sit exactly where B
+     * expects its own: only the ids (rule 2) and the seed (rule 4) tell them
+     * apart, and the file must not come back with A's values.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void leftoversOfALostSessionAreNeverTakenForTheNextOnes(boolean records, @TempDir Path dir) throws Exception {
+        Path p = dir.resolve("lost-" + records + ".cff");
+        Engine.Options o = options(Superblock.Durability.OS, false, true);
+        o.profile = Profile.DESKTOP; // 4 KiB pages
+        int ps;
+        try (Engine base = Engine.create(p, o)) {
+            batch(base, 1);
+            ps = base.superblock().pageSize();
+        }
+        Engine.Options again = options(Superblock.Durability.OS, false, false);
+        again.profile = Profile.DESKTOP;
+
+        Faults.arm(p, new Faults.Plan()); // A's open commit is lost too: two ids to collide with
+        Engine a = Engine.open(p, again);
+        batch(a, 2); // X
+        a.abandon();
+        Faults.crashKeeping(p, (off, len) -> off >= 2L * ps); // A's superblocks lost, its pages kept
+
+        Faults.arm(p, new Faults.Plan());
+        Engine b = Engine.open(p, again);
+        batch(b, 3); // Y: same keys, same sizes, other bytes
+        b.abandon();
+        // records: B's whole pages and the records inside them (its head page holds
+        // the first ones) survive; its later records do not, so A's lie there.
+        java.util.Set<Long> whole = new java.util.HashSet<>();
+        Faults.crashKeeping(p, (off, len) -> {
+            if (off < 2L * ps) {
+                return true;
+            }
+            if (!records) {
+                return false;
+            }
+            if (off % ps == 0 && len % ps == 0) {
+                for (long q = off; q < off + len; q += ps) {
+                    whole.add(q);
+                }
+                return true;
+            }
+            return whole.contains(off - off % ps);
+        });
+
+        java.util.Random x = new java.util.Random(2);
+        try (Engine back = Engine.open(p, again)) {
+            cleanOrFail(back, "records=" + records);
+            for (int i = 0; i < 40; i++) {
+                byte[] v = new byte[500];
+                x.nextBytes(v);
+                byte[] got = back.get(TREE, k(1000 + i));
+                assertTrue(!Arrays.equals(v, got), "key " + i + " came back with the lost session's value");
+            }
+        }
+    }
+
+    /** 10 §7: none/os sync by themselves once sync_window bytes were written since S. */
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS})
+    void theSyncWindowSyncsOnItsOwn(int durability, @TempDir Path dir) {
+        Path p = dir.resolve("window-" + durability + ".cff");
+        Engine e = Engine.create(p, options(durability, false, true));
+        e.superblock().vlogSegmentBytes = 1 << 18;
+        Faults.arm(p, new Faults.Plan());
+        try {
+            java.util.Random rnd = new java.util.Random(durability);
+            for (int i = 0; i < 2048; i++) { // 2 MiB of incompressible values: eight windows
+                byte[] v = new byte[1024];
+                rnd.nextBytes(v);
+                e.batch().put(TREE, k(i), v).commit();
+                if (i % 64 == 63) {
+                    e.commitNow(false);
+                }
+            }
+            long syncs = Faults.counts(p)[1];
+            assertTrue(syncs >= 6 * 2, "only " + syncs + " flushes for eight sync windows");
+        } finally {
+            Faults.disarm(p);
+            e.abandon();
+        }
+    }
+
+    /** 01 §2.1 step 8, 04 §6.2: after a crash the open segment is sealed at its watermark, never appended to. */
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS, Superblock.Durability.SYNC})
+    void openSealsWhatACrashLeftOpen(int durability, @TempDir Path dir) {
+        Path p = dir.resolve("seal-" + durability + ".cff");
+        Engine e = Engine.create(p, options(durability, false, true));
+        e.batch().put(TREE, k(1), new byte[2000]).commit();
+        e.commitNow(true);
+        java.util.Map<Long, long[]> open = new java.util.HashMap<>();
+        for (org.dizitart.cryptand.lsm.VlogStats st : e.vlog().allStats()) {
+            if (!st.sealed) {
+                open.put(st.segmentId, new long[] {st.bytes, st.pages});
+            }
+        }
+        assertTrue(!open.isEmpty(), "the fixture left no segment open");
+        e.abandon();
+
+        Engine.Options ro = options(durability, false, false);
+        ro.readOnly = true;
+        long size = p.toFile().length();
+        long modified = p.toFile().lastModified();
+        try (Engine r = Engine.open(p, ro)) {
+            assertEquals(1, r.vlog().allStats().stream().filter(s -> open.containsKey(s.segmentId) && !s.sealed).count(),
+                    "a read-only open must not seal");
+        }
+        assertEquals(size, p.toFile().length(), "a read-only open wrote to the file");
+        assertEquals(modified, p.toFile().lastModified(), "a read-only open wrote to the file");
+
+        try (Engine back = Engine.open(p, options(durability, false, false))) {
+            for (org.dizitart.cryptand.lsm.VlogStats st : back.vlog().allStats()) {
+                long[] was = open.get(st.segmentId);
+                if (was != null) {
+                    assertTrue(st.sealed, "segment " + st.segmentId + " not sealed at open");
+                    assertEquals(was[0], st.bytes, "sealed off its watermark");
+                    assertTrue(st.pages < was[1], "unused tail not freed: " + st.pages + " of " + was[1]);
+                }
+            }
+            back.batch().put(TREE, k(2), new byte[2000]).commit();
+            back.commitNow(true);
+            for (org.dizitart.cryptand.lsm.VlogStats st : back.vlog().allStats()) {
+                long[] was = open.get(st.segmentId);
+                if (was != null) {
+                    assertEquals(was[0], st.bytes, "a new record went to segment " + st.segmentId);
+                }
+            }
+            cleanOrFail(back, "seal");
+        }
+    }
+}
