@@ -3,11 +3,11 @@
 ## State (2026-12-08)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 99dec05.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: ab1db49.
   R: engine committed, 2 of 6 Dart vectors pass. J: only the format layer is committed; the engine
   (~1300 lines) is uncommitted and red. D: green at 42c0282 with the first vectors, which 6d30513 outdates.
-- P2 4 GB, random bytes: D on 6385842 (V + K trigger, bytes) WA 2.24, steady 2.59; file 6.27 GB = used 5.73 +
-  free 0.54, live 4.12 (file/live 1.52, used/live 1.39). R on 233539a (old trigger) WA 1.98, file/live 1.60.
+- P2 4 GB, random bytes: D on 6010b5c (V + K trigger, bytes) WA 2.23, steady 2.58; file 6.37 GB = used 5.73 +
+  free 0.64, live 4.12 (file/live 1.55, used/live 1.39). R on 233539a (old trigger) WA 1.98, file/live 1.60.
   G1 incompressible (2.0) and G2 on the file (1.5) both missed so far; no compressible run yet.
 - Human 12-08: WA, memory and speed must be optimized hard in R+J+D (WA 1.x), and the
   three must run the same algorithm. Format/spec may change (unreleased). Decisions:
@@ -57,6 +57,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: hard space bound = 1.5x + 3 vlog segments, trigger unchanged (ab1db49); page-based trigger alone still let seed22-mobile hit the bound.
 - 12-22: human: the GC trigger counts reserved value-log pages, not bytes (D F-258: seed22-mobile hit the hard bound before collection began). D's double write was F-254 (zero-fill): WA 3.35 -> 2.24.
 - 12-22: human: loop publishes ride the next commit, no superblock or fsync of their own (83b9c5c; R stall test 9-24 ms vs 8). Unsynced publishes rejected: they overwrite both slots.
 - 12-22: human ruled Java gaps 8-15 and the GC trigger (6d30513): exact drop rules, V + K trigger with 1/8-dead victims, forced flush on empty-segment free and compact(), capped neighbours in tiered levels. Sessions restarted.
