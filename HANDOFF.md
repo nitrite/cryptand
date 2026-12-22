@@ -64,6 +64,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: R and D pace collection alike (60-commit os run, same ids, S and GC bytes; Dart's 9x was signed keys in tool/alloc_trace.dart).
+  Left: R writes tree 7 twice at a seal (R changes); 21- vs 22-page extents at commits 35/42/49 (R and D to explain, 04 decides).
 - 12-22: human: add one vector with compressible values, `os` commits and extent positions; the eight old ones stay. D has the close rule (92769a7).
 - 12-22: human: a clean close writes one more synced superblock when the other slot names pages past the end, so the file shrinks (10 §10).
 - 12-22: D fixed F-266 (9dfeabd): a nonce raise overwrote both superblock slots before one sync. JSON corpus hash confirmed, so D's P2 stands.
