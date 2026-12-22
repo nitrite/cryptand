@@ -4,13 +4,13 @@
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
   `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 16841d6.
-  All three engines are committed. J 80ad771 passes 5 of D's 8 vectors (9432bfe); D is wrong on the other 3
-  (seed1: range delete counted as a version; seed21/22: mobile ran desktop level constants) and re-records.
-  R 8445357: result on the 8 not in yet. R and J still build the writer wait, invariant 11 and the space metric.
-- P2 4 GB, random bytes: D on 6010b5c (V + K trigger, bytes) WA 2.23, steady 2.58; file 6.37 GB = used 5.73 +
-  free 0.64, live 4.12 (file/live 1.55, used/live 1.39). R on 233539a (old trigger) WA 1.98, file/live 1.60.
-  G1 incompressible (2.0) and G2 on the file (1.5) both missed so far. Compressible: R WA 0.40, file/live 1.27, corpus
-  compressibility not checked yet.
+  All three engines are committed (R e112f5c, J 7e1c20a, D 85e05b4), with the writer wait at the space bound.
+  Vectors at D 29863cb: J matched 6 of 8 and has a snapshot-pin bug behind seed22 (closing a scan drops the pin);
+  R's result on the 8 is not in yet.
+- P2 4 GB, random bytes, spec 16841d6 rules: R and D write the same (GC 13.7 GB, jobs 5.48, flush 1.05): WA 2.29 by
+  engine counters; R's disk counter 2.09, run alone. file/live D 1.49, R 1.54 (live counted differently: 4.124 vs 4.072).
+  G1 random is now <= 2.3 (human). Compressible R: WA 0.40, file/live 1.27, but that corpus compresses 4:1; G1 wants
+  JSON-like documents, so it is not the G1 result yet.
 - Human 12-08: WA, memory and speed must be optimized hard in R+J+D (WA 1.x), and the
   three must run the same algorithm. Format/spec may change (unreleased). Decisions:
   file <= 1.5x live with value compression on by default, one value log with a write stream and a key-ordered GC-survivor stream (drop tiers/promotion/locality debt), algorithm
@@ -59,6 +59,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: G1 incompressible relaxed from 2.0 to 2.3 at 4 GB; file goal stays 1.5x. R and D write the same bytes, so the miss is the design's.
 - 12-22: human: pinned free space is not `used`; one commit may pass the bound by its own size (16841d6). First R/J/D vector comparison: 2 Dart bugs. Mobile space peaks must be re-measured.
 - 12-22: human: hard space bound = 1.5x + 3 vlog segments, trigger unchanged (ab1db49); page-based trigger alone still let seed22-mobile hit the bound.
 - 12-22: human: the GC trigger counts reserved value-log pages, not bytes (D F-258: seed22-mobile hit the hard bound before collection began). D's double write was F-254 (zero-fill): WA 3.35 -> 2.24.

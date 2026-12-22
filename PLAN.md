@@ -9,7 +9,7 @@ only as far as the design below states;** anything beyond it goes to the human.
 
 | | target | measured by |
 |---|---|---|
-| G1 write amplification | P2 total WA **≤ 1.5** (compressible docs), **≤ 2.0** incompressible; load WA **≤ 1.2**; 1000 B and 4096 B values | `p2` at 40 GB, device bytes / logical (uncompressed) bytes, with both a JSON-like doc corpus and random bytes |
+| G1 write amplification | P2 total WA **≤ 1.5** (compressible docs), **≤ 2.3** incompressible or encrypted at 4 GB (human 12-22, was 2.0; the 40 GB run may be higher and goes back to the human); load WA **≤ 1.2**; 1000 B and 4096 B values | `p2` at 40 GB, device bytes / logical (uncompressed) bytes, with both a JSON-like doc corpus and random bytes |
 | G2 space | file **≤ 1.5x** live uncompressed bytes. The engine's hard bound is 1.5x + 3 value-log segments on used pages (human 12-22), held at every point of the run | same run, `file` vs live, sampled every batch |
 | G3 memory | peak RSS ≤ page cache + memtable budget + 64 MB, flat over time, no O(n) structure | P2 + read rungs at 10^8 |
 | G4 speed | P2 wall time ≤ RocksDB's (1602 s at 1000 B); point read p50 ≤ today's | P2, read rungs |
