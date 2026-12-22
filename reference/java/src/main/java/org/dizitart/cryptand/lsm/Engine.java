@@ -5945,14 +5945,6 @@ public final class Engine implements AutoCloseable {
     }
 
     /** {V, V_live}: Σ bytes and Σ live_bytes over tree 7 (10 §6.1). */
-    private long[] vlogTotals() {
-        long v = 0, live = 0;
-        for (VlogStats s : vlog.currentStats()) {
-            v += s.bytes;
-            live += s.liveBytes;
-        }
-        return new long[]{v, live};
-    }
 
     /** 10 §6.1: V + K > (pct − 10)/100 × max(L, space_floor). */
     private boolean spaceTrigger() {
@@ -5960,7 +5952,11 @@ public final class Engine implements AutoCloseable {
         for (SegmentMeta m : manifest.all()) {
             k += (long) m.pages * sb.pageSize();
         }
-        java.math.BigInteger lhs = java.math.BigInteger.valueOf(vlogTotals()[0]).add(java.math.BigInteger.valueOf(k))
+        long v = 0; // 10 §6.1 (99dec05): V = Σ tree-7 pages × page_size; an open segment counts its extent
+        for (VlogStats x : vlog.currentStats()) {
+            v += (long) x.pages * sb.pageSize();
+        }
+        java.math.BigInteger lhs = java.math.BigInteger.valueOf(v).add(java.math.BigInteger.valueOf(k))
                 .multiply(java.math.BigInteger.valueOf(100));
         long floor = 4L * sb.vlogSegmentBytes + 4L * sb.segmentTargetBytes;
         java.math.BigInteger rhs = java.math.BigInteger.valueOf(Math.max(0, sb.vlogSpaceTargetPct - 10))
