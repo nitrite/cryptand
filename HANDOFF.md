@@ -3,7 +3,7 @@
 ## State (2026-12-08)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 6d30513.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 83b9c5c.
   R: engine committed, 2 of 6 Dart vectors pass. J: only the format layer is committed; the engine
   (~1300 lines) is uncommitted and red. D: green at 42c0282 with the first vectors, which 6d30513 outdates.
 - P2 4 GB, random bytes, old trigger: R WA 1.98, file/live 1.60; D WA 3.35, 1.57 (D writes ~22 GB more, cause unknown).
@@ -51,11 +51,12 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N3: D aligns to 6d30513, finds its extra writes, re-records the vectors; R and J then pass them.
+1. N3: D aligns to 83b9c5c, finds its extra writes, re-records the vectors; R and J then pass them.
    Then P2 at 4 GB per language, and ask the human about merging the three branches.
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: loop publishes ride the next commit, no superblock or fsync of their own (83b9c5c; R stall test 9-24 ms vs 8). Unsynced publishes rejected: they overwrite both slots.
 - 12-22: human ruled Java gaps 8-15 and the GC trigger (6d30513): exact drop rules, V + K trigger with 1/8-dead victims, forced flush on empty-segment free and compact(), capped neighbours in tiered levels. Sessions restarted.
 - 12-20: conversion leaves pinned versions (36a2642); sessions stopped on the usage limit.
 - 12-08: N3 started as 3 sessions (n3-rust/java/dart worktrees). Spec gaps they found fixed in 0a29d63 (human chose): byte measures 10 §6.1, GC trigger on tree-7 V/V_live, greedy segment packing, best-fit tie-break, normative LZ4 encoder for vlog records, seq||rflags in vlog AAD, 01 §2.1 typo. Rust adds LZ4 encoder vectors.
