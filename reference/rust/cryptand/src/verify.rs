@@ -517,6 +517,15 @@ impl EngineVerify for Engine {
             covered = covered.max(next.1).max(next.0.min(page_count));
         }
 
+        // §11 invariant 11 (04 §6.7): used ≤ space_bound, unless no eligible
+        // victim exists or the last commit alone carried it over. The file
+        // cannot say which, so a warning, never corruption.
+        let (used, _) = self.space_used_and_live();
+        let (_, bound) = self.space_levels();
+        if used > bound && self.pick_victim().is_some() {
+            r.add(Class::Warning, format!("used {used} B is over space_bound {bound} B with an eligible victim"));
+        }
+
         Ok(r)
     }
 }

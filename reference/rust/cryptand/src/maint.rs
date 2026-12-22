@@ -334,6 +334,54 @@ impl Engine {
         Ok(())
     }
 
+    /// 04 §6.7, 10 §6 (16841d6): a commit that finds `used` over
+    /// `space_bound` before writing its batch waits for collection. It first
+    /// commits the pending loop edits (10 §5 MUST 3), so their frees become
+    /// allocatable, finishes any running job (a victim already being collected
+    /// included), then collects eligible victims one at a time. With no
+    /// eligible victim it proceeds. Pinned free space is not `used`, so a
+    /// reader never causes this; a free that leaves `used` no lower ends it.
+    pub(crate) fn wait_for_space(&mut self) -> Result<()> {
+        // `used` never exceeds the file, so below the cached bound nothing is
+        // computed. ponytail: refreshed only here, so a bound that fell
+        // (live bytes deleted) is noticed one wait late.
+        let file = self.pager.page_count * self.pager.page_size as u64;
+        if self.in_maint || self.read_only || file <= self.space_bound_cache {
+            return Ok(());
+        }
+        let was = std::mem::replace(&mut self.in_maint, true);
+        let r = (|| -> Result<()> {
+            let mut waited = false;
+            loop {
+                let (used, _) = self.space_used_and_live();
+                let (_, bound) = self.space_levels();
+                self.space_bound_cache = bound;
+                if used <= bound {
+                    return Ok(());
+                }
+                if !waited {
+                    waited = true;
+                    self.counters.space_waits += 1;
+                    self.publish()?; // 10 §5 MUST 3
+                    self.drain_running()?;
+                    continue;
+                }
+                let Some(v) = self.pick_victim() else { return Ok(()) };
+                let mut j = self.start_collection(v);
+                while !j.done {
+                    self.collection_step(&mut j, u64::MAX)?;
+                }
+                self.finish_collection(v)?;
+                self.publish()?;
+                if self.space_used_and_live().0 >= used {
+                    return Ok(());
+                }
+            }
+        })();
+        self.in_maint = was;
+        r
+    }
+
     /// A commit for compact()/collect(): each job ends with one (10 §6.2).
     fn publish(&mut self) -> Result<()> {
         let d = self.durability_achieved;

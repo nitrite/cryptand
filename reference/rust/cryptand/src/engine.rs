@@ -268,6 +268,8 @@ impl CompactionJob {
 /// value, so a counter that is not measured is simply absent here.
 #[derive(Clone, Debug, Default)]
 pub struct Counters {
+    /// Times a writer waited at `space_bound` (04 §6.7, 10 §6).
+    pub space_waits: u64,
     pub bytes_written_logical: u64,
     pub bytes_written_device: u64,
     pub write_amp_value: u64,
@@ -442,6 +444,8 @@ pub struct Engine {
     /// 10 §6.2: the running set, in pick order.
     pub(crate) running: crate::maint::Running,
     pub(crate) in_maint: bool,
+    /// `space_bound` as last computed: the writer's O(1) gate (maint.rs).
+    pub(crate) space_bound_cache: u64,
     /// 04 §6.8: `job.entries`, reused across collection jobs (G3).
     pub(crate) gc_buf: Vec<crate::maint::GcEntry>,
     /// 01 §6 (CFF 2.0): placed, unpublished job outputs: start -> (pages,
@@ -619,6 +623,7 @@ impl Engine {
             batch_logical: 0,
             running: Default::default(),
             in_maint: false,
+            space_bound_cache: 0,
             gc_buf: Vec::new(),
             held_outputs: Default::default(),
             closed: false,
@@ -825,6 +830,7 @@ impl Engine {
             batch_logical: 0,
             running: Default::default(),
             in_maint: false,
+            space_bound_cache: 0,
             gc_buf: Vec::new(),
             held_outputs: Default::default(),
             closed: false,
@@ -2923,11 +2929,15 @@ impl Engine {
         // F-150: condition 3 only for a RANGE_DELETE, which is not a version of
         // its start key; any other older version is shadowed at every level.
         let drop_it = same_key && job.floor_seen && (reaches_last || rec.op() != op::RANGE_DELETE);
-        if seq <= min_retained {
-            job.floor_seen = true;
-        }
-        if job.newer_visible_seq.is_none() {
-            job.newer_visible_seq = Some(seq);
+        // 04 §5: a RANGE_DELETE is keyed at its start but is not a version of
+        // that key, so it shadows nothing older there.
+        if rec.op() != op::RANGE_DELETE {
+            if seq <= min_retained {
+                job.floor_seen = true;
+            }
+            if job.newer_visible_seq.is_none() {
+                job.newer_visible_seq = Some(seq);
+            }
         }
         // 04 §5: covered by a RANGE_DELETE in this compaction, only at the
         // last level and only once the range delete is visible to every snapshot.
@@ -3570,6 +3580,7 @@ impl Engine {
     // ---------------------------------------------------------------
 
     pub fn commit(&mut self, durability: Durability) -> Result<u64> {
+        self.wait_for_space()?; // 04 §6.7: before the batch is written
         self.publish_due = false;
         // 10 §2: sync and full force step D; none and os never do.
         // ponytail: not for the loop's own publishes (asked the parent).

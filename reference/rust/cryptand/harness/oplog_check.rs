@@ -135,10 +135,12 @@ impl Run {
         }
     }
 
-    /// 10 §6: a writer at the space row's hard bound waits, which is outside
-    /// trace determinism (10 §6.1), so a vector that gets there fails. Rust
-    /// has no wait; this is the check in its place.
+    /// 10 §6.1: a writer that waits at the space row's hard bound is outside
+    /// trace determinism, so a vector that waits, or is over the bound, fails.
     fn hard_bound(&mut self) -> Result<(), String> {
+        if self.e.counters.space_waits > 0 {
+            return Err("a writer waited at the hard space bound".into());
+        }
         let (used, live) = self.e.space_used_and_live();
         let (_, bound) = self.e.space_levels();
         if used > bound {

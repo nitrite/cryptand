@@ -340,3 +340,97 @@ fn f221_copy_on_write_pages_carry_the_commit_that_wrote_them() {
     assert!(zero.is_empty(), "trees with commit_id 0 pages: {zero:?} ({seen:?})");
 }
 
+
+/// Random 8 KiB values, so LZ4 cannot shrink them.
+fn noise(x: &mut u64, v: &mut [u8]) {
+    for b in v.iter_mut() {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *b = *x as u8;
+    }
+}
+
+/// `maint_pace = 0`: each commit earns no credit, so the loop takes one
+/// step per commit while each commit writes ~3 MB of overwrites. Only the
+/// wait at `space_bound` (04 §6.7) holds `used`. Returns the worst
+/// `used − space_bound` seen after a commit, and the engine.
+fn starve(name: &str, snapshot: bool) -> (i64, u64, TempDb, cryptand::engine::Engine) {
+    let (t, mut e) = engine(name, Profile::Mobile);
+    e.sb.maint_pace = 0;
+    let snap = snapshot.then(|| {
+        e.put(16, &Value::NitriteId(-1), &[1u8; 9000]).unwrap();
+        e.commit(Durability::Sync).unwrap();
+        e.snapshot().unwrap()
+    });
+    let (mut x, mut v) = (0x9E37_79B9_7F4A_7C15u64, vec![0u8; 8192]);
+    let (mut worst, mut max_file) = (i64::MIN, 0u64);
+    for n in 0..12_000i64 {
+        noise(&mut x, &mut v);
+        // Every 50th write is a new key, so no segment dies whole (a whole
+        // dead segment is freed without a step) and collection must scan.
+        let k = if n % 50 == 0 { 1_000_000 + n } else { n % 64 };
+        e.put(16, &Value::NitriteId(k), &v).unwrap();
+        if n % 400 == 399 {
+            e.commit(Durability::Os).unwrap();
+            let (used, _) = e.space_used_and_live();
+            worst = worst.max(used as i64 - e.space_levels().1 as i64);
+            max_file = max_file.max(e.pager.page_count * e.pager.page_size as u64);
+        }
+    }
+    for i in 0..64 {
+        assert!(e.get(16, &Value::NitriteId(i)).unwrap().is_some());
+    }
+    if let Some(s) = snap {
+        assert_eq!(e.get_at(16, &Value::NitriteId(-1), Some(&s)).unwrap().unwrap().len(), 9000);
+        e.release(&s);
+    }
+    (worst, max_file, t, e)
+}
+
+#[test]
+fn a_starved_writer_waits_at_space_bound() {
+    let (worst, _, _t, mut e) = starve("starve", false);
+    assert!(e.counters.space_waits > 0, "the writer never waited");
+    assert!(worst <= 0, "used {worst} B over space_bound after a commit");
+    // 13 §6 metric and verifier invariant 11 agree with the engine.
+    use cryptand::metrics::Metrics;
+    use cryptand::verify::{Class, EngineVerify};
+    let m = e.metrics().unwrap();
+    let (u, _) = e.space_used_and_live();
+    assert_eq!(m["space_used"], cryptand::metrics::Metric::Count(u));
+    assert_eq!(m["space_bound"], cryptand::metrics::Metric::Count(e.space_levels().1));
+    assert!(e.verify().unwrap().ok());
+}
+
+#[test]
+fn space_pinned_by_a_snapshot_is_not_used_and_does_not_stall_the_writer() {
+    // 16841d6: the snapshot pins every extent freed after it. The file
+    // outgrows the bound, `used` does not, and the writes complete.
+    let (worst, max_file, _t, e) = starve("starve-snap", true);
+    let bound = e.space_levels().1;
+    assert!(max_file > bound, "the snapshot pinned nothing: file {max_file} <= bound {bound}");
+    assert!(worst <= 0, "used {worst} B over space_bound after a commit");
+}
+
+#[test]
+fn over_the_bound_with_a_victim_is_a_warning_and_the_next_commit_collects() {
+    // 04 §6.7: the check is before a commit's batch. Rust appends values at
+    // put, so ~98 MB of uncommitted overwrites sit over the bound with
+    // eligible victims. Verifier invariant 11 calls that a warning, never
+    // corruption (16841d6); the commit then waits and brings `used` under.
+    use cryptand::verify::{Class, EngineVerify};
+    let (_t, mut e) = engine("over-bound", Profile::Mobile);
+    let (mut x, mut v) = (7u64, vec![0u8; 8192]);
+    for n in 0..12_000i64 {
+        noise(&mut x, &mut v);
+        e.put(16, &Value::NitriteId(n % 64), &v).unwrap();
+    }
+    let r = e.verify().unwrap();
+    assert!(r.of(Class::Corruption).is_empty() && r.of(Class::Leak).is_empty());
+    assert!(r.of(Class::Warning).iter().any(|f| f.what.contains("space_bound")), "{:?}", r.findings);
+    e.commit(Durability::Sync).unwrap();
+    assert_eq!(e.counters.space_waits, 1);
+    assert!(e.space_used_and_live().0 <= e.space_levels().1);
+    assert!(e.verify().unwrap().ok());
+}

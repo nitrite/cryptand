@@ -131,6 +131,11 @@ impl Metrics for Engine {
         m.insert("write_amp_value".into(), Metric::Count(c.write_amp_value));
         m.insert("write_amp_key_index".into(), Metric::Count(c.write_amp_key_index));
         m.insert("write_amp_gc".into(), Metric::Count(c.write_amp_gc));
+        // 13 §6: `used` against 04 §6.7's `space_bound`.
+        let (used, _) = self.space_used_and_live();
+        m.insert("space_used".into(), Metric::Count(used));
+        m.insert("space_bound".into(), Metric::Count(self.space_levels().1));
+        m.insert("space_waits".into(), Metric::Count(c.space_waits));
         let bp = crate::txn::Backpressure::compute(&crate::txn::bounds_of(self)?);
         m.insert("backpressure_delay_ms".into(), Metric::Ratio(bp.delay_ms));
         m.insert(
