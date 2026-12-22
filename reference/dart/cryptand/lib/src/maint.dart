@@ -635,11 +635,18 @@ extension _Maintain on Engine {
       if (over / vlog.segmentBytes > spacePeak) spacePeak = over / vlog.segmentBytes;
       // 04 §6.7 (ab1db49): space_bound adds three value-log segments.
       if (over <= 3 * vlog.segmentBytes) return;
-      final v = _pickVictim(eligibleOnly: true, exclude: busy);
-      if (v == null) return; // the bound yields
+      var v = _pickVictim(eligibleOnly: true, exclude: busy);
+      _GJob? j;
+      if (v == null) {
+        // The only eligible victims are being collected: finish that job.
+        j = _running.whereType<_GJob>().firstOrNull;
+        if (j == null) return; // no eligible victim: the bound yields
+        _running.remove(j);
+        v = j.victim;
+      }
       spaceWaits++;
-      if (v.liveBytes > 0) {
-        final j = _GJob(this, v);
+      if (j != null || v.liveBytes > 0) {
+        j ??= _GJob(this, v);
         while (!j.done) {
           j.step(1 << 62);
         }
