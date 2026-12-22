@@ -3,10 +3,12 @@
 ## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 16841d6.
-  All three engines are committed (R e112f5c, J 7e1c20a, D 85e05b4), with the writer wait at the space bound.
-  Vectors at D 29863cb: J matched 6 of 8 and has a snapshot-pin bug behind seed22 (closing a scan drops the pin);
-  R's result on the 8 is not in yet.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: f0c4f7d.
+  Dart 5861f03 has F-261 (tail truncation) fixed; R and J still have it. J fixes a snapshot-pin bug (closing a scan
+  drops the pin, seed22). R's result on D's 8 vectors is not in yet.
+- NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
+  superblock never overwritten nor its extents reused, check on open, `sync_window`, commit-id jump. None of R/J/D
+  has it yet. P2 must be rerun after it: R commits at `os`, D at `sync`, so the runs below do not compare on space.
 - P2 4 GB, random bytes, spec 16841d6 rules: R and D write the same (GC 13.7 GB, jobs 5.48, flush 1.05): WA 2.29 by
   engine counters; R's disk counter 2.09, run alone. file/live D 1.49, R 1.54 (live counted differently: 4.124 vs 4.072).
   G1 random is now <= 2.3 (human). Compressible R: WA 0.40, file/live 1.27, but that corpus compresses 4:1; G1 wants
@@ -59,6 +61,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: make unsynced commits power-cut safe inside N3, with check-then-fall-back and a record checksum seed (format change). F-261: tail truncation was missing in all three.
 - 12-22: human: G1 incompressible relaxed from 2.0 to 2.3 at 4 GB; file goal stays 1.5x. R and D write the same bytes, so the miss is the design's.
 - 12-22: human: pinned free space is not `used`; one commit may pass the bound by its own size (16841d6). First R/J/D vector comparison: 2 Dart bugs. Mobile space peaks must be re-measured.
 - 12-22: human: hard space bound = 1.5x + 3 vlog segments, trigger unchanged (ab1db49); page-based trigger alone still let seed22-mobile hit the bound.
