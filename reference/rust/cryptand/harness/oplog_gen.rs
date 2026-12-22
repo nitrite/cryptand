@@ -29,6 +29,10 @@ impl Rng {
 
 /// Bytes of a value as the format defines them; checkers in other languages must match.
 #[allow(dead_code)]
+/// Header option `"half":1` (conformance/trace/README.md): every second
+/// 32-byte block of a value repeats the one before it.
+pub static HALF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn value_bytes(n: usize, seed: u64) -> Vec<u8> {
     let mut r = Rng(seed);
     let mut v = Vec::with_capacity(n + 8);
@@ -36,6 +40,13 @@ pub fn value_bytes(n: usize, seed: u64) -> Vec<u8> {
         v.extend_from_slice(&r.next().to_le_bytes());
     }
     v.truncate(n);
+    if HALF.load(std::sync::atomic::Ordering::Relaxed) {
+        for i in 0..n {
+            if (i / 32) % 2 == 1 {
+                v[i] = v[i - 32];
+            }
+        }
+    }
     v
 }
 
@@ -58,6 +69,11 @@ struct Cfg {
     big: f64,
     prefix: usize,
     mix: [u32; 20],
+    /// `--durability none=W,os=W,sync=W,full=W`: commit durability weights;
+    /// `None` keeps the uniform draw every existing vector was made with.
+    durability: Option<[u64; 4]>,
+    half: bool,
+    layout: bool,
 }
 
 struct Gen {
@@ -189,7 +205,14 @@ impl Gen {
             }
             "snapshot" | "release" => self.put(true),
             "commit" => {
-                let d = ["none", "os", "sync", "full"][self.r.below(4) as usize];
+                let i = match self.c.durability {
+                    None => self.r.below(4) as usize,
+                    Some(w) => {
+                        let mut x = self.r.below(w.iter().sum());
+                        w.iter().position(|&wi| if x < wi { true } else { x -= wi; false }).unwrap()
+                    }
+                };
+                let d = ["none", "os", "sync", "full"][i];
                 format!(r#"{{"op":"commit","d":"{d}"}}"#)
             }
             "reopen" => {
@@ -213,9 +236,10 @@ impl Gen {
 
     fn write(&mut self, out: &mut impl std::io::Write) -> std::io::Result<()> {
         let c = &self.c;
+        let opts = format!("{}{}", if c.half { r#","half":1"# } else { "" }, if c.layout { r#","layout":1"# } else { "" });
         writeln!(
             out,
-            r#"{{"oplog":1,"seed":{},"profile":"{}","encrypted":{},"trees":{},"keys":{},"skew":{},"big":{},"prefix":{}}}"#,
+            r#"{{"oplog":1,"seed":{},"profile":"{}","encrypted":{},"trees":{},"keys":{},"skew":{},"big":{},"prefix":{}{opts}}}"#,
             c.seed, c.profile, c.encrypted, c.trees, c.keys, c.skew, c.big, c.prefix
         )?;
         for _ in 0..self.c.ops {
@@ -242,6 +266,9 @@ fn parse(args: &[String]) -> Result<Cfg, String> {
         big: 0.05,
         prefix: 0,
         mix: MIX,
+        durability: None,
+        half: false,
+        layout: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -257,6 +284,20 @@ fn parse(args: &[String]) -> Result<Cfg, String> {
             "--skew" => c.skew = val()?.parse().map_err(|e| bad(&e))?,
             "--big" => c.big = val()?.parse().map_err(|e| bad(&e))?,
             "--prefix" => c.prefix = val()?.parse().map_err(|e| bad(&e))?,
+            "--half" => c.half = true,
+            "--layout" => c.layout = true,
+            "--durability" => {
+                let mut w = [0u64; 4];
+                for kv in val()?.split(',') {
+                    let (k, x) = kv.split_once('=').ok_or(bad(&"want d=weight"))?;
+                    let i = ["none", "os", "sync", "full"].iter().position(|d| *d == k).ok_or(bad(&format!("unknown durability {k}")))?;
+                    w[i] = x.parse().map_err(|e| bad(&e))?;
+                }
+                if w.iter().sum::<u64>() == 0 {
+                    return Err(bad(&"weights sum to 0"));
+                }
+                c.durability = Some(w);
+            }
             "--maint" => {
                 let w = val()?.parse().map_err(|e| bad(&e))?;
                 c.mix[14..].fill(w);

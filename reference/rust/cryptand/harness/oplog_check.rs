@@ -313,16 +313,32 @@ const TRACED: [&str; 6] = ["commit", "checkpoint", "compact", "gc", "shrink", "r
 
 /// One trace line (`conformance/trace/README.md`): the manifest in tree-6 order, then the
 /// value-log segments not yet retired, by id.
-fn layout(e: &mut Engine, line: usize) -> Result<String, String> {
+/// `"layout":1` adds `:START:PAGES` to each item and ` file PAGE_COUNT`.
+fn layout(e: &mut Engine, line: usize, placed: bool) -> Result<String, String> {
     let mut s = format!("@{line} lsm");
     for r in e.manifest.all(&mut e.pager).map_err(|x| format!("manifest: {x}"))? {
         s += &format!(" {}:{}.{}:{}-{}:{}", r.segment_id, r.level, r.group, hexs(&r.min_key), hexs(&r.max_key), r.entries);
+        if placed {
+            s += &format!(":{}:{}", r.start_page, r.pages);
+        }
     }
     s += " vlog";
     for (id, v) in e.vlog_stats.iter().filter(|(_, v)| !v.retired()) {
         s += &format!(" {id}:{}:{}", v.bytes, v.live_bytes);
+        if placed {
+            s += &format!(":{}:{}", v.start_page, v.pages);
+        }
+    }
+    if placed {
+        s += &format!(" file {}", e.pager.page_count);
     }
     Ok(s)
+}
+
+/// The header options that change how a log replays (`"half"`); `"layout"`
+/// only changes what a trace prints.
+fn header_opts(h: &J) {
+    gen::HALF.store(h["half"] == 1, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> Result<String, String> {
@@ -331,6 +347,8 @@ fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> 
     if h["oplog"] != 1 {
         return Err("line 1: not an oplog v1".into());
     }
+    header_opts(&h);
+    let placed = h["layout"] == 1;
     let profile = match h["profile"].as_str().unwrap_or("desktop") {
         "mobile" => Profile::Mobile,
         "tablet" => Profile::Tablet,
@@ -359,7 +377,7 @@ fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> 
             r.step(&j).map_err(|e| format!("line {}: {} — {e}", n + 2, j["op"]))?;
             if let Some(t) = trace.as_deref_mut() {
                 if TRACED.contains(&j["op"].as_str().unwrap_or("")) {
-                    t.push(layout(&mut r.e, n + 2)?);
+                    t.push(layout(&mut r.e, n + 2, placed)?);
                 }
             }
             if r.erased {
@@ -401,6 +419,7 @@ fn model_apply(m: &mut Model, clock: &mut u64, j: &J) {
 fn hop(log: &str, db: &Path, from: usize, to: usize) -> Result<String, String> {
     let lines: Vec<&str> = log.lines().collect();
     let h: J = serde_json::from_str(lines[0]).map_err(|e| format!("line 1: {e}"))?;
+    header_opts(&h);
     let profile = match h["profile"].as_str().unwrap_or("desktop") {
         "mobile" => Profile::Mobile,
         "tablet" => Profile::Tablet,
@@ -443,6 +462,7 @@ fn hop(log: &str, db: &Path, from: usize, to: usize) -> Result<String, String> {
 
 fn header(log: &str) -> Result<(Profile, bool, u32), String> {
     let h: J = serde_json::from_str(log.lines().next().ok_or("empty log")?).map_err(|e| format!("line 1: {e}"))?;
+    header_opts(&h);
     let profile = match h["profile"].as_str().unwrap_or("desktop") {
         "mobile" => Profile::Mobile,
         "tablet" => Profile::Tablet,
