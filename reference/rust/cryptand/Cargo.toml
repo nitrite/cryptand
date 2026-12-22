@@ -132,3 +132,8 @@ required-features = ["harness"]
 name = "readprof"
 path = "benches/readprof.rs"
 required-features = ["harness"]
+
+[[bin]]
+name = "alloc_trace"
+path = "harness/alloc_trace.rs"
+required-features = ["harness"]

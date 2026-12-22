@@ -20,12 +20,9 @@ use std::process::{Command, Output};
 
 /// The binary Cargo just built, beside this test's own executable.
 fn bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test exe");
-    p.pop(); // deps/
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("cryptand")
+    // Cargo builds the binary for integration tests and names it here; the
+    // path next to the test exe moved with cargo 1.100's build-dir layout.
+    PathBuf::from(env!("CARGO_BIN_EXE_cryptand"))
 }
 
 /// Held while a test holds a database open in this process, and around each

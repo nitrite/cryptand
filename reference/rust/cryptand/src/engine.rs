@@ -1262,6 +1262,12 @@ impl Engine {
             self.flush()?;
         }
         self.commit(Durability::Sync)?;
+        // 10 §10 step 4 (bd033b0): the other slot may still name pages past
+        // this page_count (01 §6's two-slot minimum); a second synced
+        // superblock frees them for the cut below.
+        if self.pager.slot_pages.iter().any(|&p| p > self.pager.page_count) {
+            self.commit(Durability::Sync)?;
+        }
         // `Pager::grow` preallocates in chunks (`01-container.md` §6 MAY), and
         // that tail is past `page_count`, so it is debris to every reader. Left
         // on a closed file it is up to `grow_chunk_pages - 1` pages of nothing

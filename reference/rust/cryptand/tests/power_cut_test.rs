@@ -509,3 +509,24 @@ fn a_nonce_raise_inside_a_batch_makes_its_commit_synced() {
     assert!(bad.is_empty(), "verify: {bad:?}");
     assert_eq!(state(&mut e), m, "the batch was lost");
 }
+
+/// F-266 item 3: an extent the pending commit freed is still named by the
+/// superblock a nonce raise publishes, so it stays blocked after the raise.
+#[test]
+fn frees_of_the_pending_commit_stay_blocked_after_a_nonce_raise() {
+    let t = TempDb::new("pc-raise-free");
+    let (mut e, _) = base(&t.path, true);
+    let start = e.pager.alloc_extent(4).unwrap();
+    e.commit(Durability::Sync).unwrap(); // published: S names it
+    // The next unit of work frees it, as an engine free does, then raises.
+    e.pager.free_extent(start, 4, e.sb.commit_id);
+    let before = e.sb.commit_id;
+    e.narrow_nonce_window(0);
+    e.allocate_nonce().unwrap();
+    assert!(e.sb.commit_id > before, "no raise happened");
+    // Nothing else holds the floor down (as when the last snapshot goes):
+    // it rises as far as the newest synced superblock allows, S - 1.
+    e.pager.set_floor(u64::MAX);
+    let again = e.pager.alloc_extent(4).unwrap();
+    assert_ne!(again, start, "an extent the raise's superblock still names was handed out again");
+}
