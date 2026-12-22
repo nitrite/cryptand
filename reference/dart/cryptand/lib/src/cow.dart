@@ -206,6 +206,10 @@ final class PageStore {
   /// covers. Unbounded in memory, where nothing survives a cut.
   int syncedCommit = 1 << 62;
 
+  /// 09 §6: a vector-region byte was written since the last synced
+  /// superblock, so the next commit is synced.
+  bool regionWritten = false;
+
   /// §5.2's page cipher. `null` on an unencrypted database.
   PageCrypto? crypto;
 

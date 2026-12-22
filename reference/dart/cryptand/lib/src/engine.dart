@@ -1463,7 +1463,9 @@ final class Engine {
     // os/none commit past the window publishes a synced superblock (no
     // step D forced: that decision is above).
     if (durability.code < Durability.sync.code &&
-        (_syncWindowDue || (store.file != null && store.namesAcrossSync))) {
+        (_syncWindowDue ||
+            store.regionWritten ||
+            (store.file != null && store.namesAcrossSync))) {
       durability = Durability.sync;
     }
     _barrier(durability);

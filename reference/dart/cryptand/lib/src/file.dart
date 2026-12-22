@@ -147,7 +147,7 @@ abstract final class DatabaseFile {
       e
         ..syncedSlot = slot
         ..writtenAtSync = bytesWrittenTo(raf);
-      store.syncedCommit = sb.commitId;
+      store..syncedCommit = sb.commitId..regionWritten = false;
     }
     // 01 §6 (F-261): the filesystem sees the cut once a synced superblock
     // names it, and never below the other slot's page_count, so a torn

@@ -22,6 +22,7 @@ Future<(String, Engine)> _fresh(int vlogBytes) async {
 }
 
 void main() {
+  vectorRules();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -156,5 +157,34 @@ void main() {
     expect(v.isSound, isTrue, reason: '$v');
     expect(back.get(16, CNitriteId(1)), hasLength(9000));
     await back.close();
+  });
+}
+
+void vectorRules() {
+  test('09 §6 (F-265): a changed vector takes a new slot; the commit is synced',
+      () async {
+    final path =
+        '${Directory.systemTemp.createTempSync('sbvec-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
+    final db = await DatabaseFile.open(path);
+    final e = db.engine;
+    final c = await db.createCollection('c');
+    final idx = await c.createVectorIndex('emb', dim: 2, initialSlots: 8);
+    await c.put(CNitriteId(1), CDoc({'emb': CVector.f32([1, 0])}));
+    await e.commit(durability: Durability.sync);
+    final old = idx.region.readVector(1);
+    // A commit with no region bytes stays os.
+    await c.put(CNitriteId(2), CDoc({'x': CInt.of(NumType.u64, 1)}));
+    await e.commit(durability: Durability.os);
+    expect(e.durabilityAchieved, isNot(Durability.sync));
+    await c.put(CNitriteId(1), CDoc({'emb': CVector.f32([5, 5])}));
+    expect(idx.region.readVector(1), old, reason: 'slot 1 was overwritten');
+    await e.commit(durability: Durability.os);
+    expect(e.durabilityAchieved, Durability.sync);
+    expect(idx.search([5, 5], 1).single.$1, 1);
+    expect(idx.verifyMaps(), isEmpty);
+    expect(idx.size, 1);
+    await e.close();
   });
 }
