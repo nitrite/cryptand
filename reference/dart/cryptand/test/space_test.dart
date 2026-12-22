@@ -27,7 +27,8 @@ void main() {
     for (var cycle = 0; cycle < 400; cycle++) {
       final e = (await DatabaseFile.open(path)).engine;
       for (var i = 0; i < 256; i++) {
-        await e.put(16, CNitriteId(i), Uint8List(4096)..fillRange(0, 4096, cycle % 256));
+        await e.put(16, CNitriteId(i),
+            Uint8List(4096)..fillRange(0, 4096, cycle % 256));
       }
       await e.commit();
       await e.close();
@@ -42,8 +43,8 @@ void main() {
     final e = (await DatabaseFile.open(path)).engine;
     final len = (e.store.pageCount - e.store.freedPages) * e.store.pageSize;
     for (var i = 0; i < 256; i++) {
-      expect(
-          e.get(16, CNitriteId(i)), Uint8List(4096)..fillRange(0, 4096, 399 % 256));
+      expect(e.get(16, CNitriteId(i)),
+          Uint8List(4096)..fillRange(0, 4096, 399 % 256));
     }
     // 04 §6.7 space bound (a small database is held to the floor).
     final floor = 4 * e.vlog.segmentBytes + 4 * e.profile.segmentTargetBytes;
@@ -81,7 +82,8 @@ void main() {
   test('F-158: compaction keeps the page cache within its budget', () async {
     // Before the fix each compaction output was admitted whole: a 10^7 build
     // held a 100 MB output extent in a 64 MB cache.
-    final e = Engine(valueCodec: 0, memtableEntries: 500, inlineMax: 1024)..pageCacheBytes = 64 << 10;
+    final e = Engine(valueCodec: 0, memtableEntries: 500, inlineMax: 1024)
+      ..pageCacheBytes = 64 << 10;
     Uint8List v(int i) => Uint8List(100)..fillRange(0, 100, i % 251);
     for (var i = 0; i < 20000; i++) {
       await e.put(16, CNitriteId(i), v(i));
@@ -173,9 +175,9 @@ void main() {
         '${Directory.systemTemp.createTempSync('cryptand-f258-').path}/db.cryptand';
     await DatabaseFile.save(
         Database(
-            engine: Engine(
-                valueCodec: 0, pageSize: 4096, vlogSegmentBytes: 4 << 20)
-              ..setProfile(Profile.mobile)),
+            engine:
+                Engine(valueCodec: 0, pageSize: 4096, vlogSegmentBytes: 4 << 20)
+                  ..setProfile(Profile.mobile)),
         path);
     final e = (await DatabaseFile.open(path)).engine
       ..maintPace = 0
@@ -184,7 +186,8 @@ void main() {
     var worst = 0.0;
     for (var round = 0; round < 40; round++) {
       for (var i = 0; i < 400; i++) {
-        await e.put(16, CNitriteId(i), Uint8List(5000)..fillRange(0, 5000, round));
+        await e.put(
+            16, CNitriteId(i), Uint8List(5000)..fillRange(0, 5000, round));
       }
       await e.commit();
       final used = (e.store.pageCount - e.store.freedPages) * e.store.pageSize;
@@ -203,7 +206,113 @@ void main() {
     await e.close();
   });
 
-  test('10 §5: a pending loop publish lost to a kill reopens pre-job', () async {
+  test(
+      '16841d6: pinned free space is not used; it is reusable once snapshots close',
+      () async {
+    // 10 §6 / 04 §6.7: maintenance is starved (no credit, 1-byte steps), so
+    // only the writer's own wait can hold `used` to the bound.
+    final path =
+        '${Directory.systemTemp.createTempSync('cryptand-f258-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(
+            engine:
+                Engine(valueCodec: 0, pageSize: 4096, vlogSegmentBytes: 4 << 20)
+                  ..setProfile(Profile.mobile)),
+        path);
+    final e = (await DatabaseFile.open(path)).engine
+      ..maintPace = 0
+      ..compactionStepBytes = 1;
+    final floor = 4 * e.vlog.segmentBytes + 4 * e.profile.segmentTargetBytes;
+    var worst = 0.0;
+    final snaps = <Snapshot>[];
+    for (var round = 0; round < 40; round++) {
+      for (var i = 0; i < 400; i++) {
+        await e.put(
+            16, CNitriteId(i), Uint8List(5000)..fillRange(0, 5000, round));
+      }
+      await e.commit();
+      snaps.add(e.snapshot());
+      final used = (e.store.pageCount - e.store.freedPages) * e.store.pageSize;
+      final r = used / floor;
+      if (r > worst) worst = r;
+    }
+    // 04 §6.7 (16841d6): extents a snapshot pins are free, so the file may
+    // outgrow space_bound while the snapshots live.
+    final usedBytes =
+        (e.store.pageCount - e.store.freedPages) * e.store.pageSize;
+    final pinned = e.store.pageCount * e.store.pageSize - usedBytes;
+    printOnFailure(
+        'pinned $pinned of file ${e.store.pageCount * e.store.pageSize}');
+    expect(worst,
+        lessThanOrEqualTo(1.5 + (3 * e.vlog.segmentBytes + 2.1e6) / floor));
+    expect(e.store.pageCount * e.store.pageSize, greaterThan(2 * floor));
+    for (var r = 0; r < 40; r += 13) {
+      expect(e.get(16, CNitriteId(7), at: snaps[r]),
+          Uint8List(5000)..fillRange(0, 5000, r));
+    }
+    snaps.forEach(e.release);
+    await e.commit();
+    final pages = e.store.pageCount;
+    for (var round = 40; round < 60; round++) {
+      for (var i = 0; i < 400; i++) {
+        await e.put(
+            16, CNitriteId(i), Uint8List(5000)..fillRange(0, 5000, round));
+      }
+      await e.commit();
+    }
+    expect(e.store.pageCount, pages, reason: 'freed space was not reused');
+    for (var i = 0; i < 400; i += 37) {
+      expect(e.get(16, CNitriteId(i)), Uint8List(5000)..fillRange(0, 5000, 59));
+    }
+    expect(e.verifyStructure().findings, isEmpty);
+    await e.close();
+  });
+
+  test(
+      'F-258: a writer finishes a running collection job holding the only victim',
+      () async {
+    // 04 §6.7: the only eligible victim is already being collected and LSM
+    // garbage (maintenance starved) keeps used over space_bound.
+    final path =
+        '${Directory.systemTemp.createTempSync('cryptand-f258b-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(
+            engine: Engine(valueCodec: 0, pageSize: 4096)
+              ..setProfile(Profile.mobile)),
+        path);
+    final e = (await DatabaseFile.open(path)).engine
+      ..maintPace = 0
+      ..compactionStepBytes = 1
+      ..segmentTargetBytes = 64 << 10;
+    e.vlog.segmentBytes = 128 << 10; // space_floor 768 KiB: a short test
+    for (var i = 0; i < 100; i++) {
+      await e.put(16, CNitriteId(i), Uint8List(5000)..fillRange(0, 5000, 1));
+    }
+    await e.commit();
+    for (var i = 0; i < 20; i += 2) {
+      await e.put(16, CNitriteId(i), Uint8List(5000)..fillRange(0, 5000, 2));
+    }
+    await e.commit();
+    e.vlog.sealOpen();
+    expect(e.startCollection(), isTrue);
+    for (var r = 0; r < 400 && e.spaceWaits == 0; r++) {
+      for (var i = 0; i < 500; i++) {
+        await e.put(
+            16, CNitriteId(100000 + i), Uint8List(40)..fillRange(0, 40, r));
+      }
+      await e.commit();
+    }
+    expect(e.spaceWaitsOnRunningJob, greaterThan(0));
+    for (var i = 0; i < 100; i++) {
+      expect(e.get(16, CNitriteId(i)),
+          Uint8List(5000)..fillRange(0, 5000, i < 20 && i.isEven ? 2 : 1));
+    }
+    expect(e.verifyStructure().findings, isEmpty);
+    await e.close();
+  });
+
+  test('10 §5: a pending loop publish lost to a kill reopens pre-job',
+      () async {
     // 83b9c5c: a publish inside maintain() writes no superblock; a kill
     // before the next commit loses the job and nothing else, and the extents
     // it freed are not reused before a superblock carries the free.
@@ -211,13 +320,15 @@ void main() {
         '${Directory.systemTemp.createTempSync('cryptand-pend-').path}/db.cryptand';
     await DatabaseFile.save(
         Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
-    final s1 = (await DatabaseFile.open(path)).engine..setProfile(Profile.mobile);
+    final s1 = (await DatabaseFile.open(path)).engine
+      ..setProfile(Profile.mobile);
     for (var i = 0; i < 140000; i++) {
       await s1.put(16, CNitriteId(i), Uint8List(60)..fillRange(0, 60, 7));
       if (i % 35000 == 34999) await s1.flush(); // four L0 segments, no credit
     }
     await s1.close();
-    final e = (await DatabaseFile.open(path)).engine..setProfile(Profile.mobile);
+    final e = (await DatabaseFile.open(path)).engine
+      ..setProfile(Profile.mobile);
     Set<int> ids(Engine x) => {
           for (var l = 0; l <= x.lastLevel; l++)
             for (final r in x.refsAt(l)) r.segmentId
@@ -247,7 +358,8 @@ void main() {
     expect(ids(back).containsAll(after), isTrue);
     expect(ids(back).intersection(before), isEmpty);
     expect(back.verifyStructure().findings, isEmpty);
-    expect(back.get(17, CNitriteId(299)), Uint8List(8000)..fillRange(0, 8000, 9));
+    expect(
+        back.get(17, CNitriteId(299)), Uint8List(8000)..fillRange(0, 8000, 9));
     await back.close();
   });
 
@@ -262,13 +374,15 @@ void main() {
             engine: Engine(valueCodec: 0, pageSize: 4096)
               ..setProfile(Profile.mobile)),
         path);
-    final s1 = (await DatabaseFile.open(path)).engine..setProfile(Profile.mobile);
+    final s1 = (await DatabaseFile.open(path)).engine
+      ..setProfile(Profile.mobile);
     for (var i = 0; i < 140000; i++) {
       await s1.put(16, CNitriteId(i), Uint8List(60)..fillRange(0, 60, 7));
       if (i % 35000 == 34999) await s1.flush(); // four L0 segments, no credit
     }
     await s1.close(); // flushes outside maintain(), no credit
-    final e = (await DatabaseFile.open(path)).engine..setProfile(Profile.mobile);
+    final e = (await DatabaseFile.open(path)).engine
+      ..setProfile(Profile.mobile);
     var leaks = 0, held = 0;
     for (var n = 0; n < 1000 && !e.hasUnpublishedOutputs; n++) {
       e.maybeCompact(budgetBytes: 1); // one step at a time
@@ -307,7 +421,9 @@ void main() {
     expect(tags, [published]);
   });
 
-  test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'F-236: one debt pass merges a bounded set of cold runs', () async {
+  test(
+      skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4',
+      'F-236: one debt pass merges a bounded set of cold runs', () async {
     // Before the fix a debt pass reclustered the whole last level, rewriting
     // every cold value: here 32 generations of 1 MiB in one pass.
     final e = Engine(valueCodec: 0)..autoCollect = false;
@@ -366,9 +482,13 @@ void main() {
     for (var k = 0; k < n; k++) {
       expect(e.get(16, CNitriteId(k)), v(k), reason: 'key $k');
     }
-  }, skip: '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
+  },
+      skip:
+          '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
 
-  test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'F-239: one promotion step moves at most a step budget', () async {
+  test(
+      skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4',
+      'F-239: one promotion step moves at most a step budget', () async {
     // Before the fix one step moved a whole hot segment (64 MiB on desktop,
     // 1 MiB here): 16 step budgets in a single foreground flush.
     // Two levels: every L0 compaction is a last-level one.
@@ -462,7 +582,9 @@ void main() {
           reason: 'key $k');
     }
     expect(e.verifyStructure().isSound, isTrue);
-  }, skip: '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
+  },
+      skip:
+          '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
 
   test('F-243: one debt step reads at most a step budget', () async {
     // Before the fix a paced compaction ran up to four whole debt passes
@@ -509,9 +631,13 @@ void main() {
           reason: 'key $k');
     }
     expect(e.verifyStructure().isSound, isTrue);
-  }, skip: '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
+  },
+      skip:
+          '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
 
-  test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'F-242: reclaim walks each key segment once', () async {
+  test(
+      skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4',
+      'F-242: reclaim walks each key segment once', () async {
     // Before the fix every reclaim with an empty value-log segment walked the
     // whole key index, and promotion (F-237) empties one per hot segment: a
     // bulk load got slower as it grew.
@@ -525,7 +651,8 @@ void main() {
     for (var round = 0; round < 3; round++) {
       for (var i = 0; i < n; i++) {
         final k = (i * 7919) % n;
-        await e.put(16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round));
+        await e.put(
+            16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round));
       }
       await e.commit();
     }

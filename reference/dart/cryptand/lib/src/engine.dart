@@ -686,6 +686,22 @@ final class Engine {
   /// Times a commit ran collection first at the hard space bound (10 §6).
   int spaceWaits = 0;
 
+  /// Waits that finished a running collection job (its victim the only one).
+  int spaceWaitsOnRunningJob = 0;
+
+  /// Tests: start a collection job in the maintenance loop on the best
+  /// eligible victim and leave it running after one tiny step.
+  bool startCollection() {
+    if (_running.isNotEmpty) return false;
+    final v = _pickVictim(eligibleOnly: true, exclude: {
+      for (final x in vlog.segments.values)
+        if (x.liveBytes == 0) x.id
+    });
+    if (v == null) return false;
+    _running.add(_GJob(this, v)..step(1));
+    return true;
+  }
+
   /// Peak of (used − pct × max(L, floor)) / vlog_segment_bytes at commits.
   double spacePeak = double.negativeInfinity;
 

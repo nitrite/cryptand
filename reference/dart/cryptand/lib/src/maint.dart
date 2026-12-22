@@ -645,6 +645,7 @@ extension _Maintain on Engine {
         if (j == null) return; // no eligible victim: the bound yields
         _running.remove(j);
         v = j.victim;
+        spaceWaitsOnRunningJob++;
       }
       spaceWaits++;
       if (j != null || v.liveBytes > 0) {
