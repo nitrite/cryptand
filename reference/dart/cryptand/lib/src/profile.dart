@@ -190,6 +190,8 @@ extension EngineProfile on Engine {
     vlog.segmentBytes = p.vlogSegmentBytes;
     segmentTargetBytes = p.segmentTargetBytes;
     compactionJobs = p.compactionJobs;
+    filterBitsUpper = p.filterBitsUpper; // 12 §1, 04 §2.4
+    filterBitsLast = p.filterBitsLast;
     maintPace = null;
     compactionStepBytes = null;
     // `01-container.md` §7 — the codec is a profile constant, and a profile

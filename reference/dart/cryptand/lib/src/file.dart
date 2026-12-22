@@ -340,6 +340,8 @@ abstract final class DatabaseFile {
       segmentTargetBytes: e.segmentTargetBytes ?? e.profile.segmentTargetBytes,
       maintPace: e.maintPace ?? e.profile.maintPace,
       compactionJobs: e.compactionJobs,
+      filterBitsUpper: e.filterBitsUpper,
+      filterBitsLast: e.filterBitsLast,
       liveKeyBytes: e.liveKeyBytes,
       writerId: writerId ?? e.writerId,
       // Set once at creation and carried, as Rust and Java do.
@@ -1247,7 +1249,9 @@ abstract final class DatabaseFile {
         )
         ..segmentTargetBytes = sb.segmentTargetBytes
         ..maintPace = sb.maintPace
-        ..compactionJobs = sb.compactionJobs;
+        ..compactionJobs = sb.compactionJobs
+        ..filterBitsUpper = sb.filterBitsUpper
+        ..filterBitsLast = sb.filterBitsLast;
       e.vlog.segmentBytes = sb.vlogSegmentBytes;
       e.durabilityAchieved = Durability.fromCode(sb.durabilityAchieved);
       e

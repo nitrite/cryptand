@@ -477,6 +477,10 @@ final class Engine {
   /// The greatest commit_id either slot held at open (10 §2 F's jump base).
   int slotCeiling = 0;
 
+  /// 04 §2.4 / 12 §1: filter bits per key above the last level and at it,
+  /// from the profile or the superblock (F-271).
+  int filterBitsUpper = 16, filterBitsLast = 10;
+
   /// 10 §10 step 4: after the final synced superblock, if the other slot names
   /// more pages, the same superblock with the next commit_id goes there too
   /// and the file is cut to page_count. Set by `DatabaseFile`.
@@ -1684,10 +1688,12 @@ final class Engine {
         commitId: store.commitId, // 01 §3: the commit that publishes it (§2.2)
         level: level,
         group: group,
-        // §2.4: 16 bits above the last level, 10 at it. The upper levels hold
+        // §2.4: the profile's upper rate above the last level (16 on desktop),
+        // its last-level rate at it (10). The upper levels hold
         // little data, so a high rate there is nearly free and it is what
         // bounds the read tail.
-        filterBitsPerKey: !filters ? 0 : (level == lastLevel ? 10 : 16),
+        filterBitsPerKey:
+            !filters ? 0 : (level == lastLevel ? filterBitsLast : filterBitsUpper),
       );
 
   Segment _publish(SegmentBuilder b, {required int level, required int group}) {
