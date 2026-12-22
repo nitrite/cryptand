@@ -616,6 +616,35 @@ extension _Maintain on Engine {
     return spent;
   }
 
+  /// 01 §6 shrink steps 1-2 (1769917): run every running job to its end and
+  /// publish it as the loop would.
+  void _finishRunning() {
+    while (_running.isNotEmpty) {
+      final j = _running.removeAt(0);
+      while (!j.done) {
+        j.step(1 << 62);
+      }
+      if (j is _CJob) j.publish();
+      if (j is _GJob) {
+        _flushS(); // 04 §6.8: forced step D before the free
+        _freeVlog(j.victim);
+        coldCollections++;
+      }
+    }
+  }
+
+  /// 01 §6 shrink step 3: a synced maintenance publish — no step D, no
+  /// credit, no maintain().
+  void _shrinkCommit() {
+    final was = _inMaint;
+    _inMaint = true;
+    try {
+      _commitS(durability: Durability.sync);
+    } finally {
+      _inMaint = was;
+    }
+  }
+
   /// 10 §6 / 04 §6.7: a writer at the hard space bound runs collection jobs
   /// first, each committed so the freed space can be allocated (10 §5 MUST
   /// 3), until it is under the bound or no eligible victim is left.

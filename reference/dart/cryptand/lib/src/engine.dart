@@ -1904,30 +1904,35 @@ final class Engine {
   /// ponytail: no hop over a hole below the highest extent (Rust's `hop`);
   /// add it if a settled file still ends above its live data.
   int relocateAndTruncate() {
+    sessionPublish();
     final pending = _job;
     if (pending != null) {
       while (!stepCompaction(pending)) {}
       finishCompaction(pending);
       _job = null;
     }
-    // An open value-log segment takes positioned appends where it stands.
+    // 1769917 step 1: finish the running jobs, then seal.
+    _finishRunning();
     vlog.sealOpen();
     final before = store.pageCount;
-    // What was freed since the last commit is reusable from the next.
-    _commitS();
+    // Step 2: one ordinary sync commit (step D, credit, maintain()), even
+    // when nothing will move; then finish what it left running.
+    _commitS(durability: Durability.sync);
+    _finishRunning();
+    // Step 3: moves and the cut, each commit a synced maintenance publish.
     store.lowFirst = true;
     try {
       _relocateTrees();
       for (var pass = 0; pass < 2; pass++) {
         store.coalesceReclaimable();
         _relocateDown();
-        _commitS();
+        _shrinkCommit();
       }
       _relocateTrees();
       // Tree 1's own pages can stand right above the live data, where the
       // cut refuses to go (F-054); one more commit rewrites it low-first.
       if (!_cutTail()) {
-        _commitS();
+        _shrinkCommit();
         _cutTail();
       }
     } finally {
@@ -2068,7 +2073,7 @@ final class Engine {
       if (p < high) store.free(p);
     }
     freelist.dropRoot();
-    _commitS();
+    _shrinkCommit();
     // Only now: until that superblock, the old one named pages past it.
     store.truncateFile();
     return true;
