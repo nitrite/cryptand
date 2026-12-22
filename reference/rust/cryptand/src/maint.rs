@@ -245,12 +245,15 @@ impl Engine {
         Ok((v + k) as u128 * 100 > (self.sb.space_budget_pct as u128).saturating_sub(10) * (live as u128).max(floor))
     }
 
-    /// `(V, V_live)`: Σ `bytes` and Σ `live_bytes` over tree 7.
-    pub(crate) fn vlog_totals(&self) -> (u64, u64) {
-        self.vlog_stats
-            .values()
-            .filter(|s| !s.retired())
-            .fold((0, 0), |(v, l), s| (v + s.bytes, l + s.live_bytes))
+    /// 04 §6.7 (ab1db49): `(trigger, space_bound)` in bytes: `(pct − 10)%`
+    /// and `pct% × max(L, space_floor) + 3 × vlog_segment_bytes`.
+    pub fn space_levels(&self) -> (u64, u64) {
+        let (_, live) = self.space_used_and_live();
+        let floor = 4 * self.sb.vlog_segment_bytes as u64 + 4 * self.sb.segment_target_bytes as u64;
+        let base = live.max(floor) as u128;
+        let pct = self.sb.space_budget_pct as u128;
+        let trigger = (pct.saturating_sub(10) * base / 100) as u64;
+        (trigger, (pct * base / 100) as u64 + 3 * self.sb.vlog_segment_bytes as u64)
     }
 
     /// 10 §6.1 `overshoot()`.

@@ -240,11 +240,10 @@ pub fn bounds_of(engine: &mut Engine) -> Result<Vec<Bound>> {
     // 10 §6.1 memtable bytes against the profile's total budget.
     let (mem, mem_limit) = (engine.memtable_cell_bytes() as usize, engine.profile.memtable_bytes);
     let tier_width = engine.policy.tier_width.max(1) as f64;
-    // 10 §6 space row: used / max(L, space_floor), as a percentage (04 §6.7).
-    let (used, live) = engine.space_used_and_live();
-    let floor = 4 * engine.sb.vlog_segment_bytes as u64 + 4 * engine.sb.segment_target_bytes as u64;
-    let space = used as f64 * 100.0 / live.max(floor).max(1) as f64;
-    let target = engine.sb.space_budget_pct as f64;
+    // 10 §6 space row (ab1db49): used bytes, from the collection trigger's
+    // level to `space_bound` (04 §6.7).
+    let (used, _) = engine.space_used_and_live();
+    let (trigger, bound) = engine.space_levels();
     Ok(vec![
         Bound { name: "l0_segments", current: l0, soft: l0_trigger, hard: l0_trigger * 4.0 },
         Bound { name: "tier_segments", current: worst_tier, soft: tier_width, hard: tier_width * 2.0 },
@@ -254,6 +253,6 @@ pub fn bounds_of(engine: &mut Engine) -> Result<Vec<Bound>> {
             soft: mem_limit as f64,
             hard: mem_limit as f64 * 2.0,
         },
-        Bound { name: "file_space", current: space, soft: target - 10.0, hard: target },
+        Bound { name: "file_space", current: used as f64, soft: trigger as f64, hard: bound as f64 },
     ])
 }

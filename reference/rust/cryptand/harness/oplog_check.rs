@@ -139,12 +139,10 @@ impl Run {
     /// trace determinism (10 §6.1), so a vector that gets there fails. Rust
     /// has no wait; this is the check in its place.
     fn hard_bound(&mut self) -> Result<(), String> {
-        let sb = &self.e.sb;
-        let floor = 4 * sb.vlog_segment_bytes as u128 + 4 * sb.segment_target_bytes as u128;
-        let pct = sb.space_budget_pct as u128;
         let (used, live) = self.e.space_used_and_live();
-        if used as u128 * 100 >= pct * (live as u128).max(floor) {
-            return Err(format!("writer at the hard space bound: used={used} live={live} floor={floor}"));
+        let (_, bound) = self.e.space_levels();
+        if used > bound {
+            return Err(format!("writer at the hard space bound: used={used} bound={bound} live={live}"));
         }
         Ok(())
     }
