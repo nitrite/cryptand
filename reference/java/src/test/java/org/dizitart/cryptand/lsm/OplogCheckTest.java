@@ -94,6 +94,23 @@ class OplogCheckTest {
         }
     }
 
+    /** trace/README header options: {@code "half":1} compressible values, {@code "layout":1} extent positions. */
+    static boolean half;
+    static boolean layoutPositions;
+
+    /** A value as the log names it, with {@code half} applied: odd 32-byte blocks repeat the one before. */
+    static byte[] value(int n, long seed) {
+        byte[] v = valueBytes(n, seed);
+        if (half) {
+            for (int i = 0; i < v.length; i++) {
+                if ((i / 32) % 2 == 1) {
+                    v[i] = v[i - 32];
+                }
+            }
+        }
+        return v;
+    }
+
     static byte[] valueBytes(int n, long seed) {
         ByteBuffer b = ByteBuffer.allocate(n + 8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         long state = seed;
@@ -265,7 +282,7 @@ class OplogCheckTest {
             byte[] k = unhex(w.get("k").asText());
             switch (w.get("op").asText()) {
                 case "put": {
-                    byte[] v = valueBytes(w.get("v").get("n").asInt(), w.get("v").get("s").asLong());
+                    byte[] v = value(w.get("v").get("n").asInt(), w.get("v").get("s").asLong());
                     long x = w.has("x") ? w.get("x").asLong() : 0;
                     model.tree(t).put(k, new Cell(v, x));
                     if (x != 0) {
@@ -476,6 +493,9 @@ class OplogCheckTest {
         for (SegmentMeta m : e.manifest().all()) {
             s.append(' ').append(m.segmentId).append(':').append(m.level).append('.').append(m.group).append(':')
                     .append(hex(m.minKey)).append('-').append(hex(m.maxKey)).append(':').append(m.entryCount);
+            if (layoutPositions) {
+                s.append(':').append(m.startPage).append(':').append(m.pages);
+            }
         }
         s.append(" vlog");
         List<VlogStats> v = new ArrayList<>(e.vlog().currentStats());
@@ -483,7 +503,13 @@ class OplogCheckTest {
         for (VlogStats x : v) {
             if (x.lastGcSeq == 0) {
                 s.append(' ').append(x.segmentId).append(':').append(x.bytes).append(':').append(x.liveBytes);
+                if (layoutPositions) {
+                    s.append(':').append(x.startPage).append(':').append(x.pages);
+                }
             }
+        }
+        if (layoutPositions) {
+            s.append(" file ").append(e.pager().pageCount());
         }
         return s.toString();
     }
@@ -494,6 +520,8 @@ class OplogCheckTest {
 
     static String replay(List<String> lines, Path dir, boolean maintain) throws Exception {
         JsonNode h = JSON.readTree(lines.get(0));
+        half = h.path("half").asInt(0) == 1;
+        layoutPositions = h.path("layout").asInt(0) == 1;
         if (h.path("oplog").asInt() != 1) {
             throw new Diverged("line 1: not an oplog v1");
         }
@@ -554,7 +582,7 @@ class OplogCheckTest {
     static long modelApply(Model m, long clock, JsonNode j) {
         switch (j.get("op").asText()) {
             case "put": m.tree(j.get("t").asInt()).put(unhex(j.get("k").asText()),
-                    new Cell(valueBytes(j.get("v").get("n").asInt(), j.get("v").get("s").asLong()),
+                    new Cell(value(j.get("v").get("n").asInt(), j.get("v").get("s").asLong()),
                             j.has("x") ? j.get("x").asLong() : 0)); break;
             case "del": m.tree(j.get("t").asInt()).remove(unhex(j.get("k").asText())); break;
             case "range_del": m.tree(j.get("t").asInt())
@@ -582,6 +610,8 @@ class OplogCheckTest {
      */
     static String hop(List<String> lines, Path db, int from, int to) throws Exception {
         JsonNode h = JSON.readTree(lines.get(0));
+        half = h.path("half").asInt(0) == 1;
+        layoutPositions = h.path("layout").asInt(0) == 1;
         Profile profile;
         switch (h.path("profile").asText("desktop")) {
             case "mobile": profile = Profile.MOBILE; break;
@@ -619,6 +649,8 @@ class OplogCheckTest {
 
     static Run torturedRun(List<String> lines, Path db) throws Exception {
         JsonNode h = JSON.readTree(lines.get(0));
+        half = h.path("half").asInt(0) == 1;
+        layoutPositions = h.path("layout").asInt(0) == 1;
         Profile profile;
         switch (h.path("profile").asText("desktop")) {
             case "mobile": profile = Profile.MOBILE; break;
