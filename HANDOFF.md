@@ -64,6 +64,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-23: J random P2 with the tie fix: WA 2.231, page_count peak 6,318,227,456, still 8.9 MB over G2 (one 64 MB segment added at ~11M ops
+  with ~580 MB free). J is finding out why; R and D are one segment from the limit too. D filter bits fixed (F-271, 9b36273, checked).
 - 12-23: human: the new vector prints extent page counts, not positions (exact positions matched R/D for 60 commits, not 400; tree packing
   is free, Java rebuilds its trees whole). `w` is read just before the superblock; loop commits take the asked mode (R and D resynced
   after a window sync: ids 30, 31, 32). Spec d713b83. R and D change the sync point; J already reads `w` there. Tie order: unit test in each.
