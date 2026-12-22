@@ -302,15 +302,6 @@ final class VlogSegment {
 
   /// Appends one record, returning its pointer, or null when full.
   ///
-  /// Record framing, section 6.2:
-  /// `uvar record_len | u32 tree_id | uvar key_len | key | uvar value_len |
-  ///  value | u32 crc32c`.
-  /// [crypto] encrypts the record per `spec/14-security.md` section 5.3:
-  /// `record_len`, the `counter` and the trailing `crc32c` stay in the clear so
-  /// a segment can be walked, and its damage bounded, without the key, while
-  /// `key_len || key || value_len || value` is one AEAD message. The counter is
-  /// stored per record — "that is the price of being able to decrypt one record
-  /// without reading the segment, which is exactly what a point read does".
   /// The exact bytes a record takes: `uvar(record_len) || body || crc32c`
   /// (04 §6.2, 14 §5.3), so a stream rolls over exactly when it no longer
   /// fits, as Rust and Java do.
@@ -341,6 +332,15 @@ final class VlogSegment {
         : (value, 0);
   }
 
+  /// Record framing, section 6.2:
+  /// `uvar record_len | u32 tree_id | uvar key_len | key | uvar value_len |
+  ///  value | u32 crc32c`.
+  /// [crypto] encrypts the record per `spec/14-security.md` section 5.3:
+  /// `record_len`, the `counter` and the trailing `crc32c` stay in the clear so
+  /// a segment can be walked, and its damage bounded, without the key, while
+  /// `key_len || key || value_len || value` is one AEAD message. The counter is
+  /// stored per record — "that is the price of being able to decrypt one record
+  /// without reading the segment, which is exactly what a point read does".
   VlogPointer? append(int treeId, Uint8List ckeKey, Uint8List value,
       {required int seq, VlogCrypto? crypto, int rflags = -1, int? rawLen}) {
     if (sealed) {

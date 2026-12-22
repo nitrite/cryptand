@@ -1410,12 +1410,7 @@ abstract final class DatabaseFile {
     return m;
   }
 
-  /// §4.1's publish: the superblock, with the new floor, made durable before
-  /// the value it names is allowed to be handed out.
-  ///
-  /// Both slots, because the floor is the one field a crash must never see go
-  /// backwards, and a slot that still holds the old value is a slot §2.1 step
-  /// 3 could pick.
+  /// 10 §10 step 4: see [Engine.releaseTail].
   static void _releaseTail(RandomAccessFile raf, Engine e) {
     final (_, a, b) = _readSlots(raf);
     final sb = e.superblock!;
@@ -1525,6 +1520,13 @@ abstract final class DatabaseFile {
       ..syncNext = true;
   }
 
+  /// §4.1's first floor, at create only (later raises: [_raiseNonce]): the
+  /// superblock, with the new floor, made durable before the value it names
+  /// is allowed to be handed out.
+  ///
+  /// Both slots, because the floor is the one field a crash must never see go
+  /// backwards, and a slot that still holds the old value is a slot §2.1 step
+  /// 3 could pick.
   static void _publishNonceFloor(
       RandomAccessFile f, Superblock sb, KeyRing? ring, int floor) {
     final image = sb.encode();
