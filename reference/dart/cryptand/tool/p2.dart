@@ -45,17 +45,7 @@ int next(int s) {
 final compressible = Platform.environment.containsKey('P2_COMPRESSIBLE');
 final json = Platform.environment.containsKey('P2_JSON');
 
-const _fields = [
-  'name',
-  'city',
-  'status',
-  'note',
-  'tag',
-  'owner',
-  'kind',
-  'ref'
-];
-const _vocab = [
+const _w = [
   'alpha',
   'bravo',
   'charlie',
@@ -82,27 +72,32 @@ const _vocab = [
   'xray',
   'yankee',
   'zulu',
+  'red',
+  'green',
+  'blue',
   'amber',
-  'basil',
-  'cedar',
-  'dune',
-  'ember',
-  'fjord'
+  'silver',
+  'violet'
 ];
 
-/// P2_JSON=1: a JSON-like document, LZ4 ratio ~0.58 at 1000 B. Same seed and
-/// xorshift as [value]; every 4th field a number < 1000, the others two words
-/// of [_vocab]; truncated to the value length. Rust's p2 writes the same bytes.
+/// [x] as an unsigned 64-bit value, mod [m].
+int _umod(int x, int m) => x >= 0 ? x % m : (((x >>> 1) % m) * 2 + (x & 1)) % m;
+
+/// P2_JSON=1: Rust p2.rs `json_doc` byte for byte (LZ4 ~0.59 at 1000 B). Same
+/// seed and xorshift as [value]; items of five draws a, b, c, e, f, cut to
+/// the value length.
 void jsonDoc(int i, int rev, Uint8List buf) {
   var s = (i * 0x9E3779B97F4A7C15) ^ (rev * 0xD1B54A32D192ED03) | 1;
-  final b = BytesBuilder(copy: false)..add('{"id":$i,"rev":$rev'.codeUnits);
-  for (var f = 1; b.length < buf.length; f++) {
-    s = next(s);
-    final r = s >>> 1;
-    final field = _fields[(f - 1) % 8];
-    b.add((f % 4 == 0
-            ? ',"$field":${r % 1000}'
-            : ',"$field":"${_vocab[r % 32]} ${_vocab[(r >>> 12) % 32]}"')
+  int d() => s = next(s);
+  final b = BytesBuilder(copy: false)
+    ..add('{"_id":$i,"rev":$rev,"items":['.codeUnits);
+  while (b.length < buf.length) {
+    final a = d(), q = d(), c = d(), e = d(), f = d();
+    final cents = ((c >>> 32) % 100).toString().padLeft(2, '0');
+    b.add(('{"sku":"${(a & 0xFFFFFFFF).toRadixString(16).padLeft(8, '0')}",'
+            '"qty":${_umod(q, 100)},"price":${_umod(c, 1000)}.$cents,'
+            '"tag":"${_w[_umod(e, 32)]}",'
+            '"note":"${_w[_umod(f, 32)]} ${_w[(f >>> 32) % 32]}"},')
         .codeUnits);
   }
   buf.setRange(0, buf.length, b.takeBytes());
@@ -136,6 +131,12 @@ void value(int i, int rev, Uint8List buf) {
 }
 
 void main(List<String> args) async {
+  if (Platform.environment.containsKey('P2_JSON_SAMPLE')) {
+    final b = Uint8List(1000);
+    jsonDoc(19999, 0, b);
+    stdout.writeln(String.fromCharCodes(b));
+    return;
+  }
   final path = args[0];
   final n = int.parse(args[1]);
   final vlen = int.parse(args[2]);
