@@ -654,7 +654,10 @@ Events are delivered after durability, never before.
 2. seal open value-log segments (`sealed_seq = next_seq`)
 3. flush memtables (policy; default: yes): one step-D flush, outside
    `maintain()`, adding no credit
-4. write a final superblock
+4. write a final superblock, synced; if the other slot's `page_count` is greater
+   than this one's, write one more synced superblock with the same content and
+   the next `commit_id` to that slot, then truncate the file to `page_count`
+   (01 §6). It carries no batch and runs no step D, credit or `maintain()`
 5. release the writer lock; delete the lock sidecar **only if no reader slot in
    it is live** (`13-operations.md` §8) — a reader process still holding a slot
    needs the file to keep publishing its pinned `commit_id`
