@@ -117,8 +117,8 @@ file at ~2.8× live. CFF 2.0 (human decision 12-08) inverts the choice:
 - values over `inline_max = 64` go to the value log, written once and moved
   only by collection (`04-segments.md` §6);
 - value-log records are compressed (LZ4) unless the file is encrypted;
-- the whole file is held at `space_budget_pct = 150` % of live logical bytes,
-  a MUST (`04-segments.md` §6.7).
+- the whole file is held at `space_budget_pct = 150` % of live logical bytes
+  plus three value-log segments, a MUST (`04-segments.md` §6.7).
 
 The model (`04-segments.md` §6.10) puts P2 1000 B at WA ≈ 1.9 incompressible and
 ≈ 0.9 for JSON-like documents. The price is a second read on a point lookup of

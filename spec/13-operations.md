@@ -242,7 +242,7 @@ its page path, until phase 9 — which is why this paragraph exists.
 |---|---|
 | `live_bytes` / `allocated_bytes` | space amplification |
 | `vlog_live_bytes` / `vlog_allocated_bytes` | value-log amplification against its target |
-| **`space_used` / `space_bound`** | `04-segments.md` §6.7: `used` against `space_budget_pct / 100 × max(L, space_floor)`; above 1 is a violation, and the backpressure delay rises from `space_budget_pct − 10` |
+| **`space_used` / `space_bound`** | `04-segments.md` §6.7: `used` against `space_bound`; above 1 is a violation unless no eligible victim exists, and the backpressure delay rises from the collection trigger's level |
 | `pinned_by_snapshots` / `pinned_by_checkpoints` | why space is not being reclaimed. **Not derivable as `allocated − live`**: a live snapshot's effect is to stop superseded versions from *becoming* dead, so the bytes it pins never enter that difference and the obvious derivation reads **0** on a database holding a large pinned set. Accumulate it where the retention decision is made — the bytes of every entry a compaction kept solely because `10-transactions.md` §5's condition 2 was not met |
 | `unencrypted_pages` | 0 on a fully encrypted file; non-zero mid-conversion. An implementation MUST NOT report a database as encrypted while this is above 0 (`14-security.md` §8.3) |
 | `nonces_allocated` / `nonce_floor` | headroom to the next published floor (`14-security.md` §4.1) |

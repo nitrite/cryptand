@@ -69,7 +69,7 @@ Exactly 4096 bytes, regardless of `page_size`, at offset `0` (slot A) and offset
 | 184 | 4 | `inline_max` | longest value stored inline, in bytes; longer values go to the value log (`04-segments.md` §6.5). Was `vlog_min` in 1.x |
 | 188 | 4 | `blob_threshold` | value-log/blob cut-off in bytes |
 | 192 | 4 | `vlog_segment_bytes` | target sealed size |
-| 196 | 4 | `space_budget_pct` | whole-file bound: `used ≤ space_budget_pct/100 × max(L, space_floor)`, a MUST (`04-segments.md` §6.7) |
+| 196 | 4 | `space_budget_pct` | whole-file bound: `used ≤ space_budget_pct/100 × max(L, space_floor) + 3 × vlog_segment_bytes`, a MUST (`04-segments.md` §6.7) |
 | 200 | 8 | `live_key_bytes` | exact: live keys plus inline values (`04-segments.md` §6.7) |
 | 208 | 8 | `live_value_bytes` | exact: Σ `live_raw` of tree 7, uncompressed |
 | 216 | 1 | `profile` | 0 custom, 1 mobile, 2 tablet, 3 desktop, 4 server — **advisory** (`12-profiles.md` §3) |

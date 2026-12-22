@@ -1008,12 +1008,22 @@ rule). **The space bound**, a MUST: after every commit,
 
 ```
 used = page_count × page_size − free extent bytes (tree 1)
-used ≤ space_budget_pct / 100 × max(L, space_floor)
+used ≤ space_bound = space_budget_pct / 100 × max(L, space_floor)
+                     + 3 × vlog_segment_bytes
 ```
 
 where `space_floor` = 4 × `vlog_segment_bytes` + 4 × `segment_target_bytes`
 (a small database is not held to a ratio of nothing). The collector (§6.8) keeps
 it; writers are slowed before it would be crossed (`10-transactions.md` §6).
+**The three segments are room for the collector to work.** A value-log segment
+reserves its whole extent when it opens. The write that crosses the trigger may
+open one, the collection job opens a survivor segment, and writers may open
+another before the job frees its victim. Near `space_floor` the 10 points
+between trigger and bound are less than one segment, so without this room
+writers would wait before collection had taken a step. The trigger does not
+include it, so it costs no write amplification, and its share of the file falls
+as the database grows.
+
 **When nothing is worth collecting the bound yields**: if no sealed segment is
 an eligible victim (§6.8), commits proceed over it. Tiny values reach this,
 since their index alone can pass the ratio; waiting would hang the writer.
@@ -1261,6 +1271,6 @@ answers. (An earlier draft named a `bulk_threshold` that no chapter defined.)
    no encrypted segment holds a record with `rflags.COMPRESSED`.
 10. Every segment's `live_bytes`, `live_raw` and `live_records` in tree 7 equal
     the values a walk of the value log against the index computes (§6.7).
-11. `used ≤ space_budget_pct / 100 × max(L, space_floor)` (§6.7).
+11. `used ≤ space_bound` (§6.7), unless no eligible victim exists.
 12. Reachable pages, value-log extents and free extents partition `page_count`
     with no overlaps and no leaks.

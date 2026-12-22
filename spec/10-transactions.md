@@ -369,7 +369,7 @@ exceed them indefinitely:
 | L0 segment count | `l0_trigger` | `l0_trigger` × 4 |
 | runs per tiered level (`04-segments.md` §3.1) | `tier_width` | `tier_width` × 2 |
 | total memtable bytes | profile budget | 2 × budget |
-| file space, `used / max(L, space_floor)` (`04-segments.md` §6.7) | `space_budget_pct` − 10 | `space_budget_pct` |
+| file space, `used` (`04-segments.md` §6.7) | (`space_budget_pct` − 10)/100 × max(L, space_floor) | `space_bound` |
 
 **The backpressure curve is normative.** Let `x` be the worst normalized
 overshoot across the bounds above:
