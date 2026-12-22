@@ -1247,7 +1247,6 @@ final class Engine {
     if (_memtable[ik] == null) _memtableRangeDeletes++;
     _memPut(ik, ValueKind.inline, w.takeBytes(), null);
     _batchLogical += startCke.length + endCke.length; // 10 §6.1
-    _legacyFlush();
     if (_offloadScan != null) _rangeSince = true; // M9.3
     if (_liveTransactions > 0) {
       _writtenAt[Transaction.keyOf(treeId, startCke)] = seq;
@@ -1290,7 +1289,6 @@ final class Engine {
     _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     _feed(treeId, seq, 'put', cke, key);
     _batchLogical += cke.length; // 10 §6.1
-    _legacyFlush();
   }
 
   // -------------------------------------------------------------------------
@@ -1369,13 +1367,8 @@ final class Engine {
     _feed(treeId, seq, op == Op.delete ? 'delete' : 'put', cke, key);
     // 10 §6.1 logical bytes: CKE key + raw value (a delete: the key).
     _batchLogical += cke.length + (op == Op.delete ? 0 : encodedValue.length);
-    _legacyFlush();
   }
 
-  void _legacyFlush() {
-    final n = memtableEntries;
-    if (n != null && _memtable.length >= n && !_inMaint) _flushS();
-  }
 
 
   // -------------------------------------------------------------------------
@@ -1456,7 +1449,11 @@ final class Engine {
     // that acknowledges only once the write is on the device: every sync/full
     // commit, none/os never.
     final sequenced = _nextSeq - 1;
+    // F-264: the memtableEntries cap is checked here, over whole batches
+    // only (10 §2.3), never between two writes of one batch.
+    final cap = memtableEntries;
     if (_memBytes > _memBudget ||
+        (cap != null && _memtable.length >= cap) ||
         (!_inMaint &&
             (durability == Durability.sync || durability == Durability.full))) {
       _flushS();

@@ -210,6 +210,11 @@ final class _Run {
   final ops = <(int, int, Uint8List?)>[];
   int syncedVis = 0, lastVis = 0;
 
+  /// Each batch's (first, last) seq: 10 §2.3 makes a batch atomic, so a
+  /// reopen never lands inside one (F-264). Maintenance uses seqs too, so
+  /// landing between batches is fine.
+  final batches = <(int, int)>[];
+
   Map<int, Uint8List> upTo(int seq) {
     final m = Map.of(base);
     for (final (q, k, v) in ops) {
@@ -232,6 +237,7 @@ Future<_Run> _workload(Engine e, int seed,
     ..lastVis = e.superblockVisibleSeq;
   for (var batch = 0; batch < 12; batch++) {
     final jump = e.needJump;
+    final first = e.nextSeq;
     try {
       final n = 1 + _mod(_mix(rng), 40);
       for (var i = 0; i < n; i++) {
@@ -250,6 +256,7 @@ Future<_Run> _workload(Engine e, int seed,
         }
       }
       run.inflight = Map.of(model);
+      run.batches.add((first, e.nextSeq - 1));
       if (jump && !e.needJump) run.syncedVis = e.superblockVisibleSeq;
       final r = _mix(rng);
       final mode = _modes[_mod(r >>> 3, _modes.length)];
@@ -343,6 +350,9 @@ Future<String?> _cutAndCheck(String p, int seed, bool encrypted, Plan plan,
       final v = e.visibleSeq;
       final floor = kill ? run.lastVis : run.syncedVis;
       if (v < floor) return '$ctx: reopened at seq $v, below $floor';
+      for (final (a, b) in run.batches) {
+        if (a <= v && v < b) return '$ctx: seq $v splits batch $a..$b';
+      }
       if (!_same(got, run.upTo(v))) {
         return '$ctx: state is not the replay up to visible_seq $v';
       }
@@ -430,6 +440,12 @@ void main() {
     }, timeout: const Timeout(Duration(minutes: 10)));
     test('the same workload after a fall-back, then a second cut', () async {
       await _check('twice', (c, rng) => Plan(), twice: true);
+    }, timeout: const Timeout(Duration(minutes: 10)));
+    test('F-264: a kill never splits a batch larger than the memtable cap',
+        () async {
+      _memEntries = 8; // batches run to 40 writes
+      await _check('kill-cap', (c, rng) => Plan(), kill: true);
+      await _check('cut-cap', (c, rng) => Plan());
     }, timeout: const Timeout(Duration(minutes: 10)));
   });
 
