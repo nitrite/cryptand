@@ -438,13 +438,16 @@ every implementation counts the same:
 - **Credit** is not persisted. It is 0 when a database is created or opened,
   and `maint_pace × logical bytes` of each batch is added after step G, before
   `maintain()` runs. `spent_this_commit` is 0 at each entry to `maintain()`.
-- **The collection trigger** reads `V` = Σ `bytes` over every value-log segment
-  tree 7 holds, `K` = Σ `pages × page_size` over every segment in the manifest
-  (unpublished job outputs excluded), and `L` and `space_floor` of 04 §6.7. All
-  four follow from the records written, so the trigger is the same in every
-  implementation; `used` (pages) is not, because copy-on-write tree packing is
-  not normative. `V` counts stored bytes and `L` uncompressed ones, so
-  compression directly buys the collector room.
+- **The collection trigger** reads `V` = Σ `pages × page_size` over every
+  value-log segment tree 7 holds, `K` = the same sum over every segment in the
+  manifest (unpublished job outputs excluded), and `L` and `space_floor` of
+  04 §6.7. An open value-log segment counts its whole extent, a sealed one what
+  its seal trim left (04 §6.2): counting only written bytes let a small database
+  reach the hard bound before collection began. All four follow from the records
+  written, so the trigger is the same in every implementation; `used` is not,
+  because copy-on-write tree packing is not normative. `V` counts stored bytes
+  and `L` uncompressed ones, so compression directly buys the collector room.
+  Victim choice still uses `bytes` and `live_bytes` (04 §6.8).
 - **`overshoot()`** is true when `x > 0` in §6 for the L0, runs or memtable
   row, or when `V + K > (space_budget_pct − 10)/100 × max(L, space_floor)`. The
   page-based space row still sets the write delay and its hard bound still holds
