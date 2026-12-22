@@ -2,8 +2,12 @@
 
 ## State (2026-12-08)
 
-- Spec is CFF 2.0 (N1, merged 20b410e); R/J/D still implement 1.x until N3.
-- N2 trace harness in place; `trace/vectors/` empty until N3 records them.
+- N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 6d30513.
+  R: engine committed, 2 of 6 Dart vectors pass. J: only the format layer is committed; the engine
+  (~1300 lines) is uncommitted and red. D: green at 42c0282 with the first vectors, which 6d30513 outdates.
+- P2 4 GB, random bytes, old trigger: R WA 1.98, file/live 1.60; D WA 3.35, 1.57 (D writes ~22 GB more, cause unknown).
+  G2 missed in both. The new trigger counts the index; it should meet G2, and random-byte WA may pass 2.0.
 - Human 12-08: WA, memory and speed must be optimized hard in R+J+D (WA 1.x), and the
   three must run the same algorithm. Format/spec may change (unreleased). Decisions:
   file <= 1.5x live with value compression on by default, one value log with a write stream and a key-ordered GC-survivor stream (drop tiers/promotion/locality debt), algorithm
@@ -47,13 +51,13 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N3: implement CFF 2.0 in R, J, D from the spec (parallel sessions, one per language,
-   own worktree). The first to land records vectors (`reference/conformance/trace/run.sh
-   --record IMPL`, e.g. oplog_gen seeds with `--big 0.3 --maint`); the other two must pass
-   them. Java and Dart 1.x are not deterministic run to run (threads/isolate): N3 must
-   make maintenance deterministic in all three.
+1. N3: D aligns to 6d30513, finds its extra writes, re-records the vectors; R and J then pass them.
+   Then P2 at 4 GB per language, and ask the human about merging the three branches.
+   N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human ruled Java gaps 8-15 and the GC trigger (6d30513): exact drop rules, V + K trigger with 1/8-dead victims, forced flush on empty-segment free and compact(), capped neighbours in tiered levels. Sessions restarted.
+- 12-20: conversion leaves pinned versions (36a2642); sessions stopped on the usage limit.
 - 12-08: N3 started as 3 sessions (n3-rust/java/dart worktrees). Spec gaps they found fixed in 0a29d63 (human chose): byte measures 10 §6.1, GC trigger on tree-7 V/V_live, greedy segment packing, best-fit tie-break, normative LZ4 encoder for vlog records, seq||rflags in vlog AAD, 01 §2.1 typo. Rust adds LZ4 encoder vectors.
 - 12-08: N2 done: trace format (`reference/conformance/trace/README.md`), `--trace` runners in R/J/D oplog checkers, `trace/run.sh` in the interop gate (0 vectors until N3). Verify: Rust-recorded probe passes R; flipped L-tie-break in R fails at line 56. 1.x R/J/D differ at the first commit.
 - 12-08: human: aged-scan thresholds under review until N6.
