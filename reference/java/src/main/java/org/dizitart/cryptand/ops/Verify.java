@@ -222,6 +222,9 @@ public final class Verify {
         verifyInternalTrees(sb);
         verifyValueLog();
         verifyFreeSpace(sb);
+        if (engine.overSpaceBound()) { // 04 §11 invariant 11
+            findings.add(new Finding(Kind.POLICY, "used > space_bound while an eligible victim exists (04 §6.7)"));
+        }
 
         long free = 0;
         for (Pager.FreeExtent e : pager.freeList()) {

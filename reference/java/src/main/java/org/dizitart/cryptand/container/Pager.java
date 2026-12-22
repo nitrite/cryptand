@@ -1147,6 +1147,13 @@ public final class Pager {
      * "subtree_entries sum to 11, its header declares 8" — a verifier finding
      * on a database that was written correctly and read stale.
      */
+    private long pageBytesWritten;
+
+    /** Bytes written one page at a time: copy-on-write tree pages. */
+    public synchronized long pageBytesWritten() {
+        return pageBytesWritten;
+    }
+
     public void writeAt(long offset, byte[] bytes) {
         file.write(offset, bytes);
         long first = offset / pageSize;
@@ -1249,6 +1256,7 @@ public final class Pager {
     public synchronized void writePage(long pageId, PageHeader h, byte[] payload) {
         byte[] page = buildPage(pageId, h, payload);
         file.write(offsetOf(pageId), page);
+        pageBytesWritten += page.length;
         invalidate(pageId);
         if (pageId >= pageCount) {
             pageCount = pageId + 1;

@@ -425,6 +425,7 @@ class OplogCheckTest {
                         throw new IllegalArgumentException("invalid log");
                     }
                     e.commitNow(true);
+                    layout(e, -1); // the wait counter does not survive the reopen
                     e.close();
                     e = Engine.open(path, options());
                     history.clear();
@@ -455,6 +456,9 @@ class OplogCheckTest {
 
     /** The manifest in tree-6 order, then the value-log segments not yet retired, by id. */
     static String layout(Engine e, int line) {
+        if (e.spaceWaits() > 0) { // 10 §6.1: a conformance vector MUST NOT reach the hard space bound
+            throw new AssertionError("line " + line + ": a writer waited at the hard space bound");
+        }
         StringBuilder s = new StringBuilder("@" + line + " lsm");
         for (SegmentMeta m : e.manifest().all()) {
             s.append(' ').append(m.segmentId).append(':').append(m.level).append('.').append(m.group).append(':')

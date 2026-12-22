@@ -33,6 +33,16 @@ public final class P2 {
 
     /** Incompressible bytes, different per (key, revision), as Rust's `value`. */
     private static void value(long i, long rev, byte[] buf) {
+        fill(i, rev, buf);
+        if (COMPRESSIBLE) {
+            // ponytail: a quarter random, the rest zeros (~4:1 under LZ4); a doc corpus if ratios matter
+            java.util.Arrays.fill(buf, buf.length / 4, buf.length, (byte) 0);
+        }
+    }
+
+    static final boolean COMPRESSIBLE = System.getenv("P2_COMPRESSIBLE") != null;
+
+    private static void fill(long i, long rev, byte[] buf) {
         long s = (i * 0x9E3779B97F4A7C15L) ^ (rev * 0xD1B54A32D192ED03L) | 1;
         ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
         for (int o = 0; o < buf.length; o += 8) {
@@ -52,6 +62,7 @@ public final class P2 {
     }
 
     static long logical;
+    static Engine engine;
     static long dev0;
     static long loadLogical;
     static long loadDev;
@@ -87,12 +98,13 @@ public final class P2 {
         long t0 = System.nanoTime();
         try (Database db = Database.create(path, o)) {
             Engine e = db.engine();
+            engine = e;
             int tree = db.collection("c").treeId();
             byte[] buf = new byte[vlen];
             long rec = key(0).length + vlen;
             dev0 = deviceWritten(true);
-            System.out.printf("# p2 engine=cryptand-java n=%d value_bytes=%d overwrites=%d vlog_min=%s%n",
-                    n, vlen, n * mult, vm);
+            System.out.printf("# p2 engine=cryptand-java n=%d value_bytes=%d overwrites=%d vlog_min=%s values=%s%n",
+                    n, vlen, n * mult, vm, COMPRESSIBLE ? "compressible" : "random");
             Engine.Batch b = e.batch();
             int inBatch = 0;
             long loadEvery = Math.max(1, n / 20);
@@ -161,6 +173,15 @@ public final class P2 {
                 phase, ops, logical, dev, (double) dev / Math.max(1, logical),
                 (System.nanoTime() - t0) / 1_000_000_000L, Files.size(path),
                 (rt.totalMemory() - rt.freeMemory()) >> 20);
+        Engine e = engine;
+        if (e != null) {
+            long used = e.spaceUsed();
+            System.out.printf("  bytes vlog_user=%d gc=%d flush=%d compaction=%d cow=%d"
+                    + " used=%d free=%d file=%d space_bound=%d space_waits=%d%n",
+                    e.bytesWrittenValue(), e.bytesWrittenGc(), e.bytesWrittenFlush(), e.bytesWrittenCompaction(),
+                    e.pager().pageBytesWritten(), used, Files.size(path) - used, Files.size(path),
+                    e.spaceBound(), e.spaceWaits());
+        }
         System.out.flush();
     }
 }

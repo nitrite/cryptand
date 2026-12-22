@@ -1097,6 +1097,7 @@ public final class Engine implements AutoCloseable {
             return visibleSeq;
         }
         applyBackpressure();
+        waitForSpace();
         long end = publishBatch(staged);
         if (options.durability > Superblock.Durability.OS) {
             awaitVisible(end);
@@ -1518,6 +1519,7 @@ public final class Engine implements AutoCloseable {
 
             // F, G.
             publishSuperblock(target);
+            publishSpaceState();
         } finally {
             structure.unlock();
         }
@@ -2083,6 +2085,7 @@ public final class Engine implements AutoCloseable {
         }
         built.add(b.finish());
         for (SegmentMeta m : built) {
+            bytesFlush.addAndGet((long) m.pages * sb.pageSize());
             bytesKeyIndex.addAndGet((long) m.pages * sb.pageSize());
             bytesDevice.addAndGet((long) m.pages * sb.pageSize());
             manifest.add(m);
@@ -4049,8 +4052,8 @@ public final class Engine implements AutoCloseable {
      * a throughput problem into a hang, and that is the failure users report.
      */
     private void applyBackpressure() {
-        if (compactor == null) {
-            return; // nothing would relieve the debt; the caller compacts explicitly
+        if (compactor == null && !CFF2_MAINT) {
+            return; // 1.x: nothing would relieve the debt; the caller compacts explicitly
         }
         double worst = 0;
         String cause = "";
@@ -4082,6 +4085,16 @@ public final class Engine implements AutoCloseable {
             worst = x;
             cause = "memtable_bytes";
         }
+        // 10 §6 file-space row: from the collection trigger's level to space_bound.
+        long[] sp = spaceState; // soft and hard as of the last commit; used is live
+        long used = pagerUsed();
+        if (used > sp[1] && sp[2] > sp[1]) {
+            x = Math.min(1.0, (double) (used - sp[1]) / (sp[2] - sp[1]));
+            if (x > worst) {
+                worst = x;
+                cause = "space";
+            }
+        }
         // Locality debt cannot be paid while a snapshot is live (F-027), so
         // stalling the writer for it would only slow it down.
         x = 0; // CFF 2.0: no locality debt (maint_pace took its byte)
@@ -4106,6 +4119,100 @@ public final class Engine implements AutoCloseable {
     }
 
     private static final long MAX_DELAY_MS = 100;
+
+    /** 04 §6.7: {used, soft (the collection trigger's level), space_bound}, in bytes. */
+    private long[] spaceRow() {
+        long used = pagerUsed();
+        long floor = 4L * sb.vlogSegmentBytes + 4L * sb.segmentTargetBytes;
+        long base = Math.max(liveLogicalBytes(), floor);
+        long pct = Math.max(0, sb.vlogSpaceTargetPct);
+        return new long[]{used, Math.max(0, pct - 10) * (base / 100), pct * (base / 100) + 3L * sb.vlogSegmentBytes};
+    }
+
+    /** {@code 13-operations.md} §6: {@code space_used}. */
+    public long spaceUsed() {
+        structure.lock();
+        try {
+            return spaceRow()[0];
+        } finally {
+            structure.unlock();
+        }
+    }
+
+    /** {@code 13-operations.md} §6: {@code space_bound}. */
+    public long spaceBound() {
+        structure.lock();
+        try {
+            return spaceRow()[2];
+        } finally {
+            structure.unlock();
+        }
+    }
+
+    /** 04 §11 invariant 11: over space_bound while an eligible victim exists. Caller holds structure. */
+    public boolean overSpaceBound() {
+        long[] sp = spaceRow();
+        return sp[0] > sp[2] && pickVictim(false) != null;
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong spaceWaits = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Times a writer waited at the hard space bound (04 §6.7); a trace vector MUST NOT reach it. */
+    public long spaceWaits() {
+        return spaceWaits.get();
+    }
+
+    /**
+     * 04 §6.7, 10 §6: at x = 1 a writer waits for collection rather than commit,
+     * unless no eligible victim exists. Each round is a commit: its loop takes
+     * collection steps and it carries pending publishes, so their frees become
+     * allocatable (10 §5 MUST 3). A round that frees nothing (a snapshot pins
+     * the freed extents) ends the wait: the bound yields rather than hang.
+     */
+    private void waitForSpace() {
+        if (!CFF2_MAINT || pagerUsed() <= spaceState[2]) {
+            return; // fast path: the pager's own lock only; the bound moves only at commits
+        }
+        boolean waited = false;
+        long last = Long.MAX_VALUE;
+        while (true) {
+            structure.lock();
+            try {
+                publishSpaceState();
+            } finally {
+                structure.unlock();
+            }
+            long[] sp = spaceState;
+            if (sp[3] == 0 || sp[0] >= last) {
+                return; // under the bound, no eligible victim, or a snapshot pins the frees: it yields
+            }
+            if (!waited) {
+                waited = true;
+                spaceWaits.incrementAndGet();
+            }
+            last = sp[0];
+            commitNow(false);
+        }
+    }
+
+    private long pagerUsed() {
+        long free = 0;
+        for (Pager.FreeExtent f : pager.freeList()) {
+            free += f.pages();
+        }
+        return (pager.pageCount() - free) * sb.pageSize();
+    }
+
+    /**
+     * {used, soft, space_bound, over-with-an-eligible-victim}, recomputed under
+     * {@code structure} at each superblock, so writers read it without the lock.
+     */
+    private volatile long[] spaceState = {0, 0, 0, 0};
+
+    private void publishSpaceState() {
+        long[] sp = spaceRow();
+        spaceState = new long[]{sp[0], sp[1], sp[2], sp[0] > sp[2] && pickVictim(false) != null ? 1 : 0};
+    }
 
     private static double overshoot(int current, int soft, int hard) {
         if (current <= soft || hard <= soft) {
@@ -4193,6 +4300,19 @@ public final class Engine implements AutoCloseable {
 
     public long bytesWrittenKeyIndex() {
         return bytesKeyIndex.get();
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong bytesFlush = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong bytesCompaction = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Segment pages written by step-D flushes. */
+    public long bytesWrittenFlush() {
+        return bytesFlush.get();
+    }
+
+    /** Segment pages written by compaction jobs (10 §6.2). */
+    public long bytesWrittenCompaction() {
+        return bytesCompaction.get();
     }
 
     public long bytesWrittenGc() {
@@ -6513,6 +6633,7 @@ public final class Engine implements AutoCloseable {
                 pager.freeExtent(b.startPage(), b.extentPages(pager));
             }
             for (SegmentMeta m : outputs) {
+                bytesCompaction.addAndGet((long) m.pages * sb.pageSize());
                 bytesKeyIndex.addAndGet((long) m.pages * sb.pageSize());
                 bytesDevice.addAndGet((long) m.pages * sb.pageSize());
                 manifest.add(m);
