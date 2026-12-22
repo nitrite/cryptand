@@ -41,8 +41,14 @@ abstract interface class FileHook {
 
 FileHook? fileHook;
 
+/// Bytes written per kind (bench diagnostics, tool/p2.dart); [writeKind]
+/// is set around the writer's own call sites.
+final Map<String, int> writeTally = {};
+String writeKind = 'cow';
+
 void fileWrite(RandomAccessFile f, int pos, List<int> bytes) {
   fileHook?.beforeWrite(f, pos, bytes);
+  writeTally[writeKind] = (writeTally[writeKind] ?? 0) + bytes.length;
   f
     ..setPositionSync(pos)
     ..writeFromSync(bytes);
@@ -527,12 +533,11 @@ final class PageStore {
     if (file!.lengthSync() < want) file!.truncateSync(want);
   }
 
+  /// A reused page starts blank in memory. On a file it is left as it was:
+  /// every reader is bounded by what was written since (a segment's `bytes`,
+  /// a node's link), and zeroing doubled every value-log byte (F-254).
   void _zero(int pageId) {
-    if (file == null) {
-      _pages[pageId] = Uint8List(pageSize);
-    } else {
-      fileWrite(file!, pageId * pageSize, Uint8List(pageSize));
-    }
+    if (file == null) _pages[pageId] = Uint8List(pageSize);
   }
 
   /// §6 — records a freed extent under the last *published* `commit_id`
@@ -1347,6 +1352,16 @@ final class CowTree {
   (int, int) _write(_Node n) => _writeAt(store.alloc(), n);
 
   (int, int) _writeAt(int id, _Node n) {
+    final k = writeKind;
+    if (k == 'cow') writeKind = 'cow-tree$treeId';
+    try {
+      return _writeAt2(id, n);
+    } finally {
+      writeKind = k;
+    }
+  }
+
+  (int, int) _writeAt2(int id, _Node n) {
     store.write(
         id,
         encodeNodePage(

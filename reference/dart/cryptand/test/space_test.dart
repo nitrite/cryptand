@@ -13,19 +13,20 @@ void main() {
     // space_test. Before the fix: 460 MB at 100 and superlinear (1 GB at
     // 300). Then flat near 80 MB with tiered levels keeping every version;
     // since §5 drops a superseded version at any level (F-150), ~26 MB.
-    // Sampled at 100: the last plateau step lands near cycle 90 (01 §6 tags).
+    // 6d30513: collection starts at V + K > 140% of space_floor (151 MB on
+    // desktop), about cycle 211, so the plateau is sampled at 300 of 400.
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f150-').path}/db.cryptand';
     await DatabaseFile.save(Database(engine: Engine(valueCodec: 0)), path);
     var at100 = 0;
-    for (var cycle = 0; cycle < 150; cycle++) {
+    for (var cycle = 0; cycle < 400; cycle++) {
       final e = (await DatabaseFile.open(path)).engine;
       for (var i = 0; i < 256; i++) {
-        await e.put(16, CNitriteId(i), Uint8List(4096)..fillRange(0, 4096, cycle));
+        await e.put(16, CNitriteId(i), Uint8List(4096)..fillRange(0, 4096, cycle % 256));
       }
       await e.commit();
       await e.close();
-      if (cycle == 100) {
+      if (cycle == 300) {
         // 04 §6.7 measures used pages; free holes too small for a new
         // segment's capacity extent are not growth.
         final x = (await DatabaseFile.open(path)).engine;
@@ -37,7 +38,7 @@ void main() {
     final len = (e.store.pageCount - e.store.freedPages) * e.store.pageSize;
     for (var i = 0; i < 256; i++) {
       expect(
-          e.get(16, CNitriteId(i)), Uint8List(4096)..fillRange(0, 4096, 149));
+          e.get(16, CNitriteId(i)), Uint8List(4096)..fillRange(0, 4096, 399 % 256));
     }
     // 04 §6.7 space bound (a small database is held to the floor).
     final floor = 4 * e.vlog.segmentBytes + 4 * e.profile.segmentTargetBytes;
@@ -45,7 +46,7 @@ void main() {
         lessThanOrEqualTo(150 * floor ~/ 100));
     await e.close();
     expect(len, lessThanOrEqualTo(at100 + at100 ~/ 20),
-        reason: 'still growing: $at100 at cycle 100');
+        reason: 'still growing: $at100 at cycle 300');
   });
 
   test('F-151: a cold point read reads pages, not the segment', () async {

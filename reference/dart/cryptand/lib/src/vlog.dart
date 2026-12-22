@@ -373,7 +373,10 @@ final class VlogSegment {
       ..setRange(0, head.length, head.view)
       ..setRange(head.length, head.length + body.length, body.view);
     ByteData.view(rec.buffer).setUint32(total - 4, crc, Endian.little);
+    final k = writeKind;
+    writeKind = tier == VlogTier.survivor ? 'vlog-gc' : 'vlog-write';
     store.writeAt(_base + offset, rec);
+    writeKind = k;
 
     bytes += total;
     records++;

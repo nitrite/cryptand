@@ -61,7 +61,25 @@ final class _CJob implements _Job {
   final List<Uint8List> deadBlobs = [];
   Uint8List? lastUser;
   int newestSeq = 0;
+  int prevSeq = 0; // the next-newer version of this key in the job
   int pinned = 0;
+
+  /// Range deletes in the inputs that condition 3 may apply (seq <=
+  /// min_retained_seq), 04 §5.
+  late final List<RangeDelete> _rds = [
+    if (levelled)
+      for (final r in inputs)
+        if (r.hasRangeDeletes)
+          for (final rd in e.segment(r).rangeDeletes)
+            if (rd.seq <= retained) rd
+  ];
+
+  bool _coveredByRd(Uint8List user, int seq) {
+    for (final rd in _rds) {
+      if (rd.seq > seq && rd.covers(user)) return true;
+    }
+    return false;
+  }
   @override
   bool done = false;
 
@@ -88,6 +106,16 @@ final class _CJob implements _Job {
 
   @override
   int step(int budget) {
+    final k = writeKind;
+    writeKind = 'lsm-job';
+    try {
+      return _step(budget);
+    } finally {
+      writeKind = k;
+    }
+  }
+
+  int _step(int budget) {
     var n = 0;
     while (true) {
       RunCursor? pick;
@@ -116,23 +144,32 @@ final class _CJob implements _Job {
             (b.leavesEmitted * e.pageSize >= e._segTarget || b.treeSpanFull(ik))) {
           _rotate();
         }
-        final expired = Engine._isExpired(rec, floor) && rec.op != Op.rangeDelete;
-        if (levelled && (rec.op == Op.delete || expired) && rec.seq <= retained) {
-          write = false; // 04 §5 tombstone / expiry rule, condition 3 by level
-          if (rec.valueKind == ValueKind.blob) deadBlobs.add(rec.value);
-          // 04 §6.7: an expired newest version is subtracted when dropped.
-          if (expired) {
-            e.liveKeyBytes -= _Maintain._keyShare(rec.op, rec.valueKind,
-                rec.value.length, ik.length - 13);
-          }
-          if (expired && rec.valueKind == ValueKind.vlog) {
+      }
+      // 04 §5 (6d30513), exact. Condition 3 = the job targets the last level.
+      final isRd = rec.op == Op.rangeDelete;
+      final expired = !isRd && Engine._isExpired(rec, floor);
+      if (!newest && !isRd && prevSeq <= retained) {
+        write = false; // conditions 1 + 2, for any newer version
+      } else if (levelled && rec.seq <= retained &&
+          (rec.op == Op.delete || isRd || expired)) {
+        write = false; // tombstone / expiry rule
+        if (expired && e._winnerAt(user, null, expiry: false)?.seq == rec.seq) {
+          // 04 §6.7: an expired current entry is subtracted when dropped. A
+          // version a newer write or a range delete already retired moved
+          // the counters then (F-255: counted twice, a live segment freed).
+          e.liveKeyBytes -= _Maintain._keyShare(rec.op, rec.valueKind,
+              rec.value.length, ik.length - 13);
+          if (rec.valueKind == ValueKind.vlog) {
             e.vlog.markDead(VlogPointer.decode(rec.value));
           }
         }
-      } else if (newestSeq <= retained && rec.op != Op.rangeDelete) {
-        write = false; // 04 §5 conditions 1 + 2; counters moved at write time
-        if (rec.valueKind == ValueKind.blob) deadBlobs.add(rec.value);
+      } else if (levelled && !isRd && _coveredByRd(user, rec.seq)) {
+        // range delete with seq <= min_retained_seq; its write moved the
+        // counters (_removeRangeS).
+        write = false;
       }
+      if (!write && rec.valueKind == ValueKind.blob) deadBlobs.add(rec.value);
+      prevSeq = rec.seq;
       if (write && !newest && rec.op != Op.rangeDelete &&
           newestSeq <= e.visibleSeq) {
         pinned += bytes; // 13 §6 pinned_by_snapshots: kept only for a snapshot
@@ -278,20 +315,23 @@ extension _Maintain on Engine {
 
   int get _stepBytes => compactionStepBytes ?? profile.compactionStepBytes;
 
-  /// 10 §6.1: V and V_live over every segment tree 7 holds.
-  (int, int) get _vBytes {
-    var v = 0, live = 0;
-    for (final s in vlog.segments.values) {
-      v += s.bytes;
-      live += s.liveBytes;
-    }
-    return (v, live);
-  }
-
+  /// 10 §6.1: V + K > (pct − 10)% × max(L, space_floor). K counts published
+  /// manifest segments only.
   bool get _collectDue {
-    final (v, live) = _vBytes;
-    final floor = 4 * vlog.segmentBytes;
-    return v * 100 > (spaceBudgetPct - 10) * (live > floor ? live : floor);
+    var v = 0, raw = 0;
+    for (final x in vlog.segments.values) {
+      v += x.bytes;
+      raw += x.liveRaw;
+    }
+    var k = 0;
+    for (var lv = 0; lv <= lastLevel; lv++) {
+      for (final r in refsAt(lv)) {
+        k += r.pages * pageSize;
+      }
+    }
+    final l = raw + liveKeyBytes;
+    final floor = 4 * vlog.segmentBytes + 4 * _segTarget; // 04 §6.7
+    return (v + k) * 100 > (spaceBudgetPct - 10) * (l > floor ? l : floor);
   }
 
   bool _overshoot() {
@@ -391,7 +431,7 @@ extension _Maintain on Engine {
     if (target != lastLevel) {
       final used = groupsAt(target);
       group = -1;
-      for (var g = 0; g < 256 && group < 0; g++) {
+      for (var g = 0; g < levels.overlapBound && group < 0; g++) {
         if (!used.contains(g)) group = g;
       }
       if (group < 0) {
@@ -410,6 +450,26 @@ extension _Maintain on Engine {
               grew = true;
             }
           }
+        }
+        // Then the next group-0 segment on each side joins if it is <
+        // target/4 and <= bytes(inputs), measured once, before either.
+        final cap = _bytesOf(inputs);
+        final lo = Engine._userLow(_minOf(inputs)), hi = _spanHigh(inputs);
+        SegmentRef? before, after;
+        for (final r in refsAt(target)) {
+          if (r.group != 0 || seen.contains(r.segmentId)) continue;
+          if (compareKeys(r.maxKey, lo) < 0 &&
+              (before == null || compareKeys(r.maxKey, before.maxKey) > 0)) {
+            before = r;
+          }
+          if (compareKeys(Engine._userLow(r.minKey), hi) > 0 &&
+              (after == null || compareKeys(r.minKey, after.minKey) < 0)) {
+            after = r;
+          }
+        }
+        for (final r in [before, after]) {
+          final b = r == null ? 0 : r.pages * pageSize;
+          if (r != null && b < _segTarget ~/ 4 && b <= cap) inputs.add(r);
         }
       }
     }
@@ -447,7 +507,9 @@ extension _Maintain on Engine {
 
   // --- 04 §6.8 victim -----------------------------------------------------
 
-  VlogSegment? _pickVictim({bool deadOnly = false}) {
+  /// [eligibleOnly]: the maintenance loop's victims are at least 1/8 dead
+  /// (04 §6.8); `collect()` takes any with dead bytes ([deadOnly]).
+  VlogSegment? _pickVictim({bool deadOnly = false, bool eligibleOnly = false}) {
     VlogSegment? best;
     BigInt? bestScore;
     final next = BigInt.from(_nextSeq);
@@ -456,6 +518,7 @@ extension _Maintain on Engine {
       final s = vlog.segments[id]!;
       if (!s.sealed || s.bytes <= 0) continue;
       if (deadOnly && s.liveBytes >= s.bytes) continue;
+      if (eligibleOnly && 8 * (s.bytes - s.liveBytes) < s.bytes) continue;
       final age = next - BigInt.from(s.sealedSeq);
       final score = BigInt.from(s.bytes - s.liveBytes) *
           age *
@@ -501,9 +564,10 @@ extension _Maintain on Engine {
         if (set.isNotEmpty) {
           _running.addAll(set);
         } else if (_collectDue) {
-          final v = _pickVictim();
-          if (v == null) break;
+          final v = _pickVictim(eligibleOnly: true);
+          if (v == null) break; // nothing worth collecting: the bound yields
           if (v.liveBytes == 0) {
+            _flushS(); // 04 §6.8: freeing an empty segment forces step D
             _freeVlog(v);
         coldCollections++;
             _maintCommit();
@@ -528,7 +592,6 @@ extension _Maintain on Engine {
         if (j is _GJob) {
           _flushS(); // 04 §6.8: forced step D before the free
           _freeVlog(j.victim);
-// 04 §6.8: forced step D before the free
           coldCollections++;
         }
         _maintCommit();
@@ -545,6 +608,7 @@ extension _Maintain on Engine {
       final v = _pickVictim(deadOnly: true);
       if (v == null) return;
       if (v.liveBytes == 0) {
+        _flushS(); // 04 §6.8: freeing an empty segment forces step D
         _freeVlog(v);
         coldCollections++;
         _maintCommit();
@@ -556,7 +620,6 @@ extension _Maintain on Engine {
       }
       _flushS(); // 04 §6.8: forced step D before the free
       _freeVlog(v);
-// 04 §6.8: forced step D before the free
       coldCollections++;
       _maintCommit();
     }
@@ -566,6 +629,7 @@ extension _Maintain on Engine {
   /// level, then [_collectS].
   void _compactS() {
     vlog.sealOpen();
+    _flushS(); // 10 §6.2: forced step D before the merge (F-099)
     final all = [for (final r in manifest.all) r];
     if (all.isNotEmpty) {
       final j = _job(all, lastLevel);
@@ -581,6 +645,16 @@ extension _Maintain on Engine {
   /// 10 §2 step D: the whole memtable into one L0 segment.
   void _flush2() {
     if (_memtable.isEmpty) return;
+    final k = writeKind;
+    writeKind = 'lsm-flush';
+    try {
+      _flush2b();
+    } finally {
+      writeKind = k;
+    }
+  }
+
+  void _flush2b() {
     var b = _builder(level: 0);
     for (final p in _memtable.values) {
       if (b.treeSpanFull(p.internalKey)) {

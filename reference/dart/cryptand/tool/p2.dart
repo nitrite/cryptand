@@ -15,6 +15,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
+// ignore: implementation_imports
+import 'package:cryptand/src/cow.dart' show writeTally;
 
 import '../bench/harness.dart';
 
@@ -117,5 +119,9 @@ void main(List<String> args) async {
   final dev = deviceWritten(true) - dev0;
   stdout.writeln('cryptand-dart_wa_steady='
       '${((dev - loadDev) / (logical - loadLogical)).toStringAsFixed(3)} unit=ratio');
+  final kinds = writeTally.keys.toList()..sort();
+  for (final k in kinds) {
+    stdout.writeln('written kind=$k bytes=${writeTally[k]}');
+  }
   stdout.writeln('# done');
 }
