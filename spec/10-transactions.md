@@ -341,6 +341,24 @@ Input segments removed from the manifest are added to the free tree at the
 publishing `commit_id`, and become allocatable once `min_retained_commit`
 passes them (`01-container.md` §6).
 
+**A publish inside the maintenance loop (§6.2) writes no superblock of its own
+(CFF 2.0).** The edit takes effect in the engine's state at once, and the next
+commit, checkpoint or close carries it to the file under its own barriers.
+Three MUSTs:
+
+1. Everything one publish changes is carried by one superblock: a forced step-D
+   flush and the free it protects (`04-segments.md` §6.8) never split.
+2. An extent the edit frees MUST NOT be allocated until the superblock carrying
+   the edit has been written: until then the live superblock still names it.
+3. A writer waiting at the space bound (§6) commits the pending edits, or the
+   space it waits for never becomes allocatable.
+
+A crash before that commit loses the job's work and nothing else. The loop MUST
+NOT instead write a superblock with weaker durability than the last one: the two
+slots alternate, so two unsynced publishes overwrite the last synced state, and
+a power cut can then leave neither slot valid. An fsync per job is safe but
+breaks the foreground stall budget (`12-profiles.md` §4).
+
 ## 6. Backpressure
 
 An implementation MUST bound each of these and MUST slow writers rather than
@@ -461,9 +479,9 @@ maintain():
       n = job.step(compaction_step_bytes)          -- bytes read + written
       credit −= n ; spent_this_commit += n
     while running ≠ [] and running[0].done:
-      publish(running[0]) ; running.pop_front()    -- ordinary commit (§5), pick order
-                                                   -- (a collection job's publish is
-                                                   --  the commit that frees its victim)
+      publish(running[0]) ; running.pop_front()    -- in pick order; carried by the
+                                                   --  next commit (§5). A collection
+                                                   --  job's publish frees its victim
 ```
 
 A job's step sizes depend only on its inputs, so the iteration at which each
@@ -491,7 +509,8 @@ as target (04 §5.4 `job`, ids reserved as for a set), and then collects as
 unlimited credit, ignoring the trigger, picking victims by 04 §6.8 among
 sealed segments with `live_bytes < bytes`, until there is none. Each job's
 publish forces the step-D flush (04 §6.8); beyond these flushes and
-`compact()`'s merge neither touches the LSM. Neither runs `maintain()`.
+`compact()`'s merge neither touches the LSM. Neither runs `maintain()`. Each of
+their jobs, and each direct free, ends with a commit of its own.
 
 ## 7. Durability modes
 
