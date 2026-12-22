@@ -61,7 +61,9 @@ final class _CJob implements _Job {
   final List<Uint8List> deadBlobs = [];
   Uint8List? lastUser;
   int newestSeq = 0;
-  int prevSeq = 0; // the next-newer version of this key in the job
+  // F-259: seq of the next-newer version of this key in the job; a
+  // RANGE_DELETE is not a version of a key (04 §5).
+  int? prevSeq;
   int pinned = 0;
 
   /// Range deletes in the inputs that condition 3 may apply (seq <=
@@ -138,6 +140,7 @@ final class _CJob implements _Job {
       n += bytes; // read
       var write = true;
       if (newest) {
+        prevSeq = null;
         lastUser = Uint8List.fromList(user);
         newestSeq = rec.seq;
         final b = out;
@@ -150,7 +153,7 @@ final class _CJob implements _Job {
       // 04 §5 (6d30513), exact. Condition 3 = the job targets the last level.
       final isRd = rec.op == Op.rangeDelete;
       final expired = !isRd && Engine._isExpired(rec, floor);
-      if (!newest && !isRd && prevSeq <= retained) {
+      if (!isRd && prevSeq != null && prevSeq! <= retained) {
         write = false; // conditions 1 + 2, for any newer version
       } else if (levelled &&
           rec.seq <= retained &&
@@ -172,7 +175,7 @@ final class _CJob implements _Job {
         write = false;
       }
       if (!write && rec.valueKind == ValueKind.blob) deadBlobs.add(rec.value);
-      prevSeq = rec.seq;
+      if (!isRd) prevSeq = rec.seq;
       if (write &&
           !newest &&
           rec.op != Op.rangeDelete &&
@@ -351,8 +354,7 @@ extension _Maintain on Engine {
     return _collectDue;
   }
 
-  int _ttlFloor() => _liveSnapshots.isEmpty
-      ? nowMs
+  int _ttlFloor() => _liveSnapshots.isEmpty      ? nowMs
       : _liveSnapshots
           .map((s) => s.takenAtMs == 0 ? nowMs : s.takenAtMs)
           .reduce((a, b) => a < b ? a : b);

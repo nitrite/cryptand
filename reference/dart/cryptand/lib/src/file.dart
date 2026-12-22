@@ -1019,8 +1019,17 @@ abstract final class DatabaseFile {
       if (sb.profile.pageSize == sb.pageSize) e.setProfile(sb.profile);
       // F-257: the file's schedule constants, not the profile's.
       e
+        ..levels = LevelPolicy(
+          l0Trigger: sb.l0Trigger,
+          tierWidth: sb.tierWidth,
+          overlapBound: sb.overlapBound,
+          levelCount: sb.levelCount,
+          fanout: sb.fanout,
+        )
+        ..segmentTargetBytes = sb.segmentTargetBytes
         ..maintPace = sb.maintPace
         ..compactionJobs = sb.compactionJobs;
+      e.vlog.segmentBytes = sb.vlogSegmentBytes;
       e.durabilityAchieved = Durability.fromCode(sb.durabilityAchieved);
       e
         ..superblock = sb

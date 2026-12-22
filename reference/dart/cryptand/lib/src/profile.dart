@@ -180,6 +180,18 @@ extension EngineProfile on Engine {
           '(spec/13-operations.md section 2).');
     }
     _p.profile = p;
+    // F-260, 12 §1: a profile sets every schedule constant.
+    levels = LevelPolicy(
+        l0Trigger: p.l0Trigger,
+        tierWidth: p.tierWidth,
+        overlapBound: p.overlapBound,
+        levelCount: levels.levelCount,
+        fanout: p.fanout);
+    vlog.segmentBytes = p.vlogSegmentBytes;
+    segmentTargetBytes = p.segmentTargetBytes;
+    compactionJobs = p.compactionJobs;
+    maintPace = null;
+    compactionStepBytes = null;
     // `01-container.md` §7 — the codec is a profile constant, and a profile
     // change is exactly when the *default* for newly written pages should move.
     // Existing pages keep their own flags, which is what makes the mixture §7

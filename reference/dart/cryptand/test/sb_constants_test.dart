@@ -33,4 +33,39 @@ void main() {
     expect(e.levels.fanout, 7);
     await e.close();
   });
+
+  test('F-260: setProfile sets every schedule constant (12 §1)', () async {
+    for (final p in [
+      Profile.mobile,
+      Profile.tablet,
+      Profile.desktop,
+      Profile.server
+    ]) {
+      final path =
+          '${Directory.systemTemp.createTempSync('cryptand-f260-').path}/db.cryptand';
+      await DatabaseFile.save(
+          Database(engine: Engine(pageSize: p.pageSize)..setProfile(p)), path);
+      final e = (await DatabaseFile.open(path)).engine;
+      expect([
+        e.levels.l0Trigger,
+        e.levels.tierWidth,
+        e.levels.overlapBound,
+        e.levels.fanout,
+        e.vlog.segmentBytes,
+        e.segmentTargetBytes,
+        e.compactionJobs,
+        e.maintPace
+      ], [
+        p.l0Trigger,
+        p.tierWidth,
+        p.overlapBound,
+        p.fanout,
+        p.vlogSegmentBytes,
+        p.segmentTargetBytes,
+        p.compactionJobs,
+        p.maintPace
+      ], reason: p.name);
+      await e.close();
+    }
+  });
 }

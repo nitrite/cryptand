@@ -323,7 +323,7 @@ final class Engine {
 
   /// §3.1 (F-161): compaction outputs are capped at this many bytes; null
   /// takes the profile's `segment_target_bytes`.
-  final int? segmentTargetBytes;
+  int? segmentTargetBytes;
 
   final LocalityPolicy policy;
   /// F-233: `levelCount` grows with the data (levels by size).

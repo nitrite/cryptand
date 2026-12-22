@@ -633,7 +633,7 @@ final class ValueLog {
   /// still reads the encrypted ones.
   bool writePlain = false;
 
-  final int segmentBytes;
+  int segmentBytes;
 
   /// The engine's `next_seq`, for `sealed_seq` (04 §6.7).
   int Function() nextSeq = () => 0;
