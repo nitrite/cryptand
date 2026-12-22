@@ -716,9 +716,9 @@ fn the_nonce_floor_publish_never_rewrites_the_live_slot() {
     e.put(16, &Value::NitriteId(1), b"x").unwrap();
     e.close(true).unwrap();
     let live = e.sb.commit_id;
+    // 01 §1 (CFF 2.0): the slot is chosen by S, not by commit_id parity.
+    let at = e.pager.last_slot * e.pager.page_size;
     drop(e);
-    let ps = 8192usize;
-    let at = if live % 2 == 1 { 0 } else { ps };
     let before = std::fs::read(&t.path).unwrap()[at..at + 4096].to_vec();
     let e = Engine::open(&t.path, Some(&[5u8; 32])).unwrap();
     assert!(e.sb.commit_id > live, "the floor publish should be a new commit");

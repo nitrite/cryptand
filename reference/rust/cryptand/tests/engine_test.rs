@@ -138,7 +138,9 @@ fn a_full_compaction_publishes_so_the_next_flush_reuses_its_inputs() {
         e.put(T, &Value::NitriteId(i), &doc).unwrap();
     }
     e.flush().unwrap();
-    e.commit(Durability::Os).unwrap();
+    // Sync: compact()'s publishes ride the last achieved durability, and
+    // under os its freed inputs wait for a synced superblock (01 §6, ceff981).
+    e.commit(Durability::Sync).unwrap();
     let before = e.sb.commit_id;
     e.compact().unwrap();
     assert!(e.sb.commit_id > before, "compact() published nothing");

@@ -429,6 +429,8 @@ fn tail_post(e: &mut Engine, sync_cut: bool) -> cryptand::error::Result<()> {
 /// Several `none`/`os` commits make the tail reclaimable before the commit
 /// that cuts it.
 fn tail_prefix(e: &mut Engine) {
+    // 01 §6 (ceff981): what was freed after S waits for a synced superblock.
+    e.commit(Durability::Sync).unwrap();
     e.commit(Durability::None).unwrap();
     e.commit(Durability::Os).unwrap();
 }
@@ -446,7 +448,8 @@ fn tail_sweep(encrypted: bool, sync_cut: bool) {
     let len = std::fs::metadata(&t.path).unwrap().len();
     assert!(e.pager.page_count < high, "enc={encrypted} sync_cut={sync_cut}: no tail was cut");
     if sync_cut {
-        assert_eq!(len, e.pager.page_count * ps, "a durable cut shortens the file");
+        let floor = e.pager.slot_pages.iter().copied().max().unwrap().max(e.pager.page_count);
+        assert_eq!(len, floor * ps, "a durable cut shortens the file to the larger slot's page_count");
     } else {
         assert!(len >= high * ps, "a cut no durable superblock names must not shorten the file");
     }
@@ -515,9 +518,8 @@ fn a_cut_never_goes_below_the_older_slot() {
         let cut = e.pager.page_count;
         assert!(cut < high, "enc={encrypted}: no tail was cut");
         let ps = e.pager.page_size as u64;
-        let newest = e.sb.commit_id;
+        let slot = e.pager.last_slot as u64 * ps;
         drop(e);
-        let slot = if newest % 2 == 1 { 0 } else { ps };
         let mut f = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
         use std::io::{Seek, SeekFrom, Write};
         f.seek(SeekFrom::Start(slot + 64)).unwrap();

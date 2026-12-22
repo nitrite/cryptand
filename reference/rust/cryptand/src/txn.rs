@@ -83,7 +83,9 @@ impl Transaction {
             self.reads.push(user_prefix(tree, &crate::cke::encode(key)?));
         }
         if self.isolation == Isolation::ReadCommitted {
-            self.snapshot = engine.snapshot()?;
+            // The snapshot replaced stops pinning retention.
+            let fresh = engine.snapshot()?;
+            engine.release(&std::mem::replace(&mut self.snapshot, fresh));
         }
         // A buffered write of the same key is visible to its own transaction.
         for w in self.writes.iter().rev() {
@@ -255,4 +257,26 @@ pub fn bounds_of(engine: &mut Engine) -> Result<Vec<Bound>> {
         },
         Bound { name: "file_space", current: used as f64, soft: trigger as f64, hard: bound as f64 },
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::Profile;
+
+    /// A read-committed transaction re-snapshots at every read; the snapshot
+    /// it replaces must stop pinning retention.
+    #[test]
+    fn read_committed_reads_do_not_leak_snapshots() {
+        let mut e = Engine::create_in_memory(Profile::Desktop).unwrap();
+        e.put(16, &Value::NitriteId(1), b"a").unwrap();
+        e.commit(Durability::Sync).unwrap();
+        let mut t = Transaction::begin(&mut e, Isolation::ReadCommitted).unwrap();
+        for _ in 0..5 {
+            t.get(&mut e, 16, &Value::NitriteId(1)).unwrap();
+        }
+        assert_eq!(e.live_snapshots.len(), 1, "one pin per transaction");
+        t.rollback(&mut e);
+        assert!(e.live_snapshots.is_empty());
+    }
 }

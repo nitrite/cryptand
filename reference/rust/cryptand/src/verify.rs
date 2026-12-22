@@ -102,7 +102,7 @@ impl EngineVerify for Engine {
         // F-081: the slot on disk, not `self.sb`: between commits the
         // in-memory copy has moved on and its `sb_mac` is the last commit's.
         if self.keys.is_some() {
-            let slot = if self.sb.commit_id % 2 == 1 { 0 } else { 1 };
+            let slot = self.pager.last_slot as u8;
             let on_disk = self.pager.read_slot(slot).and_then(|b| crate::container::Superblock::parse(&b));
             match on_disk {
                 Ok(sb) => {

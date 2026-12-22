@@ -139,6 +139,11 @@ pub struct Pager {
     /// `page_count` of the superblock in slot A and slot B (0: none valid).
     /// 01 §6: the file is never cut below either.
     pub slot_pages: [u64; 2],
+    /// Each slot's `commit_id` and whether it was synced (01 §1).
+    pub slot_ids: [u64; 2],
+    pub slot_synced: [bool; 2],
+    /// The slot the newest superblock was written to or read from.
+    pub last_slot: usize,
     pub page_reads: u64,
     /// Reads issued by `read_at`, each one syscall (F-237's control).
     pub read_calls: u64,
@@ -193,7 +198,14 @@ pub struct Pager {
     /// reusable at once (commit 0, as an ENOSPC orphan) instead of after two
     /// commits: copy-on-write trees rewrote the same hot pages into fresh ones
     /// all window, 14 GB of file for a 10^6 vector index.
-    unpublished: std::collections::HashMap<u64, u32>,
+    unpublished: BTreeMap<u64, u32>,
+    /// 01 §6 (ceff981): unpublished extents something was written to. Freed,
+    /// they wait for a synced superblock like any other: §2.2 needs every
+    /// place written at most once between two synced superblocks.
+    unpublished_written: std::collections::HashSet<u64>,
+    /// The floor the engine asked for; `min_retained_commit` is it capped
+    /// below `S` (01 §6, nothing S references is reused).
+    floor_asked: u64,
 }
 
 impl Pager {
@@ -270,6 +282,9 @@ impl Pager {
             free: FreeMap::default(),
             min_retained_commit: 0,
             slot_pages: [0; 2],
+            slot_ids: [0; 2],
+            slot_synced: [false; 2],
+            last_slot: 1,
             page_reads: 0,
             read_calls: 0,
             page_writes: 0,
@@ -290,7 +305,9 @@ impl Pager {
             read_nonce: 0,
             lazy_reads: Default::default(),
             reader: None,
-            unpublished: std::collections::HashMap::new(),
+            unpublished: BTreeMap::new(),
+            unpublished_written: Default::default(),
+            floor_asked: 0,
         }
     }
 
@@ -433,7 +450,8 @@ impl Pager {
         if start_page < 2 || pages == 0 || start_page >= self.page_count {
             return;
         }
-        let commit_id = if self.unpublished.remove(&start_page) == Some(pages) { 0 } else { commit_id };
+        let written = self.unpublished_written.remove(&start_page);
+        let commit_id = if self.unpublished.remove(&start_page) == Some(pages) && !written { 0 } else { commit_id };
         self.free.insert((commit_id, start_page), pages);
     }
 
@@ -445,6 +463,20 @@ impl Pager {
     /// A superblock naming everything allocated so far is durable.
     pub fn published(&mut self) {
         self.unpublished.clear();
+        self.unpublished_written.clear();
+    }
+
+    /// 01 §6: an extent freed after `S` waits for a later synced superblock,
+    /// whatever the retention floor says. Freed extents carry the last
+    /// published id, so that is `commit_id < S.commit_id`.
+    pub fn floor_asked(&self) -> u64 {
+        self.floor_asked
+    }
+
+    pub fn set_floor(&mut self, floor: u64) {
+        self.floor_asked = floor;
+        let s = self.s_slot().map_or(0, |i| self.slot_ids[i]);
+        self.min_retained_commit = floor.min(s.saturating_sub(1));
     }
 
     /// F-080: `pages` pages for tree 1 from the low end of the lowest-addressed
@@ -621,6 +653,14 @@ impl Pager {
     }
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if !self.unpublished.is_empty() {
+            let page = offset / self.page_size as u64;
+            if let Some((&s, &n)) = self.unpublished.range(..=page).next_back() {
+                if page < s + n as u64 {
+                    self.unpublished_written.insert(s);
+                }
+            }
+        }
         self.bytes_written_device += data.len() as u64;
         self.written_by_kind[self.write_kind] += data.len() as u64;
         match &mut self.file {
@@ -1232,8 +1272,22 @@ impl Pager {
     // Superblock slots — §1: A if commit_id is odd, B if even
     // ---------------------------------------------------------------------
 
-    pub fn slot_offset(&self, commit_id: u64) -> u64 {
-        if commit_id % 2 == 1 {
+    /// 01 §1 (CFF 2.0): the slot holding `S`, the newest synced superblock.
+    pub fn s_slot(&self) -> Option<usize> {
+        (0..2).filter(|&i| self.slot_synced[i]).max_by_key(|&i| self.slot_ids[i])
+    }
+
+    /// A commit writes the slot that does not hold `S`: synced commits
+    /// alternate, unsynced ones overwrite the same slot.
+    pub fn write_slot(&self) -> usize {
+        match self.s_slot() {
+            Some(s) => 1 - s,
+            None => (self.slot_ids[1] < self.slot_ids[0]) as usize,
+        }
+    }
+
+    pub fn slot_offset_of(&self, slot: usize) -> u64 {
+        if slot == 0 {
             0
         } else {
             self.page_size as u64

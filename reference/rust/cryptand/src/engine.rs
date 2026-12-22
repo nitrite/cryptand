@@ -766,9 +766,15 @@ impl Engine {
             Pager::open(path, sb.page_size(), sb.page_count)?
         };
         let mut pager = pager;
-        for which in 0..2u8 {
-            let pc = pager.read_slot(which).ok().and_then(|raw| Superblock::parse(&raw).ok()).map_or(0, |s| s.page_count);
-            pager.slot_pages[which as usize] = pc;
+        for which in 0..2usize {
+            if let Some(s) = pager.read_slot(which as u8).ok().and_then(|raw| Superblock::parse(&raw).ok()) {
+                pager.slot_pages[which] = s.page_count;
+                pager.slot_ids[which] = s.commit_id;
+                pager.slot_synced[which] = s.durability_achieved >= Durability::Sync as u8;
+                if s.commit_id == sb.commit_id {
+                    pager.last_slot = which;
+                }
+            }
         }
         let pc = ProfileConstants::from_superblock(&sb);
         let shards = sb.memtable_shards.max(1) as usize;
@@ -852,7 +858,7 @@ impl Engine {
             nonce_limit: 0,
             sb,
         };
-        e.pager.min_retained_commit = e.sb.min_retained_commit;
+        e.pager.set_floor(e.sb.min_retained_commit);
         if read_only {
             e.pager.read_ceiling = e.sb.commit_id;
         }
@@ -3731,7 +3737,7 @@ impl Engine {
         self.sb.min_retained_commit = pinned.map_or(self.min_retained_commit(), |c| self.min_retained_commit().min(c.saturating_sub(1)));
         self.sb.min_retained_seq = self.min_retained_seq().min(self.flushed_seq);
         self.sb.modified_utc_ms = now_millis();
-        self.pager.min_retained_commit = self.sb.min_retained_commit;
+        self.pager.set_floor(self.sb.min_retained_commit);
         if let Err(e) = self.write_superblock(durability) {
             // F-095: not a commit. Left numbered, the retry skipped an id and,
             // slots alternating by id, overwrote the last durable superblock;
@@ -3870,10 +3876,14 @@ impl Engine {
         self.sb.durability_achieved = self.durability_achieved as u8;
         // §2's alternate-slot rule: a crash during a superblock write leaves
         // the previous superblock intact.
-        let offset = self.pager.slot_offset(self.sb.commit_id);
+        let slot = self.pager.write_slot();
+        let offset = self.pager.slot_offset_of(slot);
         // C then E then G: barrier over the data before the superblock, and
         // again after it.
         let achieved = self.pager.sync(durability)?;
+        // 01 §1: the field says whether *this* superblock is synced — open
+        // reads it to find S.
+        self.sb.durability_achieved = achieved as u8;
         let mut image = self.sb.encode();
         if let Some(ring) = &self.keys {
             ring.seal_superblock(&mut image);
@@ -3891,10 +3901,16 @@ impl Engine {
                 &image[crate::container::sb::SB_MAC..crate::container::sb::SB_MAC + 32],
             );
         }
+        // The slot no longer holds what it did, whatever the sync below does.
+        (self.pager.slot_pages[slot], self.pager.slot_ids[slot], self.pager.slot_synced[slot]) = (page_count, self.sb.commit_id, false);
+        self.pager.last_slot = slot;
         self.pager.write_at(offset, &image)?;
-        self.pager.slot_pages[(offset != 0) as usize] = page_count;
         let achieved2 = self.pager.sync(durability)?;
         self.durability_achieved = achieved.min(achieved2);
+        // A failed flush makes no new S (01 §1): `?` above leaves it unsynced.
+        self.pager.slot_synced[slot] = self.durability_achieved >= Durability::Sync;
+        let floor = self.pager.floor_asked();
+        self.pager.set_floor(floor);
         self.sb.durability_achieved = self.durability_achieved as u8;
         Ok(())
     }
