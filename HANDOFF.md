@@ -1,14 +1,16 @@
 # HANDOFF — Cryptand 2 (one algorithm, WA 1.x)
 
-## State (2026-12-08)
+## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: ab1db49.
-  R: engine committed, 2 of 6 Dart vectors pass. J: only the format layer is committed; the engine
-  (~1300 lines) is uncommitted and red. D: green at 42c0282 with the first vectors, which 6d30513 outdates.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 16841d6.
+  All three engines are committed. J 80ad771 passes 5 of D's 8 vectors (9432bfe); D is wrong on the other 3
+  (seed1: range delete counted as a version; seed21/22: mobile ran desktop level constants) and re-records.
+  R 8445357: result on the 8 not in yet. R and J still build the writer wait, invariant 11 and the space metric.
 - P2 4 GB, random bytes: D on 6010b5c (V + K trigger, bytes) WA 2.23, steady 2.58; file 6.37 GB = used 5.73 +
   free 0.64, live 4.12 (file/live 1.55, used/live 1.39). R on 233539a (old trigger) WA 1.98, file/live 1.60.
-  G1 incompressible (2.0) and G2 on the file (1.5) both missed so far; no compressible run yet.
+  G1 incompressible (2.0) and G2 on the file (1.5) both missed so far. Compressible: R WA 0.40, file/live 1.27, corpus
+  compressibility not checked yet.
 - Human 12-08: WA, memory and speed must be optimized hard in R+J+D (WA 1.x), and the
   three must run the same algorithm. Format/spec may change (unreleased). Decisions:
   file <= 1.5x live with value compression on by default, one value log with a write stream and a key-ordered GC-survivor stream (drop tiers/promotion/locality debt), algorithm
@@ -57,6 +59,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: pinned free space is not `used`; one commit may pass the bound by its own size (16841d6). First R/J/D vector comparison: 2 Dart bugs. Mobile space peaks must be re-measured.
 - 12-22: human: hard space bound = 1.5x + 3 vlog segments, trigger unchanged (ab1db49); page-based trigger alone still let seed22-mobile hit the bound.
 - 12-22: human: the GC trigger counts reserved value-log pages, not bytes (D F-258: seed22-mobile hit the hard bound before collection began). D's double write was F-254 (zero-fill): WA 3.35 -> 2.24.
 - 12-22: human: loop publishes ride the next commit, no superblock or fsync of their own (83b9c5c; R stall test 9-24 ms vs 8). Unsynced publishes rejected: they overwrite both slots.
