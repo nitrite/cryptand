@@ -3,7 +3,7 @@
 ## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: bd033b0.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: d713b83.
   F-261 (tail truncation) fixed in R b4a220f, J 0364d96, D 5861f03; all must keep both slots' page_count.
   Vectors at D 29863cb: R (2d43b84, also its own 3) and D (8bb5892) replayed here, all pass; J reports all 8 pass (11de2ed).
 - NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
@@ -64,6 +64,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-23: human: the new vector prints extent page counts, not positions (exact positions matched R/D for 60 commits, not 400; tree packing
+  is free, Java rebuilds its trees whole). `w` is read just before the superblock; loop commits take the asked mode (R and D resynced
+  after a window sync: ids 30, 31, 32). Spec d713b83. R and D change the sync point; J already reads `w` there. Tie order: unit test in each.
 - 12-22: R and D pace collection alike (60-commit os run, same ids, S and GC bytes; Dart's 9x was signed keys in tool/alloc_trace.dart).
   Two causes of placement drift: R writes tree 7 twice at a seal; D hard-codes 16 filter bits instead of the superblock's (mobile 12).
   With both fixed in scratch copies all 578 alloc_trace lines match, start pages included. R and D to land the fixes; J to compare.
