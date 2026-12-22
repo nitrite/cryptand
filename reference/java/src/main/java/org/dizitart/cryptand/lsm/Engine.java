@@ -1665,6 +1665,7 @@ public final class Engine implements AutoCloseable {
             }
         }
         pager.publishFrees();
+        pendingCarry = false;
         // F-178: `published` was read at the start; under `os` the writer may
         // have moved the watermark past it since. Storing it put that back.
         if (allowRegression) {
@@ -6003,6 +6004,7 @@ public final class Engine implements AutoCloseable {
             return;
         }
         inMaint = true;
+        carried = true;
         try {
             long step = stepBytes();
             long spent = 0;
@@ -6046,6 +6048,7 @@ public final class Engine implements AutoCloseable {
             throw x;
         } finally {
             inMaint = false;
+            carried = false;
         }
     }
 
@@ -6121,8 +6124,23 @@ public final class Engine implements AutoCloseable {
 
     /** An ordinary commit from inside the loop (steps A–G), without credit or maintain. */
     private void publish2(boolean forceFlush) {
+        if (carried) {
+            // 10 §5 (83b9c5c): a loop publish takes effect in memory and writes
+            // no superblock; the next commit carries it, flush and frees together.
+            // Freed extents stay pending in the pager until that superblock.
+            if (forceFlush) {
+                flushShards(Math.max(visibleSeq, completedThrough()), true);
+            }
+            pendingCarry = true;
+            return;
+        }
         commit0(forceFlush);
     }
+
+    /** Inside the maintain loop: publishes are carried by the next commit. */
+    private boolean carried;
+    /** A loop publish no superblock has carried yet (tests). */
+    volatile boolean pendingCarry;
 
     // ---------------- 04 §5.4 — the pick ----------------
 
@@ -6437,7 +6455,13 @@ public final class Engine implements AutoCloseable {
                     return dropped(cell);
                 }
                 if (op == BtreePage.Op.PUT && cell.hasExpiry() && cell.expiryMs() <= nowMs) {
-                    dropLive(Ikey.ckeOf(ik).length, cell); // 04 §6.7's one exception
+                    // 04 §6.7's one exception, only while it is still the key's newest
+                    // version anywhere (F-255): a newer write or range delete outside
+                    // the job already subtracted it.
+                    BtreePage.Leaf cur = resolve(Ikey.treeIdOf(ik), Ikey.ckeOf(ik), Long.MAX_VALUE, false, true);
+                    if (cur != null && Arrays.equals(cur.key(), ik)) {
+                        dropLive(Ikey.ckeOf(ik).length, cell);
+                    }
                     return dropped(cell);
                 }
             }
