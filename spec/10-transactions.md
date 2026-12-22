@@ -115,7 +115,8 @@ that acknowledges only after the write is on the device MUST force the flush
 rather than wait for the budget: a user commit in `sync` or `full` mode, and a
 checkpoint, run step D whatever the memtable holds; `none` and `os` never force
 it. Maintenance publishes (a flush, a compaction, a GC move step) never force
-it in any mode, except a collection job's final publish (04 §6.8). A forced flush is an ordinary flush (ids from `next_segment_id`); it adds
+it in any mode, except a collection job's final publish and the direct free of
+an empty value-log segment (04 §6.8). A forced flush is an ordinary flush (ids from `next_segment_id`); it adds
 no credit beyond the batch's own and `maintain()` runs after step G as usual. `none` and `os` acknowledge in the writer,
 before the committer has run at all, and §7's table says what that means.
 
@@ -370,7 +371,8 @@ that caused it (`13-operations.md` §6).
 
 The space row is the one bound whose hard threshold is also a MUST
 (`04-segments.md` §6.7): at `x = 1` a writer whose batch would cross it MUST
-wait for collection steps to free space rather than commit. The quadratic delay
+wait for collection steps to free space rather than commit, unless no
+eligible victim exists. The quadratic delay
 before it is what keeps that wait rare.
 
 ### 6.1 Pacing is by bytes, not time
@@ -418,16 +420,18 @@ every implementation counts the same:
 - **Credit** is not persisted. It is 0 when a database is created or opened,
   and `maint_pace × logical bytes` of each batch is added after step G, before
   `maintain()` runs. `spent_this_commit` is 0 at each entry to `maintain()`.
-- **The collection trigger reads only tree 7**: `V` = Σ `bytes` and `V_live`
-  = Σ `live_bytes` over every value-log segment tree 7 holds. Both follow from
-  the records written, so the trigger is the same in every implementation;
-  `used` (pages) is not, because copy-on-write tree packing is not normative.
+- **The collection trigger** reads `V` = Σ `bytes` over every value-log segment
+  tree 7 holds, `K` = Σ `pages × page_size` over every segment in the manifest
+  (unpublished job outputs excluded), and `L` and `space_floor` of 04 §6.7. All
+  four follow from the records written, so the trigger is the same in every
+  implementation; `used` (pages) is not, because copy-on-write tree packing is
+  not normative. `V` counts stored bytes and `L` uncompressed ones, so
+  compression directly buys the collector room.
 - **`overshoot()`** is true when `x > 0` in §6 for the L0, runs or memtable
-  row, or when `V > (space_budget_pct − 10)/100 × max(V_live, 4 ×
-  vlog_segment_bytes)`. The page-based space row still sets the write delay
-  and its hard MUST still holds (04 §6.7), but it does not enter the schedule:
-  a writer that waits at the hard bound is outside trace determinism, and a
-  conformance vector MUST NOT reach it.
+  row, or when `V + K > (space_budget_pct − 10)/100 × max(L, space_floor)`. The
+  page-based space row still sets the write delay and its hard bound still holds
+  (04 §6.7), but it does not enter the schedule: a writer that waits at the hard
+  bound is outside trace determinism, and a conformance vector MUST NOT reach it.
 
 Host hints (`12-profiles.md` §5) may defer non-urgent steps (credit carries
 over); a run with hints is not trace-deterministic, and conformance traces
@@ -447,10 +451,10 @@ maintain():
       publish(flush()) ; continue                  -- §2 step D, ids from next_segment_id
     if running is empty:
       if (set = pick_compaction_set()) ≠ []:       running = set         -- 04 §5.4
-      elif V > (space_budget_pct − 10)/100 × max(V_live, 4 × vlog_segment_bytes):
-        v = pick_victim()                                              -- 04 §6.8
+      elif V + K > (space_budget_pct − 10)/100 × max(L, space_floor):   -- §6.1
+        v = pick_victim()                       -- eligible victims only, 04 §6.8
         if v is none: break
-        if v.live_bytes == 0: free(v); continue
+        if v.live_bytes == 0: free(v); continue              -- forces step D
         running = [collection(v)]
       else: break
     for job in running, in pick order:             -- one step each, round robin
@@ -480,13 +484,14 @@ does not appear in it (`compaction_jobs` is a superblock field).
 
 `compact()` and `collect()` (`13-operations.md` §5) are not the loop. Both
 first seal every open value-log segment (`sealed_seq = next_seq`). `compact()`
-then runs one compaction job with every segment as input and the last level
+then forces the step-D flush, so its merge cannot drop an expired entry while a
+newer write is only in the memtable (F-099), and runs one compaction job with every segment as input and the last level
 as target (04 §5.4 `job`, ids reserved as for a set), and then collects as
 `collect()` does. `collect()` runs collection jobs one at a time with
 unlimited credit, ignoring the trigger, picking victims by 04 §6.8 among
 sealed segments with `live_bytes < bytes`, until there is none. Each job's
-publish forces the step-D flush (04 §6.8), which is the only way either
-touches the LSM beyond `compact()`'s merge. Neither runs `maintain()`.
+publish forces the step-D flush (04 §6.8); beyond these flushes and
+`compact()`'s merge neither touches the LSM. Neither runs `maintain()`.
 
 ## 7. Durability modes
 

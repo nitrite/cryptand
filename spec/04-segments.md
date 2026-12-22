@@ -459,6 +459,11 @@ A compaction into the last level also takes the last-level segment just
 before and just after its span when that segment is under
 `segment_target_bytes / 4`. Otherwise sequential keys, which never overlap
 what is already there, leave a trail of tiny segments that nothing merges.
+A compaction into a tiered level that joins an occupied group (§5.4) does the
+same in that group, but takes a neighbour only if it is also no larger than the
+job's inputs. Without this, tiny `sync` commits starve the tiered level of
+credit while L0 keeps adding one small segment per job; without the size cap,
+each such job would rewrite up to `segment_target_bytes / 4`.
 
 This is a **writer** rule, not a format rule: the paragraph below still holds,
 and a reader MUST NOT depend on the policy.
@@ -649,19 +654,29 @@ The conditions:
 1. a newer version of the same user key exists in the same compaction;
 2. that newer version's `seq` is ≤ the oldest live snapshot's seq;
 3. the compaction includes every segment that could hold an older version of
-   that key — i.e. it reaches the last level, or no lower level overlaps the key.
+   that key — i.e. its target is the last level.
 
-An entry other than a `RANGE_DELETE` may be dropped when conditions 1 and 2
-hold, at any level: the newer version shadows it, and every older version below
+**The drops below are exact in CFF 2.0**: a writer MUST drop an entry when its
+rule holds and MUST keep it otherwise, because entry counts decide segment sizes
+and so the trace vectors. "The oldest live snapshot's seq" is `min_retained_seq`.
+
+An entry other than a `RANGE_DELETE` MUST be dropped when conditions 1 and 2
+hold for **any** newer version (not only the newest), at any level: the newer version shadows it, and every older version below
 it, at every live snapshot. A `RANGE_DELETE` is keyed at its start but is not a
 version of that key; a newer version there drops it only when condition 3 also
 holds (and then by the tombstone rule below).
 
-An expired entry (§9) may be dropped when condition 3 holds and its deadline is
-older than the oldest live snapshot's wall-clock floor.
+An entry covered by a `RANGE_DELETE` in the same compaction (same tree, key in
+the interval, lower `seq`) MUST be dropped when condition 3 holds and the
+range delete's `seq` is ≤ the oldest live snapshot's seq.
 
-A `DELETE` or `RANGE_DELETE` tombstone may be dropped only when condition 3
-holds **and** its own `seq` is ≤ the oldest live snapshot's seq. The second half
+An expired entry (§9) MUST be dropped when condition 3 holds, its own `seq` is ≤
+the oldest live snapshot's seq, and its deadline is at or before the wall-clock
+floor: the earliest clock at which a live snapshot was taken, or the job's clock
+when none is live.
+
+A `DELETE` or `RANGE_DELETE` tombstone MUST be dropped when, and only when,
+condition 3 holds **and** its own `seq` is ≤ the oldest live snapshot's seq. The second half
 is not optional: if a snapshot older than the tombstone is live, the versions the
 tombstone hides cannot be dropped (condition 2 fails for them), so dropping the
 tombstone alone would resurrect them for every reader at or after the delete.
@@ -758,7 +773,10 @@ job(inputs → target):
   group (tiered target): the lowest-numbered group of the target level that
     holds no run; if every group holds one, group 0, and every group-0
     segment whose user-key range overlaps the inputs' span is added to the
-    inputs (repeat until stable). All outputs of one job go to that group
+    inputs (repeat until stable); then, on each side of that span, the next
+    group-0 segment joins the inputs if its size is < segment_target_bytes / 4
+    and ≤ bytes(inputs), measured once, before either neighbour is added.
+    Groups are 0 … overlap_bound − 1. All outputs of one job go to that group
 
 after a compaction into the last level:               -- levels by size (F-233)
   if bytes(last level) > l0_trigger × segment_target_bytes × fanout^last
@@ -996,6 +1014,9 @@ used ≤ space_budget_pct / 100 × max(L, space_floor)
 where `space_floor` = 4 × `vlog_segment_bytes` + 4 × `segment_target_bytes`
 (a small database is not held to a ratio of nothing). The collector (§6.8) keeps
 it; writers are slowed before it would be crossed (`10-transactions.md` §6).
+**When nothing is worth collecting the bound yields**: if no sealed segment is
+an eligible victim (§6.8), commits proceed over it. Tiny values reach this,
+since their index alone can pass the ratio; waiting would hang the writer.
 The file is truncated whenever its tail extent is free and reclaimable
 (`01-container.md` §6), so `used` and the file length converge.
 
@@ -1015,7 +1036,15 @@ score  = (1 − u) × age / (1 + u)        -- computed in u64/u128 integer form:
 pick the greatest score_num; ties → the lowest segment_id
 ```
 
+The maintenance loop considers only **eligible** victims, those at least one
+eighth dead: `8 × (bytes − live_bytes) ≥ bytes`. Moving a nearly live segment
+costs its whole size and frees almost nothing. `collect()` has no such limit
+(`10-transactions.md` §6.2).
+
 A segment with `live_bytes = 0` is freed directly, with no job: it holds nothing.
+The commit that frees it MUST force the step-D flush first, as a job's publish
+does: the write that killed its last record may still be only in the memtable,
+and a crash would leave the on-disk index pointing into a free extent.
 
 **The job, in bounded steps:**
 

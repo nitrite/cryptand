@@ -17,8 +17,9 @@ A trace vector checks it.
 
 `LINE` is the 1-based op-log line just applied. `lsm` lists tree 6 in its key
 order: segment id, level, group, min and max internal key (lowercase hex),
-entry count. `vlog` lists the value-log segments tree 7 still holds (not
-collected), by id: durable bytes and live bytes. Decimal integers, one space
+entry count. `vlog` lists the value-log segments not yet collected, by
+id: bytes appended and live bytes, from the engine's in-memory state (an open
+segment and uncommitted overwrites included), not from the last commit. Decimal integers, one space
 between items, `\n` after each line. A runner prints exactly this; the gate
 compares bytes.
 
