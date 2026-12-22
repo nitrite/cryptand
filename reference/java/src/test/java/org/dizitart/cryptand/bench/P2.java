@@ -33,6 +33,10 @@ public final class P2 {
 
     /** Incompressible bytes, different per (key, revision), as Rust's `value`. */
     private static void value(long i, long rev, byte[] buf) {
+        if (JSON) {
+            jsonDoc(i, rev, buf);
+            return;
+        }
         fill(i, rev, buf);
         if (COMPRESSIBLE) {
             // ponytail: a quarter random, the rest zeros (~4:1 under LZ4); a doc corpus if ratios matter
@@ -41,6 +45,33 @@ public final class P2 {
     }
 
     static final boolean COMPRESSIBLE = System.getenv("P2_COMPRESSIBLE") != null;
+    static final boolean JSON = System.getenv("P2_JSON") != null;
+
+    private static final String[] W = {"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+        "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
+        "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu", "red", "green", "blue", "amber",
+        "silver", "violet"};
+
+    /** P2_JSON=1: Rust p2.rs / Dart p2.dart {@code json_doc} byte for byte. */
+    static void jsonDoc(long i, long rev, byte[] buf) {
+        long s = (i * 0x9E3779B97F4A7C15L) ^ (rev * 0xD1B54A32D192ED03L) | 1;
+        StringBuilder b = new StringBuilder(buf.length + 160);
+        b.append("{\"_id\":").append(i).append(",\"rev\":").append(rev).append(",\"items\":[");
+        while (b.length() < buf.length) {
+            long a = s = next(s), q = s = next(s), c = s = next(s), e = s = next(s), f = s = next(s);
+            String cents = String.format("%02d", Long.remainderUnsigned(c >>> 32, 100));
+            b.append("{\"sku\":\"").append(String.format("%08x", a & 0xFFFFFFFFL)).append("\",")
+                    .append("\"qty\":").append(Long.remainderUnsigned(q, 100))
+                    .append(",\"price\":").append(Long.remainderUnsigned(c, 1000)).append('.').append(cents).append(',')
+                    .append("\"tag\":\"").append(W[(int) Long.remainderUnsigned(e, 32)]).append("\",")
+                    .append("\"note\":\"").append(W[(int) Long.remainderUnsigned(f, 32)]).append(' ')
+                    .append(W[(int) ((f >>> 32) % 32)]).append("\"},");
+        }
+        byte[] all = b.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        System.arraycopy(all, 0, buf, 0, buf.length);
+    }
+
+    static long filePeak;
 
     private static void fill(long i, long rev, byte[] buf) {
         long s = (i * 0x9E3779B97F4A7C15L) ^ (rev * 0xD1B54A32D192ED03L) | 1;
@@ -84,6 +115,18 @@ public final class P2 {
     }
 
     public static void main(String[] args) throws Exception {
+        if (System.getenv("P2_JSON_SAMPLE") != null) {
+            byte[] d = new byte[1000];
+            long h = 0xcbf29ce484222325L; // FNV-1a 64 over docs 0..999, rev 0, as Dart
+            for (int i = 0; i < 1000; i++) {
+                jsonDoc(i, 0, d);
+                for (byte x : d) {
+                    h = (h ^ (x & 0xFF)) * 0x100000001b3L;
+                }
+            }
+            System.out.println("fnv=" + Long.toHexString(h));
+            return;
+        }
         Path path = Path.of(args[0]);
         long n = Long.parseLong(args[1]);
         int vlen = Integer.parseInt(args[2]);
@@ -104,7 +147,7 @@ public final class P2 {
             long rec = key(0).length + vlen;
             dev0 = deviceWritten(true);
             System.out.printf("# p2 engine=cryptand-java n=%d value_bytes=%d overwrites=%d vlog_min=%s values=%s%n",
-                    n, vlen, n * mult, vm, COMPRESSIBLE ? "compressible" : "random");
+                    n, vlen, n * mult, vm, JSON ? "json" : COMPRESSIBLE ? "compressible" : "random");
             Engine.Batch b = e.batch();
             int inBatch = 0;
             long loadEvery = Math.max(1, n / 20);
@@ -119,6 +162,7 @@ public final class P2 {
                 }
                 if ((i + 1) % BARRIER == 0) {
                     e.commitNow();
+                    filePeak = Math.max(filePeak, Files.size(path)); // G2: every batch
                 }
                 if ((i + 1) % loadEvery == 0) {
                     report("load", i + 1, path, t0);
@@ -146,9 +190,11 @@ public final class P2 {
                     b.commit();
                     b = e.batch();
                     inBatch = 0;
+                    filePeak = Math.max(filePeak, Files.size(path)); // G2: every batch
                 }
                 if ((op + 1) % BARRIER == 0) {
                     e.commitNow();
+                    filePeak = Math.max(filePeak, Files.size(path));
                 }
                 if ((op + 1) % every == 0) {
                     report("overwrite", op + 1, path, t0);
@@ -163,6 +209,7 @@ public final class P2 {
         long dev = deviceWritten(true) - dev0;
         System.out.printf("cryptand-java_wa_steady=%.3f unit=ratio%n",
                 (double) (dev - loadDev) / (logical - loadLogical));
+        System.out.printf("file_peak=%d%n", filePeak);
         System.out.println("# done");
     }
 
@@ -171,7 +218,7 @@ public final class P2 {
         long dev = deviceWritten(false) - dev0;
         System.out.printf("phase=%s ops=%d logical=%d device=%d wa=%.3f secs=%d file=%d heap_mb=%d%n",
                 phase, ops, logical, dev, (double) dev / Math.max(1, logical),
-                (System.nanoTime() - t0) / 1_000_000_000L, Files.size(path),
+                (System.nanoTime() - t0) / 1_000_000_000L, filePeak = Math.max(filePeak, Files.size(path)),
                 (rt.totalMemory() - rt.freeMemory()) >> 20);
         Engine e = engine;
         if (e != null) {
