@@ -14,7 +14,8 @@
   R/J/D: 4,743,143,424 random, 1,670,496,256 JSON. R's and J's tools forced a flush per barrier before d73ad6a / a3b7c46.
   random: WA R 2.285, J 2.231 (engine counters), D 2.275; peak file R 6.186, D 6.253, J 6.320 GB (OVER); RSS 909 / 785 / 466 MB; 452 / 557 / 1203 s.
   JSON: WA R 0.855, J 0.827, D 0.855; peak file 6.165, 6.201, 6.165 GB; 267 / 562 / 920 s.
-  J breaks 01 §6's best-fit tie order (Pager.allocateUntracked). JSON GC: D 1,021,160,848, R and J 1,021,172,796; not explained.
+  J breaks 01 §6's best-fit tie order (Pager.allocateUntracked). JSON GC: D 1,021,160,848, R and J 1,021,172,796: D sized segments
+  by an estimate, not the framed record; fixed 44d560c, to be confirmed by its next JSON P2.
 - Human 12-08: WA, memory and speed must be optimized hard in R+J+D (WA 1.x), and the
   three must run the same algorithm. Format/spec may change (unreleased). Decisions:
   file <= 1.5x live with value compression on by default, one value log with a write stream and a key-ordered GC-survivor stream (drop tiers/promotion/locality debt), algorithm
@@ -59,10 +60,11 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 ## Next action
 
 1. N3: all three add the close rule (10 §10 step 4); J fixes the tie order; find where file placement and D's JSON GC bytes
-   first differ. Then one last P2 per language on its final commit, review the branches, ask the human about merging.
+   first differ. New ninth vector `half-layout-os` (trace README, header options): R records, J and D must match. Then one last P2 per language on its final commit, review the branches, ask the human about merging.
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: add one vector with compressible values, `os` commits and extent positions; the eight old ones stay. D has the close rule (92769a7).
 - 12-22: human: a clean close writes one more synced superblock when the other slot names pages past the end, so the file shrinks (10 §10).
 - 12-22: D fixed F-266 (9dfeabd): a nonce raise overwrote both superblock slots before one sync. JSON corpus hash confirmed, so D's P2 stands.
 - 12-22: human: G2 is judged as file <= 1.5x live + 3 vlog segments. D's final P2 meets it (random peak 6.253 of 6.309 GB).

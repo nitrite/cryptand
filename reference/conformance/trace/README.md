@@ -23,6 +23,19 @@ segment and uncommitted overwrites included), not from the last commit. Decimal 
 between items, `\n` after each line. A runner prints exactly this; the gate
 compares bytes.
 
+## Header options (human approved 12-22)
+
+Two optional keys in the op-log's header line; absent means off, so a vector
+without them reads and prints exactly as above.
+
+- `"half":1` — compressible values. Let `V` be the op-log v1 bytes of a value.
+  Byte `i` is `V[i]` when `floor(i / 32)` is even and `V[i - 32]` when it is odd,
+  so every second 32-byte block repeats the one before it. The length is unchanged.
+- `"layout":1` — the trace also prints where things are. Each `lsm` and `vlog`
+  item gets `:START:PAGES` appended (first page and page count of its extent,
+  after any seal trim), and the line ends with ` file PAGE_COUNT`. All three come
+  from the allocator's in-memory state after the op, as `vlog` counters do.
+
 ## Op meanings (all three harnesses)
 
 - `commit`: an engine commit at the line's durability, no explicit flush
