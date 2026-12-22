@@ -31,10 +31,12 @@ without them reads and prints exactly as above.
 - `"half":1` — compressible values. Let `V` be the op-log v1 bytes of a value.
   Byte `i` is `V[i]` when `floor(i / 32)` is even and `V[i - 32]` when it is odd,
   so every second 32-byte block repeats the one before it. The length is unchanged.
-- `"layout":1` — the trace also prints where things are. Each `lsm` and `vlog`
-  item gets `:START:PAGES` appended (first page and page count of its extent,
-  after any seal trim), and the line ends with ` file PAGE_COUNT`. All three come
-  from the allocator's in-memory state after the op, as `vlog` counters do.
+- `"layout":1` — the trace also prints extent sizes. Each `lsm` and `vlog` item
+  gets `:PAGES` appended: the page count of its extent, after any seal trim, from
+  the in-memory state after the op, as `vlog` counters are. Start pages and the
+  file's page count are left out: copy-on-write tree packing is not normative
+  (04 §2.3), so positions differ between engines once those trees grow. The
+  best-fit tie order (01 §6) is checked by a unit test in each engine.
 
 ## Op meanings (all three harnesses)
 

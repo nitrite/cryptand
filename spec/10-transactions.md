@@ -578,7 +578,12 @@ and an unsynced one is checked before use (§2.2 there).
 **The sync window (CFF 2.0).** Let `w` be the bytes written to the file since the
 last synced superblock, superblocks excluded. `sync_window` is
 `vlog_segment_bytes`. A `none` or `os` commit that finds `w ≥ sync_window` MUST
-run its barriers and publish as `sync` does; it does not force step D. This
+run its barriers and publish as `sync` does; it does not force step D. `w` is
+read once everything else the commit writes is in the file, just before its
+superblock: the commit's own value-log bytes and tree pages count. A commit the
+maintenance loop makes (§6.2, a collection job's moves) takes the mode asked for
+by the commit that ran the loop, not the `durability_achieved` a window sync gave
+it, and is held to the same window. This
 bounds the check on open, the space held for the last synced state, and how much
 a power cut can lose. The writer that triggers it is not made to wait for more
 than its own mode promises.
