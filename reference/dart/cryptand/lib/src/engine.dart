@@ -306,6 +306,7 @@ final class Engine {
     _nextSeq = nextSeq;
     _nextSegmentId = nextSegmentId;
     this.visibleSeq = visibleSeq;
+    _flushedSeq = visibleSeq;
     this.commitId = commitId;
     _refreshRetention();
   }
@@ -741,6 +742,7 @@ final class Engine {
   /// Tests: start a collection job in the maintenance loop on the best
   /// eligible victim and leave it running after one tiny step.
   bool startCollection() {
+    sessionPublish();
     if (_running.isNotEmpty) return false;
     final v = _pickVictim(eligibleOnly: true, exclude: {
       for (final x in vlog.segments.values)
@@ -788,6 +790,14 @@ final class Engine {
   /// (`13-operations.md` §1): it holds the watermarks down to its own values,
   /// which is what makes `open_at` work later and what makes a forgotten
   /// checkpoint an unbounded space leak.
+  int _flushedSeq = 0;
+
+  /// 10 §1 (CFF 2.0): the superblock's `visible_seq`, the last seq its roots
+  /// reach: the last step-D flush, or every committed seq when the memtable
+  /// holds nothing. In-process readers use [visibleSeq].
+  int get superblockVisibleSeq =>
+      _memtable.isEmpty ? visibleSeq : _flushedSeq;
+
   int get minRetainedSeq {
     var m = visibleSeq;
     for (final s in _liveSnapshots) {
@@ -1328,6 +1338,7 @@ final class Engine {
   void _write(int treeId, CValue key, Uint8List encodedValue, int op,
       {int? expiryMs}) {
     multiproc?.beatIfDue(); // 13 §8 rule 5
+    sessionPublish();
     final cke = encodeKey(key);
     _accountOverwrite(userKeyPrefix(treeId, cke)); // 04 §6.7
     final seq = _nextSeq++;
@@ -1399,6 +1410,7 @@ final class Engine {
 
   int _commitS({Durability durability = Durability.sync}) {
     if (_closed) throw const InvalidArgumentException('engine is closed');
+    sessionPublish();
     if (!_inMaint && !_committing) _waitForSpace(); // 10 §6, F-258
     _publishDue = false;
     _committing = true;
@@ -1428,16 +1440,6 @@ final class Engine {
   }
 
   int _commit(Durability durability) {
-    // 10 §2 F: before this session's first unsynced superblock, a synced one
-    // whose commit_id jumps past either slot's by 2^32, so no page a lost
-    // commit wrote can carry an id an unsynced superblock of this session
-    // would accept (01 §2.2). It carries no batch: visibleSeq is unchanged.
-    if (needJump &&
-        publisher != null &&
-        store.file != null &&
-        durability.code < Durability.sync.code) {
-      jumpPublish();
-    }
     // B/C: barrier over the open value-log segments' tails BEFORE anything
     // names them (§2.3 invariant 1).
     //
@@ -1463,7 +1465,8 @@ final class Engine {
     // E: barrier over the segment and manifest writes. 10 §7 sync_window: an
     // os/none commit past the window publishes a synced superblock (no
     // step D forced: that decision is above).
-    if (durability.code < Durability.sync.code && _syncWindowDue) {
+    if (durability.code < Durability.sync.code &&
+        (_syncWindowDue || (store.file != null && store.namesAcrossSync))) {
       durability = Durability.sync;
     }
     _barrier(durability);
@@ -1509,8 +1512,15 @@ final class Engine {
     return id;
   }
 
-  /// 10 §2 F: a synced superblock, commit_id past either slot's by 2^32,
-  /// carrying no batch.
+  /// 01 §2.2 (ceff981d), the session publish: before a writer session writes
+  /// anything else, in every mode, a synced superblock whose commit_id is
+  /// either slot's greatest + 2^32, so no page or value-log segment a lost
+  /// commit left can carry an id this session's superblocks would accept.
+  void sessionPublish() {
+    if (needJump && publisher != null && store.file != null) jumpPublish();
+  }
+
+  /// The session publish itself: synced, no batch (visibleSeq unchanged).
   void jumpPublish() {
     final saved = commitId;
     vlog.flushTails();
@@ -1642,6 +1652,7 @@ final class Engine {
     // §2 steps D/F: what a segment the manifest names holds is published, and
     // `min_retained_seq` floors at `visible_seq` (§8).
     visibleSeq = _nextSeq - 1;
+    _flushedSeq = visibleSeq;
     _emit(const StoreEvent(StoreEventKind.flushed));
   }
 
@@ -1660,7 +1671,7 @@ final class Engine {
         pageSize: pageSize,
         tagReserve: store.tagReserve,
         segmentId: id,
-        commitId: commitId,
+        commitId: store.commitId, // 01 §3: the commit that publishes it (§2.2)
         level: level,
         group: group,
         // §2.4: 16 bits above the last level, 10 at it. The upper levels hold

@@ -404,6 +404,7 @@ final class PageStore {
   int allocExtent(int pages) {
     final at = _allocExtent(pages);
     _unpublished[at] = pages;
+    _allocS[at] = syncedCommit;
     return at;
   }
 
@@ -414,7 +415,20 @@ final class PageStore {
   final Map<int, int> _unpublished = {};
 
   /// A superblock naming everything allocated so far is durable.
-  void published() => _unpublished.clear();
+  void published() {
+    _unpublished.clear();
+    _allocS.removeWhere((k, _) => !held.containsKey(k));
+  }
+
+  /// 01 §6 (ceff981d): unpublished extents, start -> S when allocated.
+  final Map<int, int> _allocS = {};
+
+  /// Whether the next superblock is the first to name an extent whose writing
+  /// began before S: it MUST then be synced (01 §6). Value-log segments are
+  /// exempt (S's watermark separates their bytes) — ponytail: not exempted
+  /// here, which only syncs a commit more often.
+  bool get namesAcrossSync => _allocS.entries
+      .any((e) => e.value < syncedCommit && !held.containsKey(e.key));
 
   int _allocExtent(int pages) {
     if (lowFirst) {
@@ -571,6 +585,7 @@ final class PageStore {
     final start = _pageCount;
     _grow(1);
     _unpublished[start] = 1;
+    _allocS[start] = syncedCommit;
     return start;
   }
 
@@ -601,7 +616,11 @@ final class PageStore {
   void freeExtent(int startPage, int pages) {
     if (startPage < 2 || pages <= 0) return;
     final fresh = _unpublished.remove(startPage) == pages;
-    _free[(fresh ? 0 : commitId - 1, startPage)] = pages;
+    _allocS.remove(startPage);
+    // 01 §6 (ceff981d): on a file, an extent allocated and freed between two
+    // superblocks was written, so it too waits for the next synced one (§2.2
+    // needs every place written at most once between syncs).
+    _free[(fresh && file == null ? 0 : commitId - 1, startPage)] = pages;
   }
 
   /// 01 §6 (CFF 2.0): placed but unpublished job outputs, start page ->

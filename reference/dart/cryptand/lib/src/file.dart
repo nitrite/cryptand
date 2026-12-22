@@ -269,7 +269,7 @@ abstract final class DatabaseFile {
       pageSize: store.pageSize,
       commitId: e.commitId,
       pageCount: store.pageCount,
-      visibleSeq: e.visibleSeq,
+      visibleSeq: e.superblockVisibleSeq,
       nextSeq: e.nextSeq,
       catalogRoot: db.catalogRoot,
       freelistRoot: e.freelist.root,
@@ -293,7 +293,8 @@ abstract final class DatabaseFile {
       nextVlogSegmentId: e.vlog.nextId,
       databaseUuid: e.databaseUuid,
       minRetainedCommit: e.minRetainedCommit,
-      minRetainedSeq: e.minRetainedSeq,
+      // 10 §1: never above the superblock's visible_seq.
+      minRetainedSeq: math.min(e.minRetainedSeq, e.superblockVisibleSeq),
       // §7 of `spec/10-transactions.md`: record what was **performed**;
       // claiming more than that is the one thing §7 forbids.
       durabilityAchieved: achieved.code,

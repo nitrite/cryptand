@@ -566,6 +566,7 @@ extension _Maintain on Engine {
   }
 
   int _maintain() {
+    sessionPublish(); // 01 §2.2: before the session's first write
     var spent = 0;
     while (_credit > 0 || (_overshoot() && spent < _stepBytes)) {
       // 10 §5 (83b9c5c): a publish in the loop writes no superblock of its
@@ -655,6 +656,7 @@ extension _Maintain on Engine {
   /// 10 §6.2 `collect()`: seal, then collection jobs one at a time, trigger
   /// ignored, unlimited credit, until no sealed segment has dead bytes.
   void _collectS() {
+    sessionPublish();
     vlog.sealOpen();
     while (true) {
       final v = _pickVictim(deadOnly: true);
@@ -680,6 +682,7 @@ extension _Maintain on Engine {
   /// 10 §6.2 `compact()`: seal, one job of every segment into the last
   /// level, then [_collectS].
   void _compactS() {
+    sessionPublish();
     vlog.sealOpen();
     _flushS(); // 10 §6.2: forced step D before the merge (F-099)
     final all = [for (final r in manifest.all) r];
