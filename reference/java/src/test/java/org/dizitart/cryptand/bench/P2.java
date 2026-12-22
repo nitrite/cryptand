@@ -177,10 +177,10 @@ public final class P2 {
         if (e != null) {
             long used = e.spaceUsed();
             System.out.printf("  bytes vlog_user=%d gc=%d flush=%d compaction=%d cow=%d"
-                    + " used=%d free=%d file=%d space_bound=%d space_waits=%d%n",
+                    + " used=%d free=%d file=%d L=%d space_bound=%d space_waits=%d%n",
                     e.bytesWrittenValue(), e.bytesWrittenGc(), e.bytesWrittenFlush(), e.bytesWrittenCompaction(),
                     e.pager().pageBytesWritten(), used, Files.size(path) - used, Files.size(path),
-                    e.spaceBound(), e.spaceWaits());
+                    e.liveLogicalBytes(), e.spaceBound(), e.spaceWaits());
         }
         System.out.flush();
     }
