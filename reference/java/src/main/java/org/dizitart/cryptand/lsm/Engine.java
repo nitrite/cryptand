@@ -1767,6 +1767,8 @@ public final class Engine implements AutoCloseable {
             // 01 §6: nothing S references is reused until a later synced superblock.
             pager.setMinRetainedCommit(synced ? sb.minRetainedCommit
                     : Math.min(sb.minRetainedCommit, sCommit - 1));
+            pager.diagMrc = sb.minRetainedCommit;
+            pager.diagS = synced ? sb.commitId : sCommit;
 
             sb.nextNonce = cipher == null ? 0 : cipher.nextNonceWatermark();
             long offset = slot == 0 ? 0 : sb.pageSize();
@@ -6314,6 +6316,19 @@ public final class Engine implements AutoCloseable {
     /** 10 §6.1 memtable bytes: Σ len(ik) + len(cell) over every resident entry. */
     private final java.util.concurrent.atomic.AtomicLong memtableBytes = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.ArrayDeque<Object> running = new java.util.ArrayDeque<>();
+
+    /** Diagnostics: the commit id and the kinds of maintenance job in progress. */
+    public String diagState() {
+        StringBuilder b = new StringBuilder("commit=" + sb.commitId + " jobs=");
+        try {
+            for (Object j : running.toArray()) {
+                b.append(j.getClass().getSimpleName()).append(',');
+            }
+        } catch (RuntimeException racing) {
+            b.append('?');
+        }
+        return b.toString();
+    }
     private boolean inMaint;
 
     private static int uvarLen(long v) {

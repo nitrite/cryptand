@@ -531,9 +531,62 @@ public final class Pager {
             }
             return e.startPage();
         }
+        if (DIAG && pages >= 256) {
+            diagGrow(pages);
+        }
         long start = pageCount;
         pageCount += pages;
         return start;
+    }
+
+    static final boolean DIAG = System.getenv("CRYPTAND_ALLOC_DIAG") != null;
+    /** Diagnostics only: S's commit id and the retention floor before the S cap, set by the engine. */
+    public volatile long diagS;
+    public volatile long diagMrc;
+    public static volatile java.util.function.Supplier<String> diagContext;
+
+    /** G2 diagnosis: why a request of {@code pages} did not fit in the free space. */
+    private void diagGrow(int pages) {
+        java.util.TreeMap<Integer, Integer> bySize = new java.util.TreeMap<>();
+        long reusable = 0, afterS = 0, aboveMrc = 0;
+        List<FreeExtent> runs = new ArrayList<>();
+        for (FreeExtent e : free) {
+            if (e.commitId() <= minRetainedCommit) {
+                reusable += e.pages();
+                bySize.merge(e.pages(), 1, Integer::sum);
+                runs.add(e);
+            } else if (e.commitId() <= diagMrc) {
+                afterS += e.pages(); // reusable but for 01 §6's S rule
+            } else {
+                aboveMrc += e.pages();
+            }
+        }
+        long pending = 0;
+        for (FreeExtent e : pendingFree) {
+            pending += e.pages();
+        }
+        runs.sort(Comparator.comparingLong(FreeExtent::startPage));
+        long best = 0, run = 0, end = -1;
+        for (FreeExtent e : runs) {
+            run = e.startPage() == end ? run + e.pages() : e.pages();
+            end = e.startPage() + e.pages();
+            best = Math.max(best, run);
+        }
+        long allBest = 0;
+        List<FreeExtent> all = new ArrayList<>(free);
+        all.sort(Comparator.comparingLong(FreeExtent::startPage));
+        run = 0;
+        end = -1;
+        for (FreeExtent e : all) {
+            run = e.startPage() == end ? run + e.pages() : e.pages();
+            end = e.startPage() + e.pages();
+            allBest = Math.max(allBest, run);
+        }
+        java.util.function.Supplier<String> ctx = diagContext;
+        System.err.printf("allocdiag grow=%d pc=%d reusable=%d afterS=%d aboveMrc=%d pendingFree=%d"
+                        + " largestMergedReusable=%d largestMergedAny=%d S=%d mrc=%d %s sizes=%s%n",
+                pages, pageCount, reusable, afterS, aboveMrc, pending, best, allBest, diagS, diagMrc,
+                ctx == null ? "" : ctx.get(), bySize);
     }
 
     /**

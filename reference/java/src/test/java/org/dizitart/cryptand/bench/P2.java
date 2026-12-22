@@ -150,6 +150,7 @@ public final class P2 {
         try (Database db = Database.create(path, o)) {
             Engine e = db.engine();
             engine = e;
+            org.dizitart.cryptand.container.Pager.diagContext = e::diagState;
             int tree = db.collection("c").treeId();
             byte[] buf = new byte[vlen];
             long rec = key(0).length + vlen;
