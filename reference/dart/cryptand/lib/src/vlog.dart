@@ -311,6 +311,36 @@ final class VlogSegment {
   /// `key_len || key || value_len || value` is one AEAD message. The counter is
   /// stored per record — "that is the price of being able to decrypt one record
   /// without reading the segment, which is exactly what a point read does".
+  /// The exact bytes a record takes: `uvar(record_len) || body || crc32c`
+  /// (04 §6.2, 14 §5.3), so a stream rolls over exactly when it no longer
+  /// fits, as Rust and Java do.
+  static int framedLen(int keyLen, int storedLen, bool encrypted) {
+    final pt = _uvarLen(keyLen) + keyLen + _uvarLen(storedLen) + storedLen;
+    final body = encrypted ? 21 + pt + 16 : 13 + pt;
+    return _uvarLen(body + 4) + body + 4;
+  }
+
+  static int _uvarLen(int v) {
+    var n = 1;
+    while (v >= 0x80) {
+      v >>= 7;
+      n++;
+    }
+    return n;
+  }
+
+  /// 01 §7 / 04 §6.2: the stored form a plain lz4 segment keeps, and its
+  /// rflags: compressed iff `uvar(raw_len) + block` is shorter than raw.
+  static (Uint8List, int) storedForm(Uint8List value) {
+    final block = lz4EncodeVlog(value);
+    final w = ByteWriter(block.length + 10)
+      ..uvar(value.length)
+      ..bytes(block);
+    return w.length < value.length
+        ? (w.takeBytes(), rflagCompressed)
+        : (value, 0);
+  }
+
   VlogPointer? append(int treeId, Uint8List ckeKey, Uint8List value,
       {required int seq, VlogCrypto? crypto, int rflags = -1, int? rawLen}) {
     if (sealed) {
@@ -324,14 +354,7 @@ final class VlogSegment {
       rflags = 0;
       if (crypto == null && codec == Codec.lz4) {
         // 01 §7: the normative encoder; stored iff uvar(raw_len) + block < raw.
-        final block = lz4EncodeVlog(value);
-        final w = ByteWriter(block.length + 10)
-          ..uvar(value.length)
-          ..bytes(block);
-        if (w.length < value.length) {
-          value = w.takeBytes();
-          rflags = rflagCompressed;
-        }
+        (value, rflags) = storedForm(value);
       }
     }
     final ByteWriter body;
@@ -761,7 +784,7 @@ final class ValueLog {
       stored = lz4Decompress(Uint8List.sublistView(stored, r.position), raw);
       rflags = 0;
     }
-    final need = stored.length + ckeKey.length + (enc ? 57 : 33);
+    final need = VlogSegment.framedLen(ckeKey.length, stored.length, enc);
     final seg = _segmentFor(VlogTier.survivor, 0, need);
     final ptr = seg.append(treeId, ckeKey, stored,
         seq: seq, crypto: enc ? crypto : null, rflags: enc ? 0 : rflags,
@@ -786,10 +809,20 @@ final class ValueLog {
   }) {
     // An encrypted record carries a clear counter and a Poly1305 tag on top
             // of the framing (section 5.3).
-    final need = value.length + ckeKey.length + (crypto == null ? 33 : 57);
+    // The record's exact size decides the rollover, so compress first.
+    final enc = crypto != null && !writePlain;
+    var stored = value;
+    var rflags = 0;
+    if (!enc && valueCodec == Codec.lz4) (stored, rflags) = VlogSegment.storedForm(value);
+    final need = VlogSegment.framedLen(ckeKey.length, stored.length, enc);
     final seg = _segmentFor(tier, heat, need);
-    final ptr = seg.append(treeId, ckeKey, value,
-        seq: seq, crypto: writePlain ? null : crypto);
+    final ptr = enc || seg.codec == valueCodec
+        ? seg.append(treeId, ckeKey, enc ? value : stored,
+            seq: seq,
+            crypto: enc ? crypto : null,
+            rflags: enc ? -1 : rflags,
+            rawLen: value.length)
+        : seg.append(treeId, ckeKey, value, seq: seq);
     if (ptr == null) {
       throw StateError('value-log segment ${seg.id} rejected a sized append');
     }

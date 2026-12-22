@@ -209,14 +209,8 @@ void main(List<String> args) async {
   }
   await e.commit(durability: _durability);
   report('final', n + total);
-  await e.close();
-  final dev = deviceWritten(true) - dev0;
-  stdout.writeln('cryptand-dart_wa_steady='
-      '${((dev - loadDev) / (logical - loadLogical)).toStringAsFixed(3)} unit=ratio');
-  final kinds = writeTally.keys.toList()..sort();
-  for (final k in kinds) {
-    stdout.writeln('written kind=$k bytes=${writeTally[k]}');
-  }
+  // Space is reported before close, as Rust's p2 does: close seals the
+  // open segments (trimming their tails) and cuts the file.
   // 04 §6.7: L = Σ live_raw + live_key_bytes; used = pages − free extents.
   var raw = 0;
   for (final x in e.vlog.segments.values) {
@@ -262,5 +256,13 @@ void main(List<String> args) async {
       'in_last_10pct=$inLast10 page_count=$pc tail="$tail"');
   stdout.writeln('space_peak=${e.spacePeak.toStringAsFixed(3)} '
       'space_waits=${e.spaceWaits}');
+  await e.close();
+  final dev = deviceWritten(true) - dev0;
+  stdout.writeln('cryptand-dart_wa_steady='
+      '${((dev - loadDev) / (logical - loadLogical)).toStringAsFixed(3)} unit=ratio');
+  final kinds = writeTally.keys.toList()..sort();
+  for (final k in kinds) {
+    stdout.writeln('written kind=$k bytes=${writeTally[k]}');
+  }
   stdout.writeln('# done');
 }
