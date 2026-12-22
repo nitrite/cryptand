@@ -1,0 +1,160 @@
+// f0c4f7d / ceff981d: direct checks for the rules a random power cut rarely
+// exercises (the fault_test group covers the rest).
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:cryptand/cryptand.dart';
+import 'package:test/test.dart';
+
+(int, int) _slots(String path, int ps) {
+  final b = File(path).readAsBytesSync();
+  final bd = ByteData.sublistView(b);
+  return (bd.getUint64(16, Endian.little), bd.getUint64(ps + 16, Endian.little));
+}
+
+Future<(String, Engine)> _fresh(int vlogBytes) async {
+  final path =
+      '${Directory.systemTemp.createTempSync('sbrules-').path}/db.cryptand';
+  await DatabaseFile.save(
+      Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
+  final e = (await DatabaseFile.open(path)).engine..vlog.segmentBytes = vlogBytes;
+  return (path, e);
+}
+
+void main() {
+  test('01 §2.2: the session publish precedes the first write, synced', () async {
+    final (path, e) = await _fresh(64 << 20);
+    final (a0, b0) = _slots(path, 4096);
+    final before = a0 > b0 ? a0 : b0;
+    expect(e.needJump, isTrue);
+    await e.put(16, CNitriteId(1), Uint8List(9000)); // a value-log append
+    final (a, b) = _slots(path, 4096);
+    expect(a > b ? a : b, before + (1 << 32), reason: 'jumped before the write');
+    expect(e.store.syncedCommit, before + (1 << 32));
+    // The segment the append opened carries a seed past the jump.
+    expect(e.vlog.segments.values.every((s) => s.crcSeed > before + (1 << 32)),
+        isTrue);
+    await e.close();
+  });
+
+  test('10 §7: os commits past sync_window publish synced', () async {
+    final (_, e) = await _fresh(64 << 10);
+    var synced = 0;
+    for (var i = 0; i < 40; i++) {
+      await e.put(16, CNitriteId(i), Uint8List(5000));
+      await e.commit(durability: Durability.os);
+      if (e.durabilityAchieved == Durability.sync) synced++;
+    }
+    // ~200 KB of values (plus pages) against a 64 KiB window.
+    expect(synced, inInclusiveRange(2, 12));
+    expect(synced, lessThan(40), reason: 'every os commit synced');
+    await e.close();
+  });
+
+  test('01 §6: an extent written and freed after S waits for a synced one',
+      () async {
+    final (_, e) = await _fresh(64 << 20);
+    await e.put(16, CNitriteId(0), Uint8List(10));
+    await e.commit(durability: Durability.os);
+    final s = e.store.syncedCommit;
+    final p = e.store.allocExtent(1);
+    e.store.write(p, Uint8List(4096));
+    e.store.freeExtent(p, 1);
+    final q = e.store.allocExtent(1);
+    expect(q, isNot(p), reason: 'reused before a synced superblock');
+    expect(e.store.syncedCommit, s);
+    await e.close();
+  });
+
+  test('01 §6: the first superblock naming an extent begun before S is synced',
+      () async {
+    final (_, e) = await _fresh(64 << 20);
+    await e.put(16, CNitriteId(0), Uint8List(10));
+    await e.commit(durability: Durability.os);
+    e.store.held[e.store.allocExtent(1)] = (0, 1); // a job output, unnamed
+    await e.commit(durability: Durability.sync); // a new S
+    e.store.held.clear(); // the job finishes: the next superblock names it
+    await e.put(16, CNitriteId(1), Uint8List(10));
+    await e.commit(durability: Durability.os);
+    expect(e.durabilityAchieved, Durability.sync);
+    await e.close();
+  });
+
+  test('04 §6.2: a record verifies only under its segment life\'s crc_seed',
+      () {
+    final store = PageStore(pageSize: 4096)..commitId = 7;
+    final seg = VlogSegment(
+        id: 1,
+        tier: VlogTier.hot,
+        heatClass: 0,
+        pageSize: 4096,
+        capacity: 4 * 4096 - VlogSegment.dataOffset,
+        store: store);
+    expect(seg.crcSeed, 7);
+    final ptr = seg.append(16, Uint8List(3), Uint8List(100), seq: 5)!;
+    expect(seg.recordAt(ptr.offset).$2.seq, 5);
+    seg.crcSeed = 7 + (1 << 32); // the same bytes, read in a later life
+    expect(() => seg.recordAt(ptr.offset), throwsA(isA<CorruptionException>()));
+  });
+
+  // 04 §6.2 seal at open, after a crash rather than a clean close.
+  Map<int, CDoc> tree7(String path) {
+    final raf = File(path).openSync();
+    try {
+      final b = raf.readSync(2 * 4096);
+      final x = Superblock.tryDecode(Uint8List.sublistView(b, 0, 4096));
+      final y = Superblock.tryDecode(Uint8List.sublistView(b, 4096));
+      final sb = (y == null || (x != null && x.commitId > y.commitId)) ? x! : y;
+      final store =
+          PageStore.onFile(raf, pageSize: 4096, pageCount: sb.pageCount);
+      final t = CowTree(store,
+          treeId: TreeId.vlogStats,
+          root: sb.vlogStatsRoot,
+          rootNonce: sb.rootNonces[4]);
+      return {
+        for (final (k, v) in t.scan())
+          ((decodeKey(k) as CInt).magnitude).lo: decodeValue(v) as CDoc
+      };
+    } finally {
+      raf.closeSync();
+    }
+  }
+
+  int u(CDoc d, String f) => ((d[f]! as CInt).magnitude).lo;
+  bool sealed(CDoc d) => (d['sealed'] as CBool?)?.value ?? false;
+
+  test('04 §6.2: a crash leaves a segment open; the next writer seals, trims '
+      'and publishes it; a read-only open writes nothing', () async {
+    final (path, e) = await _fresh(1 << 20);
+    await e.put(16, CNitriteId(1), Uint8List(9000));
+    await e.commit(durability: Durability.sync);
+    final crash = '$path.crash';
+    File(path).copySync(crash); // a kill: the segment is open in the file
+    await e.close();
+    final open0 = tree7(crash).entries.where((d) => !sealed(d.value)).toList();
+    expect(open0, hasLength(1));
+    final id = open0.single.key;
+    final full = u(open0.single.value, 'pages');
+
+    // 3. A read-only open changes no byte.
+    final bytes = File(crash).readAsBytesSync();
+    final r = DatabaseFile.openReadOnly(crash);
+    expect(r.engine.get(16, CNitriteId(1)), hasLength(9000));
+    await r.engine.close();
+    expect(File(crash).readAsBytesSync(), bytes);
+
+    // 1-2. A writer seals at open; a commit with nothing else to say about
+    // the segment still publishes the seal, its pages lowered and freed.
+    final w = (await DatabaseFile.open(crash)).engine;
+    await w.commit(durability: Durability.sync);
+    await w.close();
+    final after = tree7(crash)[id]!;
+    expect(sealed(after), isTrue, reason: 'the seal was not published');
+    expect(u(after, 'pages'), lessThan(full), reason: 'the tail was not trimmed');
+    final back = (await DatabaseFile.open(crash)).engine;
+    final v = back.verifyStructure();
+    expect(v.isSound, isTrue, reason: '$v');
+    expect(back.get(16, CNitriteId(1)), hasLength(9000));
+    await back.close();
+  });
+}
