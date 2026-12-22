@@ -20,7 +20,8 @@ import 'package:cryptand/src/cow.dart' show writeTally;
 
 import '../bench/harness.dart';
 
-final barrier = int.tryParse(Platform.environment['P2_BARRIER'] ?? '') ?? 100000;
+final barrier =
+    int.tryParse(Platform.environment['P2_BARRIER'] ?? '') ?? 100000;
 
 /// Whole-disk bytes written; `settle` syncs first (as Rust `device_written`).
 int deviceWritten(bool settle) {
@@ -42,8 +43,76 @@ int next(int s) {
 
 /// Incompressible bytes, different per (key, revision), as Rust's `value`.
 final compressible = Platform.environment.containsKey('P2_COMPRESSIBLE');
+final json = Platform.environment.containsKey('P2_JSON');
+
+const _fields = [
+  'name',
+  'city',
+  'status',
+  'note',
+  'tag',
+  'owner',
+  'kind',
+  'ref'
+];
+const _vocab = [
+  'alpha',
+  'bravo',
+  'charlie',
+  'delta',
+  'echo',
+  'foxtrot',
+  'golf',
+  'hotel',
+  'india',
+  'juliet',
+  'kilo',
+  'lima',
+  'mike',
+  'november',
+  'oscar',
+  'papa',
+  'quebec',
+  'romeo',
+  'sierra',
+  'tango',
+  'uniform',
+  'victor',
+  'whiskey',
+  'xray',
+  'yankee',
+  'zulu',
+  'amber',
+  'basil',
+  'cedar',
+  'dune',
+  'ember',
+  'fjord'
+];
+
+/// P2_JSON=1: a JSON-like document, LZ4 ratio ~0.58 at 1000 B. Same seed and
+/// xorshift as [value]; every 4th field a number < 1000, the others two words
+/// of [_vocab]; truncated to the value length. Rust's p2 writes the same bytes.
+void jsonDoc(int i, int rev, Uint8List buf) {
+  var s = (i * 0x9E3779B97F4A7C15) ^ (rev * 0xD1B54A32D192ED03) | 1;
+  final b = BytesBuilder(copy: false)..add('{"id":$i,"rev":$rev'.codeUnits);
+  for (var f = 1; b.length < buf.length; f++) {
+    s = next(s);
+    final r = s >>> 1;
+    final field = _fields[(f - 1) % 8];
+    b.add((f % 4 == 0
+            ? ',"$field":${r % 1000}'
+            : ',"$field":"${_vocab[r % 32]} ${_vocab[(r >>> 12) % 32]}"')
+        .codeUnits);
+  }
+  buf.setRange(0, buf.length, b.takeBytes());
+}
 
 void value(int i, int rev, Uint8List buf) {
+  if (json) {
+    jsonDoc(i, rev, buf);
+    return;
+  }
   var s = (i * 0x9E3779B97F4A7C15) ^ (rev * 0xD1B54A32D192ED03) | 1;
   final bd = ByteData.sublistView(buf);
   for (var o = 0; o < buf.length; o += 8) {
@@ -76,11 +145,11 @@ void main(List<String> args) async {
       ? Profile.mobile
       : Profile.desktop;
   final seedDb = Database(
-          engine: Engine(
-              pageSize: profile.pageSize,
-              inlineMax: inlineMax ?? profile.inlineMax,
-              vlogSegmentBytes: profile.vlogSegmentBytes)
-            ..setProfile(profile));
+      engine: Engine(
+          pageSize: profile.pageSize,
+          inlineMax: inlineMax ?? profile.inlineMax,
+          vlogSegmentBytes: profile.vlogSegmentBytes)
+        ..setProfile(profile));
   await seedDb.createCollection('c');
   await DatabaseFile.save(seedDb, path);
   final db = await DatabaseFile.open(path);
@@ -123,7 +192,9 @@ void main(List<String> args) async {
     await e.put(tree, CNitriteId(snowflakeId(i)), buf);
     logical += rec;
     if ((op + 1) % barrier == 0) await e.commit();
-    if ((op + 1) % (total ~/ 60).clamp(1, total) == 0) report('overwrite', op + 1);
+    if ((op + 1) % (total ~/ 60).clamp(1, total) == 0) {
+      report('overwrite', op + 1);
+    }
   }
   await e.commit();
   report('final', n + total);
@@ -135,6 +206,16 @@ void main(List<String> args) async {
   for (final k in kinds) {
     stdout.writeln('written kind=$k bytes=${writeTally[k]}');
   }
+  // 04 §6.7: L = Σ live_raw + live_key_bytes; used = pages − free extents.
+  var raw = 0;
+  for (final x in e.vlog.segments.values) {
+    raw += x.liveRaw;
+  }
+  final (used, bound, _, _) = e.spaceState;
+  stdout.writeln('L=${raw + e.liveKeyBytes} live_raw=$raw '
+      'live_key_bytes=${e.liveKeyBytes} used=$used space_bound=$bound '
+      'free=${e.store.freedPages * e.store.pageSize} '
+      'pages=${e.store.pageCount} page_size=${e.store.pageSize}');
   stdout.writeln('space_peak=${e.spacePeak.toStringAsFixed(3)} '
       'space_waits=${e.spaceWaits}');
   stdout.writeln('# done');
