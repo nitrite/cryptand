@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 
-/** F-261: closing a scan at a pin's seq must not remove the pin's own retention entry. */
+/** F-262: closing a scan at a pin's seq must not remove the pin's own retention entry. */
 class SnapshotRetentionTest {
     @Test
     void aScanAtAPinDoesNotReleaseThePinsClock(@TempDir Path dir) {

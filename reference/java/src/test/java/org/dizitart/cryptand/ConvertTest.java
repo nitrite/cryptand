@@ -242,7 +242,8 @@ class ConvertTest {
         Path f = dir.resolve("rotate-free.cryptand");
         Engine e = Engine.create(f, opts(k(1)));
         fill(e);
-        e.batch().removeRange(T, key(0), key(N)).commit();
+        // Half: the live rest keeps the freed pages inside the file, past 01 §6's tail cut.
+        e.batch().removeRange(T, key(0), key(N / 2)).commit();
         e.compact();
         e.commitNow(true);
         assertFalse(e.pager().freeList().isEmpty(), "no free page to plant garbage in");

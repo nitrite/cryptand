@@ -1517,8 +1517,10 @@ public final class Engine implements AutoCloseable {
                 pager.sync();
             }
 
+            tailInCommit(); // 01 §6: carried by this commit's superblock
             // F, G.
             publishSuperblock(target);
+            truncateIfBothSlotsAgree();
             publishSpaceState();
         } finally {
             structure.unlock();
@@ -1655,6 +1657,7 @@ public final class Engine implements AutoCloseable {
             pager.sync();
             file.write(offset, sealSuperblock());
             pager.sync();
+            slotPageCounts[(int) (sb.commitId & 1)] = sb.pageCount;
         } catch (RuntimeException x) {
             sb.commitId = durableCommit;
             sb.minRetainedCommit = durableMinRetained;
@@ -1928,11 +1931,11 @@ public final class Engine implements AutoCloseable {
             e = pinEntries.remove(s);
         }
         if (e != null) {
-            liveSnapshots.remove(e); // F-261: the exact entry (long[] equals is identity), never one alike
+            liveSnapshots.remove(e); // F-262: the exact entry (long[] equals is identity), never one alike
         }
     }
 
-    /** F-261: each pin's own retention entry. */
+    /** F-262: each pin's own retention entry. */
     private final java.util.IdentityHashMap<Snapshot, long[]> pinEntries = new java.util.IdentityHashMap<>();
 
     /**
@@ -2733,7 +2736,7 @@ public final class Engine implements AutoCloseable {
             if (!closed) {
                 closed = true;
                 readPins.release();
-                liveSnapshots.remove(snapEntry); // F-261: its own entry, not a pin's with the same seq
+                liveSnapshots.remove(snapEntry); // F-262: its own entry, not a pin's with the same seq
             }
         }
     }
@@ -4991,6 +4994,49 @@ public final class Engine implements AutoCloseable {
      * the cut is skipped when the two could overlap.
      */
     private boolean cutTail() {
+        if (!lowerTail()) {
+            return false;
+        }
+        // Both slots must name the lower page_count before the file shrinks: a
+        // torn newest slot falls back to the other, which must not expect more.
+        publishSuperblock(visibleSeq);
+        publishSuperblock(visibleSeq);
+        pager.truncateFile();
+        truncPending = false;
+        return true;
+    }
+
+    /** 01 §6 in the commit path: lower page_count; the file shrinks two superblocks later. */
+    private void tailInCommit() {
+        long v = pager.freeVersion(), pc = pager.pageCount();
+        if (v == tailCheckedVersion && pc == tailCheckedCount) {
+            return; // nothing freed or reclaimable since the last look: no scan
+        }
+        tailCheckedVersion = v;
+        tailCheckedCount = pc;
+        if (pager.freeEndsAt(pc) && lowerTail()) {
+            truncPending = true;
+        }
+    }
+
+    private long tailCheckedVersion = -1, tailCheckedCount = -1;
+    private boolean truncPending;
+    /** page_count of the last two superblocks written, one per slot. */
+    private final long[] slotPageCounts = {Long.MAX_VALUE, Long.MAX_VALUE};
+
+    private void truncateIfBothSlotsAgree() {
+        if (!truncPending) {
+            return;
+        }
+        long keep = Math.max(Math.max(slotPageCounts[0], slotPageCounts[1]), pager.pageCount());
+        if (keep == pager.pageCount()) {
+            pager.truncateFile();
+            truncPending = false;
+        }
+    }
+
+    /** Lowers page_count past the reclaimable tail; no superblock, no truncation. */
+    private boolean lowerTail() {
         List<Long> tree1 = freeTree.pages();
         // Keyed by end page, so the walk costs O(extents), not O(pages) (F-167).
         Map<Long, Long> startByEnd = new HashMap<>();
@@ -5016,9 +5062,6 @@ public final class Engine implements AutoCloseable {
             }
         }
         pager.cutAt(end);
-        publishSuperblock(visibleSeq);
-        // Only now: until that superblock, the old one named pages past it.
-        pager.truncateFile();
         return true;
     }
 

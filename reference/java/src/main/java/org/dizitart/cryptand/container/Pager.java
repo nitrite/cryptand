@@ -379,6 +379,7 @@ public final class Pager {
     }
 
     public void setMinRetainedCommit(long c) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         this.minRetainedCommit = c;
     }
 
@@ -474,6 +475,7 @@ public final class Pager {
 
     /** Replaces the free list — used once, when the free tree is loaded at open. */
     public synchronized void loadFreeList(List<FreeExtent> extents) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         free.clear();
         free.addAll(extents);
     }
@@ -596,8 +598,16 @@ public final class Pager {
 
     /** Undoes {@link #takeForFreeTree}. */
     public synchronized void giveBack(FreeExtent taken, int pages) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         free.removeIf(e -> e.startPage() == taken.startPage() + pages && e.commitId() == taken.commitId());
         free.add(taken);
+    }
+
+    private volatile long freeVersion;
+
+    /** Bumped by every change that can add a reclaimable extent; lets a commit skip the tail check. */
+    public long freeVersion() {
+        return freeVersion;
     }
 
     /** Whether a reclaimable extent ends exactly at {@code page}. */
@@ -616,6 +626,7 @@ public final class Pager {
      * merged run keeps the newest {@code commit_id}, still reclaimable.
      */
     public synchronized void coalesceReclaimable() {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         List<FreeExtent> runs = new ArrayList<>();
         free.removeIf(e -> e.commitId() <= minRetainedCommit && runs.add(e));
         runs.sort(Comparator.comparingLong(FreeExtent::startPage));
@@ -643,6 +654,7 @@ public final class Pager {
      * durable.
      */
     public synchronized void cutAt(long end) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         List<FreeExtent> clipped = new ArrayList<>();
         free.removeIf(e -> {
             if (e.commitId() > minRetainedCommit || e.startPage() + e.pages() <= end) {
@@ -685,6 +697,7 @@ public final class Pager {
      * on a full device allocated past the end again and grew the file.
      */
     public synchronized void abandonExtent(long startPage, int pages) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         if (pages < 1 || startPage >= pageCount) {
             return;
         }
@@ -705,6 +718,7 @@ public final class Pager {
      * reaches that id, which is what protects a long-running reader's pages.
      */
     public synchronized void freeExtent(long startPage, int pages) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         // Past `page_count` is not the file's any more: `shrink()` lets the
         // old tree 1 go after moving the end below it.
         if (pages < 1 || startPage >= pageCount) {
@@ -737,6 +751,7 @@ public final class Pager {
      */
     // ponytail: does not coalesce with a free extent ending at the new tail; the close-time cutTail does.
     public synchronized void freeTrimmed(long startPage, int pages) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         if (pages < 1 || startPage >= pageCount) {
             return;
         }
@@ -752,6 +767,7 @@ public final class Pager {
 
     /** Called by the committer once the superblock naming this commit is durable. */
     public synchronized void publishFrees() {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         free.addAll(pendingFree);
         pendingFree.clear();
         unpublished.clear();
