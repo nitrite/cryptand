@@ -3,13 +3,14 @@
 ## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: ceff981.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 390308d.
   F-261 (tail truncation) fixed in R b4a220f, J 0364d96, D 5861f03; all must keep both slots' page_count.
   Vectors at D 29863cb: J reports all 8 pass (snapshot-pin bug F-262 fixed). R passes seed2/3/4/7-enc; seed21/22
   (and probably seed1) fail on visible_seq, seed16-enc on shrink, both now ruled in the spec.
 - NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
   superblock never overwritten nor its extents reused, check on open, `sync_window`, commit-id jump; four more
-  rules in ceff981. D has a first version (e57ac2f, a0092ca) from before ceff981; R and J have uncommitted work. P2 must be rerun after it: R commits at `os`, D at `sync`, so the runs below do not compare on space.
+  rules in ceff981. D done to ceff981 (c092a60) and J (3f3b639) report it in;
+  R part-way (fdd091a). Open in D: flush inside a batch (breaks 10 §2.3), vector rules, open check misses vector/spatial trees. P2 must be rerun after it: R commits at `os`, D at `sync`, so the runs below do not compare on space.
 - P2 4 GB, random bytes, spec 16841d6 rules: R and D write the same (GC 13.7 GB, jobs 5.48, flush 1.05): WA 2.29 by
   engine counters; R's disk counter 2.09, run alone. file/live D 1.49, R 1.54 (live counted differently: 4.124 vs 4.072).
   G1 random is now <= 2.3 (human). Compressible R: WA 0.40, file/live 1.27, but that corpus compresses 4:1; G1 wants
@@ -63,6 +64,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: a changed vector takes a new slot, never overwritten in place; commits that write vectors are always synced (09 §6). Found from D's report; all three to fix.
 - 12-22: all three sessions stopped on the usage limit about 16:15; restarted 18:20, no work lost.
 - 12-22: human: snapshots see every commit; four holes in the power-cut design closed (synced nonce raises, session publish, no double reuse, jobs across a sync).
 - 12-22: human: shrink() always starts with one sync commit (1769917). JSON P2 corpus agreed (FNV 0x8dee23ee71036b68).
