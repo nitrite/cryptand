@@ -23,6 +23,8 @@ Future<(String, Engine)> _fresh(int vlogBytes) async {
 
 void main() {
   vectorRules();
+  spatialCheck();
+  mergedSession();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -186,5 +188,93 @@ void vectorRules() {
     expect(idx.verifyMaps(), isEmpty);
     expect(idx.size, 1);
     await e.close();
+  });
+}
+
+void spatialCheck() {
+  test('01 §2.2: the open check walks a spatial index\'s tree', () async {
+    final path =
+        '${Directory.systemTemp.createTempSync('sbsp-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
+    var db = await DatabaseFile.open(path);
+    final c = await db.createCollection('c');
+    final sp = await c.createSpatialIndex('loc');
+    CDoc at(double x) => CDoc({
+          'loc': CGeometry(encodeWkb(Geometry(
+              type: GeometryType.point,
+              hasZ: false,
+              hasM: false,
+              coords: [Coord(x, x)])))
+        });
+    for (var i = 1; i <= 5; i++) {
+      await c.put(CNitriteId(i), at(i.toDouble()));
+    }
+    await db.engine.commit(durability: Durability.sync);
+    for (var i = 6; i <= 300; i++) {
+      await c.put(CNitriteId(i), at(i.toDouble()));
+    }
+    await db.engine.commit(durability: Durability.os);
+    expect(db.engine.durabilityAchieved, isNot(Durability.sync));
+    // A power cut lost the new R-tree root; everything else of U landed.
+    final root = sp.tree.root;
+    db.engine.multiproc?.sidecar?.close();
+    db.engine.onClose!();
+    final f = File(path).openSync(mode: FileMode.append);
+    f
+      ..setPositionSync(root * 4096)
+      ..writeFromSync(Uint8List(4096))
+      ..closeSync();
+    db = await DatabaseFile.open(path);
+    final c2 = db.collection('c')!;
+    expect(c2.all.length, 5, reason: 'U was kept with a lost R-tree page');
+    expect(c2.spatialIndexes.single.tree.size, 5);
+    expect(db.engine.verifyStructure(claims: db.indexClaims()).findings
+        .where((f) => f.kind != FindingClass.warning), isEmpty);
+    await db.engine.close();
+  });
+}
+
+void mergedSession() {
+  test('14 §4.1: the session publish and the nonce raise are one write',
+      () async {
+    final path =
+        '${Directory.systemTemp.createTempSync('sbnonce-').path}/db.cryptand';
+    final cred = Uint8List.fromList(List.filled(32, 7));
+    var db = await DatabaseFile.create(path,
+        credential: cred, kdf: Keyslot.kdfRaw);
+    await db.engine.put(16, CNitriteId(1), Uint8List(10));
+    await db.engine.commit(durability: Durability.sync);
+    final ps = db.engine.store.pageSize;
+    await db.engine.close();
+    final before = File(path).readAsBytesSync();
+    final bd0 = ByteData.sublistView(before);
+    final (a0, b0) = _slots(path, ps);
+    db = await DatabaseFile.open(path, key: cred);
+    final after = File(path).readAsBytesSync();
+    final bd = ByteData.sublistView(after);
+    bool same(int slot) {
+      for (var i = slot * ps; i < slot * ps + 4096; i++) {
+        if (before[i] != after[i]) return false;
+      }
+      return true;
+    }
+    final changed = [0, 1].where((x) => !same(x)).toList();
+    expect(changed.length, 1, reason: 'one superblock write at open');
+    final o = changed.single * ps;
+    expect(after.sublist(2 * ps), before.sublist(2 * ps),
+        reason: 'a page was written at open');
+    expect(bd.getUint64(o + 16, Endian.little),
+        (a0 > b0 ? a0 : b0) + (1 << 32));
+    final n0 = [0, ps].map((x) => bd0.getUint64(x + 288, Endian.little));
+    expect(bd.getUint64(o + 288, Endian.little),
+        n0.reduce((x, y) => x > y ? x : y) + (1 << 20));
+    expect(db.engine.needJump, isFalse);
+    await db.engine.put(16, CNitriteId(2), Uint8List(10));
+    await db.engine.commit(durability: Durability.os);
+    await db.engine.close();
+    db = await DatabaseFile.open(path, key: cred);
+    expect(db.engine.get(16, CNitriteId(2)), isNotNull);
+    await db.engine.close();
   });
 }

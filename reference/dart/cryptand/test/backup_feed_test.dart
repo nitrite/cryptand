@@ -246,6 +246,8 @@ void main() {
         ..compactionStepBytes = 4096;
       for (var i = 0; i < 2000; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
+        // F-264: the cap flushes at a commit, never inside a batch.
+        if (i % 100 == 99) await e.commit();
       }
       var steps = 0;
       while (!(await e.compactStep()).done && steps < 1000) {

@@ -28,7 +28,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'bytes.dart';
-import 'catalog.dart' show IndexType;
+import 'catalog.dart' show IndexType, TreeKind;
 import 'cke.dart';
 import 'crc32c.dart';
 import 'container.dart';
@@ -925,7 +925,11 @@ abstract final class DatabaseFile {
           ..slotCeiling = ceiling
           ..writtenAtSync = bytesWrittenTo(raf);
         e.store.syncedCommit = s.commitId;
-        if (fellBack) e.jumpPublish(); // 10 §2 F: after a fall-back
+        if (e.nonces != null) {
+          _sessionSuperblock(raf, e);
+        } else if (fellBack) {
+          e.jumpPublish(); // 10 §2 F: after a fall-back
+        }
       }
       if (mp != null) {
         db.engine
@@ -955,7 +959,8 @@ abstract final class DatabaseFile {
   static bool _unsyncedHolds(RandomAccessFile raf, String path, List<int>? key,
       Superblock u, Superblock? s) {
     try {
-      final ue = _openOn(raf, path, key, readOnly: true, pinned: u).engine;
+      final udb = _openOn(raf, path, key, readOnly: true, pinned: u);
+      final ue = udb.engine;
       final se = s == null
           ? null
           : _openOn(raf, path, key, readOnly: true, pinned: s).engine;
@@ -974,6 +979,31 @@ abstract final class DatabaseFile {
         ue.changeFeed.tree,
         ...ue.outerTrees.values,
       ];
+      // Copy-on-write trees rooted in catalog descriptors, and the head page
+      // of a new vector region (09 §6: its other bytes are synced).
+      final rtrees = <(int, int)>[];
+      for (final (_, d) in udb.catalog.all) {
+        final root = d.root ?? 0;
+        if (d.kind == TreeKind.rtree && root != 0) {
+          rtrees.add((root, d.rootNonce));
+        } else if (d.kind == TreeKind.vectorGraph) {
+          trees.add(CowTree(ue.store,
+              treeId: d.treeId, root: root, rootNonce: d.rootNonce));
+          final r = (d.param('vector_region') as CInt?)?.magnitude.lo ?? 0;
+          if (r != 0 && isNew(r) && !pageOk(r)) return false;
+        }
+      }
+      while (rtrees.isNotEmpty) {
+        final (p, nonce) = rtrees.removeLast();
+        if (!isNew(p)) continue;
+        if (!pageOk(p)) return false;
+        final n = RTreeNode.decode(ue.store.readBound(p, nonce));
+        if (!n.isLeaf) {
+          for (final c in n.entries) {
+            rtrees.add((c.childPage, c.childNonce));
+          }
+        }
+      }
       for (final t in trees) {
         for (final p in t.pagesWhere(isNew)) {
           if (!pageOk(p)) return false;
@@ -1006,6 +1036,11 @@ abstract final class DatabaseFile {
         final c = ue.segment(ref).cursor()..seekFirst();
         while (c.isValid) {
           final rec = c.record();
+          // A new blob matches its pointer's crc32c (readBlob checks it).
+          if (rec.valueKind == ValueKind.blob &&
+              isNew(ByteData.sublistView(rec.value).getUint64(0, Endian.little))) {
+            ue.readBlob(rec.value);
+          }
           if (rec.valueKind == ValueKind.vlog) {
             final ptr = VlogPointer.decode(rec.value);
             final f = from[ptr.segmentId];
@@ -1200,6 +1235,7 @@ abstract final class DatabaseFile {
       _keyslots[e] = Uint8List.fromList(sb.keyslots);
 
       if (ring != null) {
+        var atOpen = true; // the first call is rule 1's, at construction
         // §4.1 rule 1: "on open, before allocating anything, a writer MUST
         // durably publish a superblock whose `next_nonce` is
         // `persisted_next_nonce + 2^20`." Rule 1 is what makes the watermark
@@ -1214,9 +1250,15 @@ abstract final class DatabaseFile {
             ring,
             readOnly
                 ? NonceAllocator.readOnly(sb.nextNonce)
-                : NonceAllocator.open(sb.nextNonce,
-                    (floor) =>
-                        _publishNonceFloor(raf, e.superblock!, ring, floor)));
+                : NonceAllocator.open(_persistedNonce(raf), (floor) {
+                    // §4.1 rule 1 is the session publish, one write for
+                    // both: [_open] writes it ([_sessionSuperblock]).
+                    if (atOpen) {
+                      atOpen = false;
+                      return;
+                    }
+                    _publishNonceFloor(raf, e.superblock!, ring, floor);
+                  }));
       }
 
       // §6: the free tree, read back so this session reuses space rather than
@@ -1353,6 +1395,49 @@ abstract final class DatabaseFile {
   /// Both slots, because the floor is the one field a crash must never see go
   /// backwards, and a slot that still holds the old value is a slot §2.1 step
   /// 3 could pick.
+  /// 14 §4.1: the persisted `next_nonce` is the greatest of either valid slot.
+  static int _persistedNonce(RandomAccessFile raf) {
+    final (_, a, b) = _readSlots(raf);
+    return math.max(a?.nextNonce ?? 0, b?.nextNonce ?? 0);
+  }
+
+  /// 01 §2.2 + 14 §4.1 rule 1 on an encrypted writer's open: one synced
+  /// superblock, the one opened with commit_id jumped past 2^32 and the raised
+  /// `next_nonce`, to the slot not holding S, before any nonce is allocated.
+  static void _sessionSuperblock(RandomAccessFile raf, Engine e) {
+    final n = e.nonces!;
+    if (n.next != _persistedNonce(raf)) {
+      throw StateError('a nonce was allocated before the rule-1 floor');
+    }
+    final sb = e.superblock!;
+    final id = math.max(e.slotCeiling, sb.commitId) + (1 << 32);
+    final image = sb.encode();
+    ByteData.view(image.buffer, image.offsetInBytes, image.length)
+      ..setUint64(Sb.commitId, id, Endian.little)
+      ..setUint64(Sb.nextNonce, n.publishedWatermark, Endian.little)
+      ..setUint8(Sb.durabilityAchieved, Durability.sync.code);
+    sealSuperblock(image, e.keys);
+    final slot = 1 - e.syncedSlot;
+    final k = writeKind;
+    writeKind = 'superblock';
+    try {
+      fileWrite(raf, slot * sb.pageSize, image);
+    } finally {
+      writeKind = k;
+    }
+    fileSync(raf);
+    e
+      ..superblock = Superblock.tryDecode(image)
+      ..commitId = id
+      ..needJump = false
+      ..syncedSlot = slot
+      ..slotCeiling = id
+      ..writtenAtSync = bytesWrittenTo(raf);
+    e.store
+      ..commitId = id
+      ..syncedCommit = id;
+  }
+
   static void _publishNonceFloor(
       RandomAccessFile f, Superblock sb, KeyRing? ring, int floor) {
     final image = sb.encode();
