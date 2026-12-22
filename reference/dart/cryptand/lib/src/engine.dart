@@ -286,7 +286,11 @@ final class Engine {
         root: checkpointRoot, rootNonce: rootNonces[5]);
     changeFeed =
         ChangeFeed(this.store, root: changefeedRoot, rootNonce: rootNonces[6]);
-    vlog.freeExtent = this.store.freeExtent;
+    // 04 §6.8: an empty segment freed directly is carried by a synced
+    // superblock, so its extent is reusable at once (barriers only, no step D).
+    vlog.freeExtent = (start, pages) => this.store
+      ..freeExtent(start, pages)
+      ..syncNext = true;
     _refreshRetention();
   }
 

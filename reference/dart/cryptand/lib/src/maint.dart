@@ -549,7 +549,9 @@ extension _Maintain on Engine {
   void _freeVlog(VlogSegment s) {
     vlog.segments.remove(s.id);
     if (_liveSnapshots.isNotEmpty) vlog.retired[s.id] = (s, commitId + 1);
-    store.freeExtent(s.startPage, s.pageCount);
+    store
+      ..freeExtent(s.startPage, s.pageCount)
+      ..syncNext = true; // 04 §6.8: the superblock carrying the free is synced
   }
 
   // --- 10 §6.2 ------------------------------------------------------------

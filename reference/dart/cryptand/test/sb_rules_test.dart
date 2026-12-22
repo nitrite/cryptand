@@ -33,6 +33,7 @@ void main() {
   cleanCloseTail();
   superblockConstants();
   syncWindowTiming();
+  collectionFreeSynced();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -533,6 +534,52 @@ void syncWindowTiming() {
     expect(e.store.syncedCommit, e.commitId);
     expect(e.maintDurability, Durability.os,
         reason: 'the asked mode, not the window-upgraded one');
+    await e.close();
+  });
+}
+
+void collectionFreeSynced() {
+  test('04 §6.8: the superblock carrying a collection free is synced, under os',
+      () async {
+    final (_, e) = await _fresh(64 << 10);
+    final pub = e.publisher!;
+    final log = <(Durability, int, Set<int>)>[];
+    e.publisher = (d) {
+      pub(d);
+      log.add((
+        e.durabilityAchieved,
+        e.vlog.segments.length,
+        {for (final v in e.vlog.segments.values) v.startPage}
+      ));
+    };
+    for (var round = 0; round < 6; round++) {
+      for (var i = 0; i < 30; i++) {
+        await e.put(16, CNitriteId(i), Uint8List(5000)..[0] = round);
+        await e.commit(durability: Durability.os);
+      }
+    }
+    await e.collect(); // maintenance commits in the asked mode, os
+    for (var i = 0; i < 30; i++) {
+      await e.put(16, CNitriteId(100 + i), Uint8List(5000));
+      await e.commit(durability: Durability.os);
+    }
+    var frees = 0, osAfter = 0, reused = false;
+    final freed = <int>{};
+    for (var i = 1; i < log.length; i++) {
+      final gone = log[i - 1].$3.difference(log[i].$3);
+      if (gone.isNotEmpty && log[i].$2 < log[i - 1].$2) {
+        frees++;
+        expect(log[i].$1, Durability.sync, reason: 'commit $i carries a free');
+        freed.addAll(gone);
+        if (i + 1 < log.length && log[i + 1].$1 == Durability.os) osAfter++;
+      }
+      if (log[i].$3.difference(log[i - 1].$3).any(freed.contains)) {
+        reused = true;
+      }
+    }
+    expect(frees, greaterThan(0), reason: 'no collection ran');
+    expect(osAfter, greaterThan(0), reason: 'commits after a free stay os');
+    expect(reused, isTrue, reason: 'a freed extent was reused');
     await e.close();
   });
 }
