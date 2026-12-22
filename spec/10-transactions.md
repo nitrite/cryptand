@@ -31,7 +31,10 @@ snapshot needs no locks, no copying and no coordination with writers.
 There are two values of `visible_seq` (CFF 2.0). **In the writer's process** it
 advances at step G of every commit, in every durability mode, to the last seq
 the commit covers: a snapshot taken after a commit returns sees that commit,
-memtable included, and `min_retained_seq` floors at it. **In the superblock** it
+memtable included, and `min_retained_seq` floors at it. It advances the same way
+at every step-D flush, including one outside a commit such as the forced flush
+of `compact()` (§6.2). A flush covers complete batches only (§2.3), so neither
+advance can expose part of a batch. **In the superblock** it
 is the greatest seq such that every record at or below it can be reached from
 that superblock's roots, i.e. the last step-D flush it carries; under `none` and
 `os` it can lag behind. A reader in another process takes the superblock's. The
