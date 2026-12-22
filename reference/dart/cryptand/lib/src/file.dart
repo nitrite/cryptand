@@ -638,11 +638,11 @@ abstract final class DatabaseFile {
       throw const UnsupportedFeatureException(
           'rotateMasterKey() does not re-seal vector regions');
     }
-    // A quiet, durable state: memtable flushed, value-log segments sealed;
-    // close()'s own steps, so the live pages can be read before the handle goes.
+    // 13 §5: one ordinary sync commit, then close()'s own steps (10 §10: no
+    // maintain() after the seal), so the live pages can be read before the
+    // handle goes.
     e.commitSync();
-    e.vlog.sealOpen();
-    e.commitSync();
+    e.closeSteps();
     // F-143: as Rust, only live pages must open under the old key. A dead
     // page may be sealed under a master key since replaced by
     // decrypt-then-encrypt; it is re-sealed only if it opens.

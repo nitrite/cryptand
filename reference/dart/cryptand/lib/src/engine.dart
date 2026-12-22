@@ -1583,6 +1583,36 @@ final class Engine {
 
   void _emit(StoreEvent e) => events.add(e);
 
+  /// 10 §10 steps 1–4, without releasing the handle: what [close] does
+  /// before it lets go, and what 13 §5 rotation runs after its sync commit.
+  void closeSteps({bool flushMemtable = true}) {
+    // F-150: a job in flight is finished, not dropped. Each session's
+    // bounded steps restarted the same last-level merge and none ever
+    // finished it, so superseded versions were never dropped and their
+    // value-log space never came back (460 MB for 1 MB live).
+    final pending = _job;
+    if (flushMemtable && pending != null) {
+      while (!stepCompaction(pending)) {}
+      finishCompaction(pending);
+      _job = null;
+    }
+    // 10 §10 step 1: running jobs are abandoned; their placed outputs are
+    // debris no root names (§4).
+    _running.clear();
+    _credit = 0;
+    // 10 §10: seal (sealed_seq = next_seq), then one step-D flush outside
+    // maintain(), no credit; one last commit puts both into tree 7.
+    vlog.sealOpen();
+    if (flushMemtable) _flushS();
+    if (flushMemtable && publisher != null) {
+      // 10 §10 step 4 (bd033b0): the final superblock, synced; if the
+      // other slot names more pages, one more synced superblock to it,
+      // and the file is cut to page_count. No batch, step D or credit.
+      _shrinkCommit();
+      releaseTail?.call();
+    }
+  }
+
   /// §10. Close is not a special case: "the file is valid at every commit, and
   /// reopening after a kill takes the same path as after a clean close".
   void _closeS({bool flushMemtable = true}) {
@@ -1590,31 +1620,7 @@ final class Engine {
     _inlineOnly = true;
     _emit(const StoreEvent(StoreEventKind.closing));
     try {
-      // F-150: a job in flight is finished, not dropped. Each session's
-      // bounded steps restarted the same last-level merge and none ever
-      // finished it, so superseded versions were never dropped and their
-      // value-log space never came back (460 MB for 1 MB live).
-      final pending = _job;
-      if (flushMemtable && pending != null) {
-        while (!stepCompaction(pending)) {}
-        finishCompaction(pending);
-        _job = null;
-      }
-      // 10 §10 step 1: running jobs are abandoned; their placed outputs are
-      // debris no root names (§4).
-      _running.clear();
-      _credit = 0;
-      // 10 §10: seal (sealed_seq = next_seq), then one step-D flush outside
-      // maintain(), no credit; one last commit puts both into tree 7.
-      vlog.sealOpen();
-      if (flushMemtable) _flushS();
-      if (flushMemtable && publisher != null) {
-        // 10 §10 step 4 (bd033b0): the final superblock, synced; if the
-        // other slot names more pages, one more synced superblock to it,
-        // and the file is cut to page_count. No batch, step D or credit.
-        _shrinkCommit();
-        releaseTail?.call();
-      }
+      closeSteps(flushMemtable: flushMemtable);
     } finally {
       // The handle, and with it the writer lock, goes even when the last
       // commit fails, as Rust's drop releases it.
