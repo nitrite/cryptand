@@ -72,6 +72,46 @@ impl PageCrypto {
     }
 }
 
+/// The free extents, `(commit_id, start_page) -> pages`, with a second index
+/// by end page so 01 §6's tail check on every commit is one lookup, not a
+/// walk of the list.
+#[derive(Default)]
+struct FreeMap {
+    map: BTreeMap<(u64, u64), u32>,
+    by_end: std::collections::BTreeSet<(u64, u64, u64)>,
+}
+
+impl FreeMap {
+    fn insert(&mut self, k: (u64, u64), n: u32) -> Option<u32> {
+        let old = self.remove(&k);
+        self.map.insert(k, n);
+        self.by_end.insert((k.1 + n as u64, k.0, k.1));
+        old
+    }
+    fn remove(&mut self, k: &(u64, u64)) -> Option<u32> {
+        let n = self.map.remove(k)?;
+        self.by_end.remove(&(k.1 + n as u64, k.0, k.1));
+        Some(n)
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.by_end.clear();
+    }
+    fn range<R: std::ops::RangeBounds<(u64, u64)>>(&self, r: R) -> std::collections::btree_map::Range<'_, (u64, u64), u32> {
+        self.map.range(r)
+    }
+    fn values(&self) -> std::collections::btree_map::Values<'_, (u64, u64), u32> {
+        self.map.values()
+    }
+    fn iter(&self) -> std::collections::btree_map::Iter<'_, (u64, u64), u32> {
+        self.map.iter()
+    }
+    /// Extents ending exactly at `end`, as `(commit_id, start_page)`.
+    fn ending_at(&self, end: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.by_end.range((end, 0, 0)..=(end, u64::MAX, u64::MAX)).map(|&(_, c, s)| (c, s))
+    }
+}
+
 /// `written_by_kind` indexes: tree pages (copy-on-write) and anything
 /// untagged, user value-log appends, collection moves, flushes, compaction
 /// outputs, superblocks.
@@ -94,7 +134,7 @@ pub struct Pager {
     memory: Vec<u8>,
     pub page_size: usize,
     pub page_count: u64,
-    free: BTreeMap<(u64, u64), u32>,
+    free: FreeMap,
     pub min_retained_commit: u64,
     pub page_reads: u64,
     /// Reads issued by `read_at`, each one syscall (F-237's control).
@@ -224,7 +264,7 @@ impl Pager {
             memory: Vec::new(),
             page_size,
             page_count: 0,
-            free: BTreeMap::new(),
+            free: FreeMap::default(),
             min_retained_commit: 0,
             page_reads: 0,
             read_calls: 0,
@@ -465,11 +505,8 @@ impl Pager {
         let mut moved = false;
         loop {
             let end = self.page_count;
-            let tail = self
-                .free
-                .range(..=(self.min_retained_commit, u64::MAX))
-                .find(|(k, n)| k.1 + **n as u64 == end)
-                .map(|(k, _)| k.1);
+            let min = self.min_retained_commit;
+            let tail = self.free.ending_at(end).find(|&(c, _)| c <= min).map(|(_, s)| s);
             match tail {
                 Some(start) => {
                     self.cut_at(start);

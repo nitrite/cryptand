@@ -375,3 +375,124 @@ fn a_pending_publish_lost_in_a_crash_reopens_to_the_state_before_the_job() {
         assert_eq!(e.get(T, &Value::NitriteId(5)).unwrap().as_deref(), Some(&b"v5"[..]));
     }
 }
+
+/// 01 §6 tail truncation (F-261): a file whose newest value-log segment,
+/// at the end of the file, is fully dead and collected. The next commits
+/// make its extent reclaimable and cut it. Returns the engine and
+/// `page_count` before the cut.
+fn tail_setup(path: &Path, encrypted: bool) -> (Engine, u64) {
+    let mut e = create(path, encrypted);
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut val = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    };
+    for i in 0..50i64 {
+        e.put(T, &Value::NitriteId(i), &val(4000)).unwrap();
+    }
+    e.commit(Durability::Sync).unwrap();
+    e.collect().unwrap(); // seals the base segment: nothing in it is dead
+    for i in 1000..1400i64 {
+        e.put(T, &Value::NitriteId(i), &val(20_000)).unwrap();
+    }
+    e.commit(Durability::Sync).unwrap();
+    for i in 1000..1400i64 {
+        e.remove(T, &Value::NitriteId(i)).unwrap();
+    }
+    e.commit(Durability::Os).unwrap();
+    e.collect().unwrap();
+    let high = e.pager.page_count;
+    (e, high)
+}
+
+/// After `tail_setup`: commits that cut the tail, then more writes. With
+/// `sync_cut` the cut rides a `Sync` commit (the file shortens) and so does
+/// every later one; otherwise every commit is `os` (the file keeps its length).
+fn tail_post(e: &mut Engine, sync_cut: bool) -> cryptand::error::Result<()> {
+    let d = if sync_cut { Durability::Sync } else { Durability::Os };
+    e.commit(d)?;
+    for i in 3000..3040i64 {
+        e.put(T, &Value::NitriteId(i), &vec![5u8; 9000])?;
+        if i % 10 == 9 {
+            e.commit(d)?;
+        }
+    }
+    Ok(())
+}
+
+/// Several `none`/`os` commits make the tail reclaimable before the commit
+/// that cuts it.
+fn tail_prefix(e: &mut Engine) {
+    e.commit(Durability::None).unwrap();
+    e.commit(Durability::Os).unwrap();
+}
+
+/// 10 §7: `os` survives a process crash, `sync` power loss. `sync_cut` sweeps
+/// a power cut (un-synced writes undone, some replayed torn, superblock
+/// slots included) over the `Sync` commits; otherwise the process dies at
+/// each write of the `os` commits and every write before it stays.
+fn tail_sweep(encrypted: bool, sync_cut: bool) {
+    let t = TempDb::new("tail-cut");
+    let (mut e, high) = tail_setup(&t.path, encrypted);
+    let ps = e.pager.page_size as u64;
+    tail_prefix(&mut e);
+    e.commit(if sync_cut { Durability::Sync } else { Durability::Os }).unwrap();
+    let len = std::fs::metadata(&t.path).unwrap().len();
+    assert!(e.pager.page_count < high, "enc={encrypted} sync_cut={sync_cut}: no tail was cut");
+    if sync_cut {
+        assert_eq!(len, e.pager.page_count * ps, "a durable cut shortens the file");
+    } else {
+        assert!(len >= high * ps, "a cut no durable superblock names must not shorten the file");
+    }
+    drop(e);
+    let t = TempDb::new("tail-dry");
+    let (mut e, _) = tail_setup(&t.path, encrypted);
+    tail_prefix(&mut e);
+    fault::arm(&t.path, Plan::default());
+    tail_post(&mut e, sync_cut).unwrap();
+    let (writes, _) = fault::counts(&t.path);
+    fault::disarm(&t.path);
+    drop(e);
+    let mut rng = 0x5EED_u64 + sync_cut as u64 * 7 + encrypted as u64;
+    for k in (0..writes).step_by((writes / 40).max(1) as usize) {
+        let t = TempDb::new("tail-crash");
+        let (mut e, _) = tail_setup(&t.path, encrypted);
+        tail_prefix(&mut e);
+        fault::arm(&t.path, Plan { crash_at_write: Some(k), ..Plan::default() });
+        let _ = catch_unwind(AssertUnwindSafe(|| tail_post(&mut e, sync_cut)));
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(e)));
+        if sync_cut {
+            fault::crash(&t.path, splitmix(&mut rng)).unwrap();
+        }
+        fault::disarm(&t.path);
+        let ctx = format!("enc={encrypted} sync_cut={sync_cut} crash at write {k}/{writes}");
+        let mut e = Engine::open(&t.path, encrypted.then_some(&KEY[..])).unwrap_or_else(|err| panic!("{ctx}: open: {err}"));
+        let bad = |e: &mut Engine| e.verify().unwrap().findings.into_iter().filter(|f| f.class != Class::Warning).collect::<Vec<_>>();
+        assert!(bad(&mut e).is_empty(), "{ctx}: {:?}", bad(&mut e));
+        for i in 0..50i64 {
+            assert_eq!(e.get(T, &Value::NitriteId(i)).unwrap().map(|v| v.len()), Some(4000), "{ctx}");
+        }
+        for i in 5000..5100i64 {
+            e.put(T, &Value::NitriteId(i), &vec![3u8; 9000]).unwrap();
+        }
+        e.commit(Durability::Sync).unwrap();
+        assert!(bad(&mut e).is_empty(), "{ctx} after writing: {:?}", bad(&mut e));
+    }
+}
+#[test]
+fn a_tail_cut_by_os_commits_survives_a_process_crash_at_any_write() {
+    tail_sweep(false, false);
+    tail_sweep(true, false);
+}
+
+#[test]
+fn a_durable_tail_cut_survives_power_loss_at_any_write() {
+    tail_sweep(false, true);
+    tail_sweep(true, true);
+}

@@ -3596,8 +3596,11 @@ impl Engine {
         self.committing = false;
         let id = r?;
         // 01 §6: the tail cut in commit_inner is named by the superblock just
-        // written, so the file may now follow it (SHOULD).
-        if std::mem::take(&mut self.tail_cut) {
+        // written; the file follows it (SHOULD) only once that superblock is
+        // durable. Until then the older slot, which a torn write falls back
+        // to, may still name pages past the cut, so they stay in the file.
+        if self.tail_cut && matches!(self.durability_achieved, Durability::Sync | Durability::Full) {
+            self.tail_cut = false;
             self.pager.truncate_to_page_count()?;
         }
         // 10 §6.1–§6.2: after step G the batch earns credit and the committer
