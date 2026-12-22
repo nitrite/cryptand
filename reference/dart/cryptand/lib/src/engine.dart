@@ -689,6 +689,30 @@ final class Engine {
   /// Waits that finished a running collection job (its victim the only one).
   int spaceWaitsOnRunningJob = 0;
 
+  /// 04 §6.7 / 13 §6, bytes: `used` (pages − free extents in tree 1, pinned
+  /// free extents and unpublished outputs as in the spec), `space_bound`, the
+  /// collection trigger's level (where backpressure starts), and
+  /// pct × max(L, space_floor).
+  (int used, int bound, int trigger, int base) get spaceState {
+    var raw = 0;
+    for (final x in vlog.segments.values) {
+      raw += x.liveRaw;
+    }
+    final l = raw + liveKeyBytes;
+    final floor = 4 * vlog.segmentBytes + 4 * _segTarget;
+    final m = l > floor ? l : floor;
+    final held = store.held.values.fold(0, (a, h) => a + h.$2);
+    final used = (store.pageCount - store.freedPages - held) * pageSize;
+    final base = spaceBudgetPct * m ~/ 100;
+    return (used, base + 3 * vlog.segmentBytes,
+        (spaceBudgetPct - 10) * m ~/ 100, base);
+  }
+
+  /// 16841d6: free extents a live snapshot keeps from reuse (retired
+  /// value-log segments), not in `used`.
+  int get pinnedFreeBytes =>
+      vlog.retired.values.fold(0, (a, r) => a + r.$1.pageCount * pageSize);
+
   /// Tests: start a collection job in the maintenance loop on the best
   /// eligible victim and leave it running after one tiny step.
   bool startCollection() {
@@ -1527,6 +1551,8 @@ final class Engine {
           Bound('runs_at_L$l', groupsAt(l).length, levels.overlapBound,
               levels.overlapBound * 2),
         Bound('memtable_bytes', _memBytes, _memBudget, 2 * _memBudget),
+        // 04 §6.7, 13 §6: backpressure rises from the trigger's level.
+        Bound('space_used', spaceState.$1, spaceState.$3, spaceState.$2),
         Bound('vlog_space_amplification', vlog.spaceAmplification,
             spaceBudgetPct / 100, 2 * spaceBudgetPct / 100),
         Bound('locality_debt', (_boundsDebt ??= vlog.localityDebt) * 100,

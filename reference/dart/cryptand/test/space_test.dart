@@ -307,7 +307,7 @@ void main() {
       expect(e.get(16, CNitriteId(i)),
           Uint8List(5000)..fillRange(0, 5000, i < 20 && i.isEven ? 2 : 1));
     }
-    expect(e.verifyStructure().findings, isEmpty);
+    expect(e.verifyStructure().isSound, isTrue); // 11.11 may warn
     await e.close();
   });
 
@@ -665,5 +665,28 @@ void main() {
           reason: 'key $k');
     }
     expect(e.verifyStructure().isSound, isTrue);
+  });
+
+  test(
+      '04 §11 invariant 11: used over space_bound is a warning, not corruption',
+      () async {
+    final e = Engine(valueCodec: 0, pageSize: 4096)
+      ..setProfile(Profile.mobile)
+      ..maintPace = 0
+      ..segmentTargetBytes = 64 << 10;
+    e.vlog.segmentBytes = 128 << 10; // space_floor 768 KiB
+    // Inline overwrites with maintenance starved: LSM garbage no collection
+    // victim can reclaim.
+    for (var r = 0; r < 20; r++) {
+      for (var i = 0; i < 20000; i++) {
+        await e.put(16, CNitriteId(i), Uint8List(40)..fillRange(0, 40, r));
+      }
+      await e.commit();
+    }
+    final m = e.metrics().toMap();
+    expect(m['space_used'] as int, greaterThan(m['space_bound'] as int));
+    final r = e.verifyStructure();
+    expect(r.isSound, isTrue);
+    expect(r.of(FindingClass.warning).map((f) => f.invariant), ['11.11']);
   });
 }

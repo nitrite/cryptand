@@ -624,19 +624,10 @@ extension _Maintain on Engine {
         if (j is _GJob) j.victim.id
     };
     while (true) {
-      var raw = 0;
-      for (final x in vlog.segments.values) {
-        raw += x.liveRaw;
-      }
-      final l = raw + liveKeyBytes;
-      final floor = 4 * vlog.segmentBytes + 4 * _segTarget;
-      // used = pages − free extents in tree 1, unpublished outputs included.
-      final held = store.held.values.fold(0, (a, h) => a + h.$2);
-      final used = (store.pageCount - store.freedPages - held) * pageSize;
-      final over = used - spaceBudgetPct * (l > floor ? l : floor) / 100;
+      final (used, bound, _, base) = spaceState;
+      final over = used - base;
       if (over / vlog.segmentBytes > spacePeak) spacePeak = over / vlog.segmentBytes;
-      // 04 §6.7 (ab1db49): space_bound adds three value-log segments.
-      if (over <= 3 * vlog.segmentBytes) return;
+      if (used <= bound) return;
       var v = _pickVictim(eligibleOnly: true, exclude: busy);
       _GJob? j;
       if (v == null) {

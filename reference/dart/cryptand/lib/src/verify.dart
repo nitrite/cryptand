@@ -162,6 +162,13 @@ extension EngineVerify on Engine {
 
     _checkDisjointness(f, byLevel);
     _checkPageAccounting(f, claims);
+    // 04 §11 invariant 11 (16841d6): the file cannot say whether no eligible
+    // victim existed or the last commit alone carried it over: a warning.
+    final (used, bound, _, _) = spaceState;
+    if (used > bound) {
+      f.add(Finding('11.11', 'used $used B > space_bound $bound B',
+          kind: FindingClass.warning));
+    }
     return VerifyReport(f, segs, entries);
   }
 
