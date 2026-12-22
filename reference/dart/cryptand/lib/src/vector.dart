@@ -517,6 +517,13 @@ final class VectorIndex {
       _map(slot, v.id);
       if (slot >= _nextSlot) _nextSlot = slot + 1;
     }
+    // F-269 (09 §6): an unmapped slot still in the graph may be mapped by
+    // the other superblock slot; never hand it out again. Slots are taken in
+    // order and each gets an adjacency record, so probe past the mapped ones.
+    while (_nextSlot < region.slotCount &&
+        adjacency.get(_adjKey(_nextSlot)) != null) {
+      _nextSlot++;
+    }
   }
 
   final Database db;

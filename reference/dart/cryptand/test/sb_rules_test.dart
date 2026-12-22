@@ -28,6 +28,7 @@ void main() {
   mergedSession();
   vectorGraphCheck();
   syncedPageCountRules();
+  reopenSlotCheck();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -405,6 +406,47 @@ void syncedPageCountRules() {
     final ps = db.engine.store.pageSize;
     await shrinkSync(db);
     _slotsFit(path, ps);
+    await db.engine.close();
+  });
+}
+
+void reopenSlotCheck() {
+  test('F-269: after a reopen a slot still in the graph is not reused',
+      () async {
+    final path =
+        '${Directory.systemTemp.createTempSync('sbslot-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
+    var db = await DatabaseFile.open(path);
+    var c = await db.createCollection('c');
+    await c.createVectorIndex('emb', dim: 2, initialSlots: 64);
+    for (var i = 1; i <= 3; i++) {
+      await c.put(CNitriteId(i), CDoc({'emb': CVector.f32([i.toDouble(), 0])}));
+    }
+    await db.engine.commit(durability: Durability.sync); // S maps slot 3
+    await c.remove(CNitriteId(3)); // the highest slot, unmapped
+    await db.engine.flush();
+    await db.engine.commit(durability: Durability.os);
+    db.engine.multiproc?.sidecar?.close();
+    db.engine.onClose!();
+    db = await DatabaseFile.open(path);
+    c = db.collection('c')!;
+    expect(c.get(CNitriteId(3)), isNull, reason: 'U taken');
+    await c.put(CNitriteId(4), CDoc({'emb': CVector.f32([9, 9])}));
+    // Power cut before the commit: the newest slot is torn.
+    db.engine.multiproc?.sidecar?.close();
+    db.engine.onClose!();
+    final (a, b) = _slots(path, 4096);
+    final f = File(path).openSync(mode: FileMode.append);
+    f
+      ..setPositionSync((a > b ? 0 : 1) * 4096)
+      ..writeFromSync(Uint8List(4096))
+      ..closeSync();
+    db = await DatabaseFile.open(path);
+    c = db.collection('c')!;
+    expect(c.get(CNitriteId(3)), isNotNull, reason: 'fell back to S');
+    expect(c.vectorIndexes.single.region.readVector(3), [3.0, 0.0],
+        reason: 'slot 3 was overwritten');
     await db.engine.close();
   });
 }
