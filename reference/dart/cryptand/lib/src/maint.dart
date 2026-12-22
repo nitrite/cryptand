@@ -80,14 +80,15 @@ final class _CJob implements _Job {
     }
     return false;
   }
+
   @override
   bool done = false;
 
   @override
   Set<int> get levels => {for (final r in inputs) r.level, target};
 
-  SegmentBuilder _open() => out ??= e._builderId(
-      level: target, group: group, id: _id());
+  SegmentBuilder _open() =>
+      out ??= e._builderId(level: target, group: group, id: _id());
 
   int _id() {
     if (_nextId >= ids.length) {
@@ -131,9 +132,9 @@ final class _CJob implements _Job {
       final rec = pick.record();
       final ik = rec.internalKey;
       final user = Uint8List.sublistView(ik, 0, ik.length - 9);
-      final newest =
-          lastUser == null || compareKeys(lastUser!, user) != 0;
-      final bytes = _entryBytes(ik, rec.valueKind, rec.value.length, rec.expiryMs);
+      final newest = lastUser == null || compareKeys(lastUser!, user) != 0;
+      final bytes =
+          _entryBytes(ik, rec.valueKind, rec.value.length, rec.expiryMs);
       n += bytes; // read
       var write = true;
       if (newest) {
@@ -141,7 +142,8 @@ final class _CJob implements _Job {
         newestSeq = rec.seq;
         final b = out;
         if (b != null &&
-            (b.leavesEmitted * e.pageSize >= e._segTarget || b.treeSpanFull(ik))) {
+            (b.leavesEmitted * e.pageSize >= e._segTarget ||
+                b.treeSpanFull(ik))) {
           _rotate();
         }
       }
@@ -150,15 +152,16 @@ final class _CJob implements _Job {
       final expired = !isRd && Engine._isExpired(rec, floor);
       if (!newest && !isRd && prevSeq <= retained) {
         write = false; // conditions 1 + 2, for any newer version
-      } else if (levelled && rec.seq <= retained &&
+      } else if (levelled &&
+          rec.seq <= retained &&
           (rec.op == Op.delete || isRd || expired)) {
         write = false; // tombstone / expiry rule
         if (expired && e._winnerAt(user, null, expiry: false)?.seq == rec.seq) {
           // 04 §6.7: an expired current entry is subtracted when dropped. A
           // version a newer write or a range delete already retired moved
           // the counters then (F-255: counted twice, a live segment freed).
-          e.liveKeyBytes -= _Maintain._keyShare(rec.op, rec.valueKind,
-              rec.value.length, ik.length - 13);
+          e.liveKeyBytes -= _Maintain._keyShare(
+              rec.op, rec.valueKind, rec.value.length, ik.length - 13);
           if (rec.valueKind == ValueKind.vlog) {
             e.vlog.markDead(VlogPointer.decode(rec.value));
           }
@@ -170,7 +173,9 @@ final class _CJob implements _Job {
       }
       if (!write && rec.valueKind == ValueKind.blob) deadBlobs.add(rec.value);
       prevSeq = rec.seq;
-      if (write && !newest && rec.op != Op.rangeDelete &&
+      if (write &&
+          !newest &&
+          rec.op != Op.rangeDelete &&
           newestSeq <= e.visibleSeq) {
         pinned += bytes; // 13 §6 pinned_by_snapshots: kept only for a snapshot
       }
@@ -230,7 +235,8 @@ final class _GJob implements _Job {
   final VlogSegment victim;
   int cursor;
   bool moving = false;
-  final List<(int, Uint8List, int, int, int)> entries = []; // tree, cke, seq, off, len
+  final List<(int, Uint8List, int, int, int)> entries =
+      []; // tree, cke, seq, off, len
   int next = 0;
   @override
   bool done = false;
@@ -248,9 +254,7 @@ final class _GJob implements _Job {
       final (ptr, r) = victim.recordAt(cursor, crypto: e.vlog.crypto);
       final cur =
           e._winnerAt(userKeyPrefix(r.treeId, r.key), null, expiry: false);
-      if (cur != null &&
-          cur.valueKind == ValueKind.vlog &&
-          cur.seq == r.seq) {
+      if (cur != null && cur.valueKind == ValueKind.vlog && cur.seq == r.seq) {
         final p = VlogPointer.decode(cur.value);
         if (p.segmentId == victim.id && p.offset == cursor) {
           entries.add((r.treeId, r.key, r.seq, cursor, ptr.len));
@@ -291,7 +295,10 @@ final class _GJob implements _Job {
       final p = cur != null && cur.valueKind == ValueKind.vlog
           ? VlogPointer.decode(cur.value)
           : null;
-      if (p != null && cur!.seq == seq && p.segmentId == victim.id && p.offset == off) {
+      if (p != null &&
+          cur!.seq == seq &&
+          p.segmentId == victim.id &&
+          p.offset == off) {
         final ik = internalKey(treeId, cke, s2, Op.put);
         e._memPut(ik, ValueKind.vlog, to.encode(), cur.expiryMs);
         e._touch(treeId, cke);
@@ -367,7 +374,8 @@ extension _Maintain on Engine {
         (num, den) = (1, 1);
       }
       if (claimed.contains(_targetOf(level))) continue;
-      if (bestLevel == null || num * bd > bn * den ||
+      if (bestLevel == null ||
+          num * bd > bn * den ||
           (num * bd == bn * den && level > bestLevel)) {
         (bestLevel, bn, bd) = (level, num, den);
       }
@@ -473,9 +481,8 @@ extension _Maintain on Engine {
         }
       }
     }
-    final count = (_bytesOf(inputs) + _segTarget - 1) ~/ _segTarget +
-        inputs.length +
-        1;
+    final count =
+        (_bytesOf(inputs) + _segTarget - 1) ~/ _segTarget + inputs.length + 1;
     final ids = [for (var i = 0; i < count; i++) _nextSegmentId++];
     return _CJob(this, inputs, target, group, ids);
   }
@@ -509,7 +516,10 @@ extension _Maintain on Engine {
 
   /// [eligibleOnly]: the maintenance loop's victims are at least 1/8 dead
   /// (04 §6.8); `collect()` takes any with dead bytes ([deadOnly]).
-  VlogSegment? _pickVictim({bool deadOnly = false, bool eligibleOnly = false}) {
+  VlogSegment? _pickVictim(
+      {bool deadOnly = false,
+      bool eligibleOnly = false,
+      Set<int> exclude = const {}}) {
     VlogSegment? best;
     BigInt? bestScore;
     final next = BigInt.from(_nextSeq);
@@ -519,6 +529,7 @@ extension _Maintain on Engine {
       if (!s.sealed || s.bytes <= 0) continue;
       if (deadOnly && s.liveBytes >= s.bytes) continue;
       if (eligibleOnly && 8 * (s.bytes - s.liveBytes) < s.bytes) continue;
+      if (exclude.contains(id)) continue;
       final age = next - BigInt.from(s.sealedSeq);
       final score = BigInt.from(s.bytes - s.liveBytes) *
           age *
@@ -662,7 +673,8 @@ extension _Maintain on Engine {
         _publish(b, level: 0, group: 0);
         b = _builder(level: 0);
       }
-      b.add(SegEntry(p.internalKey, p.valueKind, p.value, expiryMs: p.expiryMs));
+      b.add(
+          SegEntry(p.internalKey, p.valueKind, p.value, expiryMs: p.expiryMs));
     }
     _publish(b, level: 0, group: 0);
     _memtable.clear();
@@ -680,8 +692,8 @@ extension _Maintain on Engine {
   Iterable<(Uint8List, SegRecord)> _liveIn(
       int treeId, Uint8List start, Uint8List end) sync* {
     final keys = [
-      for (final r in scanTree(treeId,
-          range: KeyRange(start, end), keysOnly: true))
+      for (final r
+          in scanTree(treeId, range: KeyRange(start, end), keysOnly: true))
         Uint8List.fromList(r.cke)
     ];
     for (final k in keys) {
@@ -705,7 +717,8 @@ extension _Maintain on Engine {
   /// a VLOG (or blob) pointer adds no value bytes, a tombstone counts 0.
   static int _keyShare(int op, int kind, int valueLen, int ckeLen) {
     if (op == Op.delete || op == Op.rangeDelete) return 0;
-    final inline = kind == ValueKind.vlog || kind == ValueKind.blob ? 0 : valueLen;
+    final inline =
+        kind == ValueKind.vlog || kind == ValueKind.blob ? 0 : valueLen;
     return ckeLen + inline;
   }
 }

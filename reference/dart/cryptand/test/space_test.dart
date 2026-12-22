@@ -218,8 +218,12 @@ void main() {
     // tree 1 from the next commit, so no persisted superblock leaks it.
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-f182-').path}/db.cryptand';
+    // F-257: the file carries its schedule constants, so it is made mobile.
     await DatabaseFile.save(
-        Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
+        Database(
+            engine: Engine(valueCodec: 0, pageSize: 4096)
+              ..setProfile(Profile.mobile)),
+        path);
     final s1 = (await DatabaseFile.open(path)).engine..setProfile(Profile.mobile);
     for (var i = 0; i < 140000; i++) {
       await s1.put(16, CNitriteId(i), Uint8List(60)..fillRange(0, 60, 7));

@@ -683,6 +683,9 @@ final class Engine {
   /// Superblock `compaction_jobs` (04 §5.1).
   int compactionJobs = Profile.desktop.compactionJobs;
 
+  /// `maint_pace` from the superblock (01 §2); null takes the profile's.
+  int? maintPace;
+
   /// The compaction in flight, if any. At most one, because this SDK is
   /// single-writer (`spec/11-conformance.md` §1.1); §5.1's parallel jobs on
   /// disjoint ranges need threads.
@@ -1410,7 +1413,7 @@ final class Engine {
     final id = commitId;
     // 10 §6.1: credit after step G, then the loop (10 §6.2).
     if (!_inMaint) {
-      _credit += profile.maintPace * _batchLogical;
+      _credit += (maintPace ?? profile.maintPace) * _batchLogical;
       _batchLogical = 0;
       _maintDurability = durability;
       _maintain();

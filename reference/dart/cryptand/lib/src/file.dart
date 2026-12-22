@@ -294,9 +294,13 @@ abstract final class DatabaseFile {
       l0Trigger: e.levels.l0Trigger,
       tierWidth: e.levels.tierWidth,
       overlapBound: e.levels.overlapBound,
+      fanout: e.levels.fanout,
       vlogSegmentBytes: e.vlog.segmentBytes,
       spaceBudgetPct: e.spaceBudgetPct,
       valueCodec: e.vlog.valueCodec,
+      segmentTargetBytes: e.segmentTargetBytes ?? e.profile.segmentTargetBytes,
+      maintPace: e.maintPace ?? e.profile.maintPace,
+      compactionJobs: e.compactionJobs,
       liveKeyBytes: e.liveKeyBytes,
       writerId: writerId ?? e.writerId,
       // Set once at creation and carried, as Rust and Java do.
@@ -990,6 +994,7 @@ abstract final class DatabaseFile {
         ),
         spaceBudgetPct: sb.spaceBudgetPct,
         vlogSegmentBytes: sb.vlogSegmentBytes,
+        segmentTargetBytes: sb.segmentTargetBytes, // F-257: 01 §2 offset 228
         store: store,
         manifestRoot: sb.manifestRoot,
         freelistRoot: sb.freelistRoot,
@@ -1012,6 +1017,10 @@ abstract final class DatabaseFile {
       // match this file is advisory metadata that cannot be adopted; the values
       // in the superblock are what the engine already runs on.
       if (sb.profile.pageSize == sb.pageSize) e.setProfile(sb.profile);
+      // F-257: the file's schedule constants, not the profile's.
+      e
+        ..maintPace = sb.maintPace
+        ..compactionJobs = sb.compactionJobs;
       e.durabilityAchieved = Durability.fromCode(sb.durabilityAchieved);
       e
         ..superblock = sb
