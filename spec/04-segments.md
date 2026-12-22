@@ -1004,7 +1004,7 @@ cached-page hit for hot keys, one page read otherwise.
 
 **Live logical bytes** `L = Σ live_raw over tree 7 + live_key_bytes` (inline
 cells included in `live_key_bytes`, superblock offset 200, now exact by the same
-rule). **The space bound**, a MUST: after every commit,
+rule). **The space bound**, a MUST: before a commit writes its batch,
 
 ```
 used = page_count × page_size − free extent bytes (tree 1)
@@ -1023,6 +1023,17 @@ between trigger and bound are less than one segment, so without this room
 writers would wait before collection had taken a step. The trigger does not
 include it, so it costs no write amplification, and its share of the file falls
 as the database grows.
+
+**A commit may carry `used` past the bound by at most what it writes itself**,
+because the check comes before the batch; the next commit collects first. Only a
+batch of several segments shows this.
+
+**Pinned free space is not `used`.** An extent freed in tree 1 counts as free
+even while a live snapshot, checkpoint or reader keeps it from being reused
+(`10-transactions.md` §8). The file can therefore outgrow the bound while a
+snapshot is open; the space becomes reusable once it closes. Counting it would
+make writers collect segments whose space cannot come back yet, or stall behind
+a reader.
 
 **When nothing is worth collecting the bound yields**: if no sealed segment is
 an eligible victim (§6.8), commits proceed over it. Tiny values reach this,
@@ -1271,6 +1282,8 @@ answers. (An earlier draft named a `bulk_threshold` that no chapter defined.)
    no encrypted segment holds a record with `rflags.COMPRESSED`.
 10. Every segment's `live_bytes`, `live_raw` and `live_records` in tree 7 equal
     the values a walk of the value log against the index computes (§6.7).
-11. `used ≤ space_bound` (§6.7), unless no eligible victim exists.
+11. `used ≤ space_bound` (§6.7), unless no eligible victim exists or the last
+    commit alone carried it over. The file does not say which, so a verifier
+    reports an excess as a warning, never as corruption.
 12. Reachable pages, value-log extents and free extents partition `page_count`
     with no overlaps and no leaks.

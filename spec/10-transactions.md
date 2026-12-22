@@ -388,9 +388,10 @@ that is the failure users report. It MUST expose the current delay and the bound
 that caused it (`13-operations.md` §6).
 
 The space row is the one bound whose hard threshold is also a MUST
-(`04-segments.md` §6.7): at `x = 1` a writer whose batch would cross it MUST
-wait for collection steps to free space rather than commit, unless no
-eligible victim exists. The quadratic delay
+(`04-segments.md` §6.7): a writer that finds `used` over it before writing
+its batch MUST wait for collection steps to free space, a running collection job
+included, unless no eligible victim exists. Space pinned by a snapshot is not
+`used`, so a reader never causes this wait. The quadratic delay
 before it is what keeps that wait rare.
 
 ### 6.1 Pacing is by bytes, not time
