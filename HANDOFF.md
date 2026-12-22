@@ -3,9 +3,10 @@
 ## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: f0c4f7d.
-  Dart 5861f03 has F-261 (tail truncation) fixed; R and J still have it. J fixes a snapshot-pin bug (closing a scan
-  drops the pin, seed22). R's result on D's 8 vectors is not in yet.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 1769917.
+  F-261 (tail truncation) fixed in R b4a220f, J 0364d96, D 5861f03; all must keep both slots' page_count.
+  Vectors at D 29863cb: R differs only at shrink lines (seed16-enc @276, seed21 @89), ruled in 1769917. J fixes a
+  snapshot-pin bug (seed22). R saw open() refuse a file after a power cut under os/none, as feared.
 - NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
   superblock never overwritten nor its extents reused, check on open, `sync_window`, commit-id jump. None of R/J/D
   has it yet. P2 must be rerun after it: R commits at `os`, D at `sync`, so the runs below do not compare on space.
@@ -61,6 +62,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: shrink() always starts with one sync commit (1769917). JSON P2 corpus agreed (FNV 0x8dee23ee71036b68).
 - 12-22: human: make unsynced commits power-cut safe inside N3, with check-then-fall-back and a record checksum seed (format change). F-261: tail truncation was missing in all three.
 - 12-22: human: G1 incompressible relaxed from 2.0 to 2.3 at 4 GB; file goal stays 1.5x. R and D write the same bytes, so the miss is the design's.
 - 12-22: human: pinned free space is not `used`; one commit may pass the bound by its own size (16841d6). First R/J/D vector comparison: 2 Dart bugs. Mobile space peaks must be re-measured.
