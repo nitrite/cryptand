@@ -234,10 +234,11 @@ impl Engine {
     // 10 §6.2 — the loop
     // ---------------------------------------------------------------
 
-    /// 10 §6.1: `V + K > (pct − 10)% × max(L, space_floor)`.
+    /// 10 §6.1 (99dec05): `V + K > (pct − 10)% × max(L, space_floor)`, V and
+    /// K in pages × page_size; an open value-log segment counts its extent.
     fn space_trigger(&mut self) -> Result<bool> {
-        let (v, _) = self.vlog_totals();
         let ps = self.pager.page_size as u64;
+        let v: u64 = self.vlog_stats.values().filter(|s| !s.retired()).map(|s| s.pages as u64 * ps).sum();
         let k: u64 = self.all_refs_shared()?.iter().map(|r| r.pages as u64 * ps).sum();
         let (_, live) = self.space_used_and_live();
         let floor = 4 * self.sb.vlog_segment_bytes as u128 + 4 * self.sb.segment_target_bytes as u128;
@@ -452,6 +453,13 @@ impl Engine {
     /// One step: SCAN reads up to `budget` record bytes; MOVE moves up to
     /// `budget` record bytes and commits them. Returns `n` (10 §6.1).
     pub(crate) fn collection_step(&mut self, j: &mut CollectionJob, budget: u64) -> Result<u64> {
+        let was = std::mem::replace(&mut self.pager.write_kind, crate::pager::WK_GC);
+        let r = self.collection_step_untagged(j, budget);
+        self.pager.write_kind = was;
+        r
+    }
+
+    fn collection_step_untagged(&mut self, j: &mut CollectionJob, budget: u64) -> Result<u64> {
         if j.done {
             return Ok(0);
         }

@@ -1483,6 +1483,13 @@ impl Engine {
     /// the caller counts the record live when the write that points at it
     /// applies (04 §6.7).
     pub fn append_value(&mut self, tree: u32, seq: u64, cke_key: &[u8], value: &[u8]) -> Result<VlogPointer> {
+        let was = std::mem::replace(&mut self.pager.write_kind, crate::pager::WK_VLOG);
+        let r = self.append_value_untagged(tree, seq, cke_key, value);
+        self.pager.write_kind = was;
+        r
+    }
+
+    fn append_value_untagged(&mut self, tree: u32, seq: u64, cke_key: &[u8], value: &[u8]) -> Result<VlogPointer> {
         let codec = self.sb.value_codec;
         let (rflags, stored) = if self.sb.cipher != 0 { (0, value.to_vec()) } else { vlog::store_value(codec, value) };
         self.append_into(Tier::Hot, tree, seq, rflags, cke_key, &stored)
@@ -1782,6 +1789,13 @@ impl Engine {
     /// flush — an engine whose watermark never advances retains every
     /// superseded version forever.
     pub fn flush(&mut self) -> Result<()> {
+        let was = std::mem::replace(&mut self.pager.write_kind, crate::pager::WK_FLUSH);
+        let r = self.flush_untagged();
+        self.pager.write_kind = was;
+        r
+    }
+
+    fn flush_untagged(&mut self) -> Result<()> {
         self.arm()?;
         if self.memtable_len() == 0 {
             self.visible_seq = self.next_seq.saturating_sub(1);
@@ -2994,6 +3008,13 @@ impl Engine {
     /// One step (10 §6.1): `n` = input record bytes read + output record
     /// bytes written, ending once `n >= budget`.
     pub(crate) fn compaction_step(&mut self, job: &mut CompactionJob, budget: u64) -> Result<u64> {
+        let was = std::mem::replace(&mut self.pager.write_kind, crate::pager::WK_COMPACT);
+        let r = self.compaction_step_untagged(job, budget);
+        self.pager.write_kind = was;
+        r
+    }
+
+    fn compaction_step_untagged(&mut self, job: &mut CompactionJob, budget: u64) -> Result<u64> {
         self.arm()?;
         let mut n = 0u64;
         while let Some(rec) = self.next_merged(job)? {
@@ -3775,6 +3796,13 @@ impl Engine {
     }
 
     fn write_superblock_at(&mut self, durability: Durability, page_count: u64) -> Result<()> {
+        let was = std::mem::replace(&mut self.pager.write_kind, crate::pager::WK_SB);
+        let r = self.write_superblock_at_untagged(durability, page_count);
+        self.pager.write_kind = was;
+        r
+    }
+
+    fn write_superblock_at_untagged(&mut self, durability: Durability, page_count: u64) -> Result<()> {
         self.sb.page_count = page_count;
         self.sb.durability_achieved = self.durability_achieved as u8;
         // §2's alternate-slot rule: a crash during a superblock write leaves

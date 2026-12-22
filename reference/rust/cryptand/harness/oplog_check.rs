@@ -135,11 +135,28 @@ impl Run {
         }
     }
 
+    /// 10 §6: a writer at the space row's hard bound waits, which is outside
+    /// trace determinism (10 §6.1), so a vector that gets there fails. Rust
+    /// has no wait; this is the check in its place.
+    fn hard_bound(&mut self) -> Result<(), String> {
+        let sb = &self.e.sb;
+        let floor = 4 * sb.vlog_segment_bytes as u128 + 4 * sb.segment_target_bytes as u128;
+        let pct = sb.space_budget_pct as u128;
+        let (used, live) = self.e.space_used_and_live();
+        if used as u128 * 100 >= pct * (live as u128).max(floor) {
+            return Err(format!("writer at the hard space bound: used={used} live={live} floor={floor}"));
+        }
+        Ok(())
+    }
+
     fn step(&mut self, j: &J) -> Result<(), String> {
         let at = |s: &Self| j["at"].as_u64().map(|id| s.snaps.get(&id).cloned().ok_or(INVALID));
         let bound = |f: &str| j[f].as_str().map(unhex);
         match j["op"].as_str().ok_or("no op")? {
-            "put" | "del" => self.apply_write(j, None)?,
+            "put" | "del" => {
+                self.apply_write(j, None)?;
+                self.hard_bound()?;
+            }
             "range_del" => {
                 let t = j["t"].as_u64().unwrap() as u32;
                 let (lo, hi) = (bound("lo").unwrap(), bound("hi").unwrap());
@@ -154,6 +171,7 @@ impl Run {
                 for w in j["ops"].as_array().unwrap() {
                     self.apply_write(w, None)?;
                 }
+                self.hard_bound()?;
             }
             "get" => {
                 let t = j["t"].as_u64().unwrap() as u32;

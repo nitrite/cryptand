@@ -98,7 +98,13 @@ impl Kv for C {
         let c = &self.0.counters;
         let f = std::fs::metadata(&self.1).map(|m| m.len()).unwrap_or(0);
         let lv: String = self.2.iter().map(|((a, b), (n, by))| format!(" L{a}->L{b}:{n}/{}MB", by >> 20)).collect();
-        format!(" vlog={} keyidx={} gc={} file={f}{lv}", c.write_amp_value, c.write_amp_key_index, c.write_amp_gc)
+        let w = &self.0.pager.written_by_kind;
+        let (used, live) = self.0.space_used_and_live();
+        let free = self.0.pager.free_pages() * self.0.pager.page_size as u64;
+        format!(
+            " vlog={} keyidx={} gc={} file={f}{lv} | dev_vlog_user={} dev_gc={} dev_flush={} dev_compaction={} dev_cow={} dev_superblock={} used={used} free={free} live={live}",
+            c.write_amp_value, c.write_amp_key_index, c.write_amp_gc, w[1], w[2], w[3], w[4], w[0], w[5]
+        )
     }
 }
 

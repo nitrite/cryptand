@@ -72,6 +72,16 @@ impl PageCrypto {
     }
 }
 
+/// `written_by_kind` indexes: tree pages (copy-on-write) and anything
+/// untagged, user value-log appends, collection moves, flushes, compaction
+/// outputs, superblocks.
+pub const WK_COW: usize = 0;
+pub const WK_VLOG: usize = 1;
+pub const WK_GC: usize = 2;
+pub const WK_FLUSH: usize = 3;
+pub const WK_COMPACT: usize = 4;
+pub const WK_SB: usize = 5;
+
 pub struct Pager {
     /// While set, every extent `alloc_extent` hands out, so an edit that
     /// fails part-way can give back what it took (M2.3).
@@ -91,6 +101,9 @@ pub struct Pager {
     pub read_calls: u64,
     pub page_writes: u64,
     pub bytes_written_device: u64,
+    /// Device bytes by what wrote them (`WK_*`), for P2's split.
+    pub written_by_kind: [u64; 6],
+    pub write_kind: usize,
     /// Extents preallocated in one grow, so segment extents stay physically
     /// contiguous (§6: "preallocating in large chunks is strongly recommended").
     pub grow_chunk_pages: u64,
@@ -217,6 +230,8 @@ impl Pager {
             read_calls: 0,
             page_writes: 0,
             bytes_written_device: 0,
+            written_by_kind: [0; 6],
+            write_kind: WK_COW,
             grow_chunk_pages: 64,
             locked: false,
             page_codec: 0,
@@ -545,6 +560,7 @@ impl Pager {
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
         self.bytes_written_device += data.len() as u64;
+        self.written_by_kind[self.write_kind] += data.len() as u64;
         match &mut self.file {
             Some(f) => {
                 #[cfg(feature = "faults")]
