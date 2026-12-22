@@ -10,7 +10,7 @@
 use cryptand::cke;
 use cryptand::container::{Durability, Profile};
 use cryptand::engine::{Engine, Snapshot};
-use cryptand::txn::{Isolation, Transaction};
+use cryptand::txn::Transaction;
 use cryptand::Value;
 use serde_json::Value as J;
 use sha2::{Digest, Sha256};
@@ -149,11 +149,11 @@ impl Run {
                     .map_err(|e| format!("range_del: {e}"))?;
             }
             "batch" => {
-                let mut tx = Transaction::begin(&mut self.e, Isolation::Snapshot).unwrap();
+                // A write batch, as Java's Engine.Batch and Dart's: staged into
+                // the memtable, not an engine commit (no maintenance runs).
                 for w in j["ops"].as_array().unwrap() {
-                    self.apply_write(w, Some(&mut tx))?;
+                    self.apply_write(w, None)?;
                 }
-                tx.commit(&mut self.e, Durability::None).map_err(|e| format!("batch commit: {e}"))?;
             }
             "get" => {
                 let t = j["t"].as_u64().unwrap() as u32;

@@ -234,10 +234,14 @@ impl Engine {
     // 10 §6.2 — the loop
     // ---------------------------------------------------------------
 
-    fn space_trigger(&self) -> bool {
-        let (v, live) = self.vlog_totals();
-        let floor = 4 * self.sb.vlog_segment_bytes as u128;
-        v as u128 * 100 > (self.sb.space_budget_pct as u128).saturating_sub(10) * (live as u128).max(floor)
+    /// 10 §6.1: `V + K > (pct − 10)% × max(L, space_floor)`.
+    fn space_trigger(&mut self) -> Result<bool> {
+        let (v, _) = self.vlog_totals();
+        let ps = self.pager.page_size as u64;
+        let k: u64 = self.all_refs_shared()?.iter().map(|r| r.pages as u64 * ps).sum();
+        let (_, live) = self.space_used_and_live();
+        let floor = 4 * self.sb.vlog_segment_bytes as u128 + 4 * self.sb.segment_target_bytes as u128;
+        Ok((v + k) as u128 * 100 > (self.sb.space_budget_pct as u128).saturating_sub(10) * (live as u128).max(floor))
     }
 
     /// `(V, V_live)`: Σ `bytes` and Σ `live_bytes` over tree 7.
@@ -262,7 +266,7 @@ impl Engine {
                 return Ok(true);
             }
         }
-        Ok(self.space_trigger())
+        self.space_trigger()
     }
 
     /// The maintenance loop, run by the committer after step G. `unlimited`
@@ -285,19 +289,19 @@ impl Engine {
                 break;
             }
             if self.memtable_cell_bytes() > self.profile.memtable_bytes as u64 {
+                // 10 §5 (83b9c5c): a loop publish writes no superblock; the
+                // next commit, checkpoint or close carries it.
                 self.flush()?;
-                self.publish()?;
                 continue;
             }
             if self.running.is_empty() {
                 let set = self.pick_compaction_set()?;
                 if !set.is_empty() {
                     self.running = set.into_iter().map(|j| MaintJob::Compact(Box::new(j))).collect();
-                } else if self.space_trigger() {
+                } else if self.space_trigger()? {
                     let Some(v) = self.pick_victim() else { break };
                     if self.vlog_stats[&v].live_bytes == 0 {
                         self.finish_collection(v)?;
-                        self.publish()?;
                         continue;
                     }
                     let job = self.start_collection(v);
@@ -320,14 +324,13 @@ impl Engine {
                     MaintJob::Compact(j) => self.finish_compaction(*j)?,
                     MaintJob::Collect(j) => self.finish_collection(j.victim)?,
                 }
-                self.publish()?;
             }
             self.running = running;
         }
         Ok(())
     }
 
-    /// An ordinary commit from inside the loop: no credit, no nested loop.
+    /// A commit for compact()/collect(): each job ends with one (10 §6.2).
     fn publish(&mut self) -> Result<()> {
         let d = self.durability_achieved;
         self.commit(d)?;
@@ -407,8 +410,8 @@ impl Engine {
     // 04 §6.8 — collection
     // ---------------------------------------------------------------
 
-    /// Victim: the greatest `score_num` among sealed segments with bytes > 0,
-    /// ties to the lowest id.
+    /// The loop's victim: the greatest `score_num` among eligible sealed
+    /// segments (at least 1/8 dead, 04 §6.8), ties to the lowest id.
     pub(crate) fn pick_victim(&self) -> Option<u64> {
         self.pick_victim_where(false)
     }
@@ -418,7 +421,8 @@ impl Engine {
         let next_seq = self.next_seq as u128;
         let mut best: Option<(u128, u64)> = None;
         for (&id, s) in &self.vlog_stats {
-            if !s.sealed || s.retired() || s.bytes == 0 || (dead_only && s.live_bytes >= s.bytes) {
+            let eligible = if dead_only { s.live_bytes < s.bytes } else { 8 * (s.bytes - s.live_bytes.min(s.bytes)) >= s.bytes };
+            if !s.sealed || s.retired() || s.bytes == 0 || !eligible {
                 continue;
             }
             let age = next_seq.saturating_sub(s.sealed_seq as u128);
@@ -542,6 +546,10 @@ impl Engine {
         if !s.sealed {
             return invalid(format!("value-log segment {id} is open and cannot be freed"));
         }
+        // Its head page may be reused once free: remember its mode (14 §8.3).
+        let enc = self.vlog_encrypted(id)?;
+        self.vlog_enc.insert(id, enc);
+        let s = self.vlog_stats.get_mut(&id).unwrap();
         s.last_gc_seq = next_seq.max(1);
         let (start, pages) = (s.start_page, s.pages);
         self.pager.free_extent(start, pages, commit_id);
@@ -609,13 +617,14 @@ impl Engine {
         r
     }
 
-    /// 10 §6.2 `compact()`: seal, one job of every segment to the last
+    /// 10 §6.2 `compact()`: seal, forced flush, one job of every segment to the last
     /// level (ids reserved as for a set), then `collect()`.
     pub fn compact(&mut self) -> Result<()> {
         let was = std::mem::replace(&mut self.in_maint, true);
         let r = (|| -> Result<()> {
             self.drain_running()?;
             self.seal_unsealed_vlog_segments()?;
+            self.flush()?; // 10 §6.2: forced, so the merge sees every write (F-099)
             let last = self.policy.last_level();
             let mut all = Vec::new();
             for level in 0..=last {

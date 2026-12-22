@@ -328,3 +328,50 @@ fn f223_a_failed_commit_keeps_the_catalog_edits_for_the_retry() {
         assert_eq!(have, want, "ENOSPC at write {at} (commit failed: {failed})");
     }
 }
+
+/// 10 §5 (83b9c5c): a maintain-loop publish writes no superblock. A crash
+/// before the next commit reopens to the state before the job, verifies
+/// clean, and none of the extents the job freed were reused meanwhile.
+#[test]
+fn a_pending_publish_lost_in_a_crash_reopens_to_the_state_before_the_job() {
+    for encrypted in [false, true] {
+        let t = TempDb::new("pending-publish");
+        let mut e = create(&t.path, encrypted);
+        let mut i = 0i64;
+        for _ in 0..e.policy.l0_trigger + 1 {
+            for _ in 0..200 {
+                e.put(T, &Value::NitriteId(i), format!("v{i}").as_bytes()).unwrap();
+                i += 1;
+            }
+            e.flush().unwrap();
+        }
+        let before: Vec<u64> = e.all_refs().unwrap().iter().map(|r| r.segment_id).collect();
+        let extents: Vec<(u64, u32)> = e.all_refs().unwrap().iter().map(|r| (r.start_page, r.pages)).collect();
+        // The durable superblock names `before`; the loop after it runs the
+        // L0 job and publishes in memory only.
+        e.commit(Durability::Sync).unwrap();
+        let after: Vec<u64> = e.all_refs().unwrap().iter().map(|r| r.segment_id).collect();
+        assert_ne!(after, before, "encrypted={encrypted}: no job ran after the commit");
+        let ps = e.pager.page_size as u64;
+        let read = |p: &Path| std::fs::read(p).unwrap();
+        let snap = read(&t.path);
+        let bytes_of = |f: &[u8], (s, n): (u64, u32)| f[(s * ps) as usize..((s + n as u64) * ps) as usize].to_vec();
+        let old: Vec<Vec<u8>> = extents.iter().map(|&x| bytes_of(&snap, x)).collect();
+        // More allocation before the crash: a flush must not reuse them.
+        for _ in 0..600 {
+            e.put(T, &Value::NitriteId(i), format!("w{i}").as_bytes()).unwrap();
+            i += 1;
+        }
+        e.flush().unwrap();
+        drop(e); // the crash: no commit, no close
+        let file = read(&t.path);
+        for (x, o) in extents.iter().zip(&old) {
+            assert_eq!(&bytes_of(&file, *x), o, "encrypted={encrypted}: freed extent {x:?} was overwritten");
+        }
+        let mut e = Engine::open(&t.path, encrypted.then_some(&KEY[..])).unwrap();
+        let reopened: Vec<u64> = e.all_refs().unwrap().iter().map(|r| r.segment_id).collect();
+        assert_eq!(reopened, before, "encrypted={encrypted}");
+        assert!(e.verify().unwrap().ok(), "encrypted={encrypted}");
+        assert_eq!(e.get(T, &Value::NitriteId(5)).unwrap().as_deref(), Some(&b"v5"[..]));
+    }
+}

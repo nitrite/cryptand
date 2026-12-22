@@ -49,7 +49,12 @@ pub fn rotate_master_key(
     e.drain_compaction()?;
     e.flush()?;
     e.seal_unsealed_vlog_segments()?;
-    e.commit(Durability::Sync)?;
+    // No maintenance after it: a loop publish would stay in memory only
+    // (10 §5), and the copy below reads the file.
+    let was = std::mem::replace(&mut e.in_maint, true);
+    let r = e.commit(Durability::Sync);
+    e.in_maint = was;
+    r?;
 
     // What to re-seal, read from the engine before the copy.
     let ps = e.pager.page_size as u64;

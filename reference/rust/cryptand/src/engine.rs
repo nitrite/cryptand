@@ -385,7 +385,7 @@ pub struct Engine {
     vlog_tail: BTreeMap<u64, u64>,
     /// Head byte 39 per value-log segment (04 §6.2), read once. A reader
     /// decides per segment, never from `cipher` (14 §5.2, F-073).
-    vlog_enc: HashMap<u64, bool>,
+    pub(crate) vlog_enc: HashMap<u64, bool>,
     /// Head byte 38 (`codec`) per value-log segment, read once.
     vlog_codec: HashMap<u64, u8>,
     /// Value-log segments whose tree-7 entry has changed since the last commit.
@@ -2036,7 +2036,7 @@ impl Engine {
     /// [`Engine::all_refs`] without the copy: a scan and `range_deletes_for`
     /// run per index probe, and cloning every ref's key bounds twice per
     /// probe made a 10^7 unique-index probe 30 us (Java 7).
-    fn all_refs_shared(&mut self) -> Result<Arc<Vec<SegmentRef>>> {
+    pub(crate) fn all_refs_shared(&mut self) -> Result<Arc<Vec<SegmentRef>>> {
         // Cached for the same reason and on the same epoch as `refs_at`:
         // `range_deletes_for` calls this on **every point read**, so an
         // uncached whole-manifest scan is a per-lookup cost that grows with the
@@ -2752,7 +2752,7 @@ impl Engine {
             }
             // §3.1 (F-161): an undersized neighbour joins, or sequential keys
             // leave a trail of tiny last-level segments that nothing merges.
-            let small = self.profile.segment_target_bytes as u64 / 4;
+            let small = self.sb.segment_target_bytes as u64 / 4;
             let page = self.pager.page_size as u64;
             let mut before: Option<SegmentRef> = None;
             let mut after: Option<SegmentRef> = None;
@@ -2804,6 +2804,30 @@ impl Engine {
                 }
                 if inputs.len() == before {
                     break;
+                }
+            }
+            // 04 §5.4: then a group-0 neighbour on each side joins if it is
+            // < target/4 and <= bytes(inputs), measured before either joins.
+            let page = self.pager.page_size as u64;
+            let small = self.sb.segment_target_bytes as u64 / 4;
+            let in_bytes: u64 = inputs.iter().map(|r| r.pages as u64 * page).sum();
+            let mut before: Option<SegmentRef> = None;
+            let mut after: Option<SegmentRef> = None;
+            for r in self.healthy_refs_at(target)? {
+                if r.group != group || have.contains(&r.segment_id) {
+                    continue;
+                }
+                if user_part(&r.max_key) < &lo[..] && before.as_ref().map_or(true, |b| r.max_key > b.max_key) {
+                    before = Some(r.clone());
+                }
+                if user_part(&r.min_key) > &hi[..] && after.as_ref().map_or(true, |a| r.min_key < a.min_key) {
+                    after = Some(r);
+                }
+            }
+            for r in [before, after].into_iter().flatten() {
+                let b = r.pages as u64 * page;
+                if b < small && b <= in_bytes {
+                    inputs.push(r);
                 }
             }
         }
@@ -2891,9 +2915,12 @@ impl Engine {
         if job.newer_visible_seq.is_none() {
             job.newer_visible_seq = Some(seq);
         }
+        // 04 §5: covered by a RANGE_DELETE in this compaction, only at the
+        // last level and only once the range delete is visible to every snapshot.
         let drop_it = drop_it
-            || (rec.op() != op::RANGE_DELETE
-                && job.range_tombstones.iter().any(|rd| rd.seq > seq && rd.covers(&uk)));
+            || (reaches_last
+                && rec.op() != op::RANGE_DELETE
+                && job.range_tombstones.iter().any(|rd| rd.seq > seq && rd.seq <= min_retained && rd.covers(&uk)));
         if drop_it {
             // 04 §6.7: compaction never moves the counters; the write that
             // superseded this version already did.

@@ -612,7 +612,7 @@ fn a_thousand_tiny_sync_commits_keep_the_file_bounded() {
     }
     let pages = e.sb.page_count;
     eprintln!("F-080 rust pages={pages}");
-    assert!(pages < 1000, "1000 commits of ~10 bytes made {pages} pages");
+    assert!(pages < 300, "1000 commits of ~10 bytes made {pages} pages");
 }
 
 /// F-080: `Database::commit` flushes a segment every commit; without a
@@ -626,10 +626,9 @@ fn a_thousand_database_commits_keep_the_file_bounded() {
     }
     let pages = db.engine.sb.page_count;
     eprintln!("F-080 rust database pages={pages}");
-    // CFF 2.0 paces maintenance at maint_pace x logical bytes (10 §6.1): one
-    // tiny put per commit buys little L1 work, so disjoint L1 runs linger
-    // (649 pages here, against 1.x's < 300). Bounded, not minimal.
-    assert!(pages < 1000, "1000 one-put commits made {pages} pages");
+    // 04 §5.4's capped tiered neighbours merge the small L1 runs that tiny
+    // sync commits leave (649 pages before them).
+    assert!(pages < 300, "1000 one-put commits made {pages} pages");
     assert_eq!(db.engine.get(T, &Value::NitriteId(777)).unwrap().as_deref(), Some(&b"v777"[..]));
 }
 

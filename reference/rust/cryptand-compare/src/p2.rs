@@ -5,6 +5,7 @@
 //! overwrites, one barrier (no fsync) every 100k ops. Device bytes come from
 //! the kernel (Darwin: whole-disk IOBlockStorageDriver bytes, box idle; Linux:
 //! `/proc/self/io` write_bytes), not the file size. ENGINE: cryptand|fjall|rocksdb.
+//! `P2_COMPRESSIBLE=1` makes each value a random quarter repeated.
 
 use std::time::Instant;
 
@@ -58,6 +59,14 @@ fn value(i: u64, rev: u64, len: usize, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&s.to_le_bytes());
     }
     buf.truncate(len);
+    // P2_COMPRESSIBLE=1: a random quarter, repeated, so LZ4 stores ~1/4 (G1's
+    // compressible corpus).
+    if std::env::var_os("P2_COMPRESSIBLE").is_some() {
+        let q = (len / 4).max(1);
+        for j in q..len {
+            buf[j] = buf[j % q];
+        }
+    }
 }
 
 trait Kv {
