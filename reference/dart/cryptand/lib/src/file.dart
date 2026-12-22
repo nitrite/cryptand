@@ -342,6 +342,8 @@ abstract final class DatabaseFile {
       compactionJobs: e.compactionJobs,
       filterBitsUpper: e.filterBitsUpper,
       filterBitsLast: e.filterBitsLast,
+      readaheadWindow: e.readaheadWindow,
+      memtableShards: e.memtableShards,
       liveKeyBytes: e.liveKeyBytes,
       writerId: writerId ?? e.writerId,
       // Set once at creation and carried, as Rust and Java do.
@@ -1251,7 +1253,9 @@ abstract final class DatabaseFile {
         ..maintPace = sb.maintPace
         ..compactionJobs = sb.compactionJobs
         ..filterBitsUpper = sb.filterBitsUpper
-        ..filterBitsLast = sb.filterBitsLast;
+        ..filterBitsLast = sb.filterBitsLast
+        ..readaheadWindow = sb.readaheadWindow
+        ..memtableShards = sb.memtableShards;
       e.vlog.segmentBytes = sb.vlogSegmentBytes;
       e.durabilityAchieved = Durability.fromCode(sb.durabilityAchieved);
       e

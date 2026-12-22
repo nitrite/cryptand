@@ -301,8 +301,6 @@ final class VlogSegment {
     store.writeClear(startPage, page);
   }
 
-  /// Appends one record, returning its pointer, or null when full.
-  ///
   /// The exact bytes a record takes: `uvar(record_len) || body || crc32c`
   /// (04 §6.2, 14 §5.3), so a stream rolls over exactly when it no longer
   /// fits, as Rust and Java do.
@@ -333,6 +331,8 @@ final class VlogSegment {
         : (value, 0);
   }
 
+  /// Appends one record, returning its pointer, or null when full.
+  ///
   /// Record framing, section 6.2:
   /// `uvar record_len | u32 tree_id | uvar key_len | key | uvar value_len |
   ///  value | u32 crc32c`.

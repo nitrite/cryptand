@@ -192,6 +192,8 @@ extension EngineProfile on Engine {
     compactionJobs = p.compactionJobs;
     filterBitsUpper = p.filterBitsUpper; // 12 §1, 04 §2.4
     filterBitsLast = p.filterBitsLast;
+    readaheadWindow = p.readaheadWindow;
+    memtableShards = p.memtableShards;
     maintPace = null;
     compactionStepBytes = null;
     // `01-container.md` §7 — the codec is a profile constant, and a profile

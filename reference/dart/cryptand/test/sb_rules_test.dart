@@ -30,6 +30,7 @@ void main() {
   syncedPageCountRules();
   reopenSlotCheck();
   cleanCloseTail();
+  superblockConstants();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -473,5 +474,44 @@ void cleanCloseTail() {
     expect(b.length, big * 4096, reason: 'not cut to page_count');
     expect(pages.toSet().length, 1, reason: 'the other slot still names $pages');
     expect(b.length, lessThan(300 * 3000), reason: 'nothing was released');
+  });
+}
+
+void superblockConstants() {
+  test('F-271: filter bits and readahead come from the superblock', () async {
+    final path =
+        '${Directory.systemTemp.createTempSync('sbconst-').path}/db.cryptand';
+    final cred = Uint8List.fromList(List.filled(32, 7));
+    var db = await DatabaseFile.create(path,
+        credential: cred, kdf: Keyslot.kdfRaw, profile: Profile.mobile);
+    var e = db.engine;
+    await e.put(16, CNitriteId(1), Uint8List(10));
+    await e.flush();
+    await e.commit(durability: Durability.sync);
+    final first = e.manifest.all.single;
+    expect(first.level < e.lastLevel, isTrue);
+    expect(e.segment(first).header.filterBitsPerKey, 12,
+        reason: 'mobile upper');
+    e
+      ..filterBitsUpper = 13
+      ..readaheadWindow = 77;
+    await e.commit(durability: Durability.sync);
+    await e.close();
+    db = await DatabaseFile.open(path, key: cred);
+    e = db.engine;
+    expect(
+        (e.filterBitsUpper, e.readaheadWindow, e.memtableShards), (13, 77, 1));
+    await e.put(16, CNitriteId(2), Uint8List(10));
+    await e.flush();
+    await e.commit(durability: Durability.sync);
+    final fresh =
+        e.manifest.all.map((r) => r.segmentId).reduce((a, b) => a > b ? a : b);
+    expect(
+        e
+            .segment(e.manifest.all.firstWhere((r) => r.segmentId == fresh))
+            .header
+            .filterBitsPerKey,
+        13);
+    await e.close();
   });
 }

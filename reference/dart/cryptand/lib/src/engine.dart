@@ -164,7 +164,6 @@ final class LocalityPolicy {
   const LocalityPolicy({
     this.clusteredPromotion = true,
     this.readahead = true,
-    this.readaheadWindow = 256,
   });
 
   /// `spec/04-segments.md` §6.3 — promote surviving hot values into the cold
@@ -174,7 +173,6 @@ final class LocalityPolicy {
   /// §8.1 — a cursor dereferencing values issues its reads in non-decreasing
   /// `(segment, offset)` order over a sliding window.
   final bool readahead;
-  final int readaheadWindow;
 
   static const LocalityPolicy none =
       LocalityPolicy(clusteredPromotion: false, readahead: false);
@@ -480,6 +478,10 @@ final class Engine {
   /// 04 §2.4 / 12 §1: filter bits per key above the last level and at it,
   /// from the profile or the superblock (F-271).
   int filterBitsUpper = 16, filterBitsLast = 10;
+
+  /// 04 §8.1's minimum readahead window and 01 §2's advisory memtable_shards,
+  /// from the profile or the superblock (F-271).
+  int readaheadWindow = 256, memtableShards = 8;
 
   /// 10 §10 step 4: after the final synced superblock, if the other slot names
   /// more pages, the same superblock with the next commit_id goes there too
@@ -3654,7 +3656,7 @@ final class Engine {
   ///
   /// With [LocalityPolicy.readahead] on, values are dereferenced in
   /// non-decreasing `(segment, offset)` order over a sliding window of
-  /// [LocalityPolicy.readaheadWindow] entries, which is §8.1's MUST. Turning
+  /// [readaheadWindow] entries, which is §8.1's MUST. Turning
   /// it off is what lets P8's "≥ 6× with the mechanisms disabled" be measured
   /// rather than asserted.
   ScanResult scanDocuments() {
@@ -3680,8 +3682,8 @@ final class Engine {
 
     var bytes = 0;
     if (policy.readahead) {
-      for (var i = 0; i < entries.length; i += policy.readaheadWindow) {
-        final end = (i + policy.readaheadWindow).clamp(0, entries.length);
+      for (var i = 0; i < entries.length; i += readaheadWindow) {
+        final end = (i + readaheadWindow).clamp(0, entries.length);
         final window = entries.sublist(i, end)
           ..sort((a, b) {
             if (a.valueKind != ValueKind.vlog) return -1;
