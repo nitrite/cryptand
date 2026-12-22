@@ -3,17 +3,18 @@
 ## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 6360f52.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: bd033b0.
   F-261 (tail truncation) fixed in R b4a220f, J 0364d96, D 5861f03; all must keep both slots' page_count.
-  Vectors at D 29863cb: R passes all 8 and its own 3 n3-mobile (checked here, build after fdd091a); D passes all 8
-  (954acd9, checked here); J passed all 8 before its power-cut and shrink work, rerun owed.
+  Vectors at D 29863cb: R (2d43b84, also its own 3) and D (8bb5892) replayed here, all pass; J reports all 8 pass (11de2ed).
 - NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
   superblock never overwritten nor its extents reused, check on open, `sync_window`, commit-id jump; four more
-  rules in ceff981. D done (8bb5892; F-266 and its two
-  follow-ups fixed; crash tests, analyzer and the 8 vectors run here, full suite reported green by D). R part-way (e1c32c5); J has it committed (7a727c9), not reviewed.
-- FINAL P2 for D (c092a60, 4 GB, `os`, run alone; logs `~/n3dart/runs/dart3_*.log`), L = 4.072 GB, limit 6.309 GB:
-  random WA 2.275, file 6.186 GB (peak 6.253), RSS 466 MB, 1203 s; JSON WA 0.855, file 6.165 GB, RSS 459 MB, 920 s.
-  Meets G1 and G2. Used is 1.38x L; the rest is reusable free gaps. R and J still owe theirs.
+  rules in ceff981. Done in all three: R 2d43b84 (12 power-cut tests run here),
+  J a3b7c46, D cae1258. Vector rules and F-263..F-269 done; FINDINGS numbers of J and D must agree before a merge.
+- P2 4 GB at plain `os` (12-22; L = 4.072 GB, limit 6.309 GB; R d73ad6a, J a3b7c46, D c092a60). Compaction bytes identical in
+  R/J/D: 4,743,143,424 random, 1,670,496,256 JSON. R's and J's tools forced a flush per barrier before d73ad6a / a3b7c46.
+  random: WA R 2.285, J 2.231 (engine counters), D 2.275; peak file R 6.186, D 6.253, J 6.320 GB (OVER); RSS 909 / 785 / 466 MB; 452 / 557 / 1203 s.
+  JSON: WA R 0.855, J 0.827, D 0.855; peak file 6.165, 6.201, 6.165 GB; 267 / 562 / 920 s.
+  J breaks 01 §6's best-fit tie order (Pager.allocateUntracked). JSON GC: D 1,021,160,848, R and J 1,021,172,796; not explained.
 - Human 12-08: WA, memory and speed must be optimized hard in R+J+D (WA 1.x), and the
   three must run the same algorithm. Format/spec may change (unreleased). Decisions:
   file <= 1.5x live with value compression on by default, one value log with a write stream and a key-ordered GC-survivor stream (drop tiers/promotion/locality debt), algorithm
@@ -57,12 +58,12 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N3: R finishes power-cut safety and the vector rules; J does shrink and reruns the vectors; D is done; R and J check the
-   F-266 cases (raise mid-commit, mid-publish, page_count per slot). The remote is free: R and J each run P2 at 4 GB, `os`, random + JSON, one at a time. Then review the
-   branches and ask the human about merging them.
+1. N3: all three add the close rule (10 §10 step 4); J fixes the tie order; find where file placement and D's JSON GC bytes
+   first differ. Then one last P2 per language on its final commit, review the branches, ask the human about merging.
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: a clean close writes one more synced superblock when the other slot names pages past the end, so the file shrinks (10 §10).
 - 12-22: D fixed F-266 (9dfeabd): a nonce raise overwrote both superblock slots before one sync. JSON corpus hash confirmed, so D's P2 stands.
 - 12-22: human: G2 is judged as file <= 1.5x live + 3 vlog segments. D's final P2 meets it (random peak 6.253 of 6.309 GB).
 - 12-22: human: in-process visible_seq also advances at a step-D flush (10 §1, text only). R passes all vectors.
