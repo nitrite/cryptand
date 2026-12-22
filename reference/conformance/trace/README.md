@@ -30,6 +30,7 @@ compares bytes.
 - `checkpoint`: flush + full commit.
 - `reopen`: sync commit, close (10 §10), open.
 - `gc`: `collect()`; skipped while a snapshot is open.
+- `shrink`: `shrink()` as 01 §6 orders it: always one `sync` commit first.
 
 ## Runners
 

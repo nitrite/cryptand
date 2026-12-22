@@ -351,8 +351,17 @@ job abandoned at close removes nothing. After a crash the extent is ordinary
 free space. The tree-1 edits follow from the loop's schedule, so they are the
 same in every implementation.
 
-**Shrinking.** `compact()` relocates live extents downward and truncates. It is
-an ordinary sequence of commits and is interruptible.
+**Shrinking.** `shrink()` relocates live extents downward and truncates. It is
+a sequence of commits and is interruptible (CFF 2.0):
+
+1. finish the running maintenance jobs, then seal every open value-log segment;
+2. one ordinary `sync` commit, even when nothing will move: it forces step D and
+   runs `maintain()` after it, as any user commit does. If that leaves jobs
+   running, they are finished before step 3;
+3. move extents, then cut the tail. Every commit here is synced but is a
+   maintenance publish: no step D, no credit, no `maintain()`. How many there
+   are depends on where extents lie, which is not normative, so nothing in the
+   LSM or the value log may depend on it.
 
 **Tail truncation (CFF 2.0).** After a commit, while the extent ending at
 `page_count` is free and reclaimable, a writer MUST lower `page_count` past it
