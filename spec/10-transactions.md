@@ -28,8 +28,14 @@ superseded or deleted by a record with a seq also `≤ S.seq`. Because segments
 are immutable and every version carries its own seq (`04-segments.md` §1), a
 snapshot needs no locks, no copying and no coordination with writers.
 
-`visible_seq` in the superblock is the greatest seq that is committed and
-durable. A new reader takes `S.seq = visible_seq`.
+There are two values of `visible_seq` (CFF 2.0). **In the writer's process** it
+advances at step G of every commit, in every durability mode, to the last seq
+the commit covers: a snapshot taken after a commit returns sees that commit,
+memtable included, and `min_retained_seq` floors at it. **In the superblock** it
+is the greatest seq such that every record at or below it can be reached from
+that superblock's roots, i.e. the last step-D flush it carries; under `none` and
+`os` it can lag behind. A reader in another process takes the superblock's. The
+superblock's `min_retained_seq` is never above its `visible_seq`.
 
 ## 2. Concurrent write protocol
 
@@ -77,7 +83,7 @@ committer (one, background):
                   written; collapsing versions is compaction's job (04 §5)
   E. barrier      fdatasync
   F. superblock   write the slot not holding S (01 §1) with commit_id+1,
-                  visible_seq = the highest fully durable seq,
+                  visible_seq = the highest seq its roots reach (§1),
                   next_seq, and the new roots
   G. barrier      fdatasync; wake every writer waiting at or below visible_seq
 ```
@@ -606,8 +612,8 @@ the key index grows without bound while the value side looks healthy. The
 reference implementation measured exactly that shape — an aged scan's key-page
 count rising from 34 to 369 with its value-page count unchanged — when the
 watermark advanced only on an explicit commit and the workload never issued one.
-A conforming implementation advances `visible_seq` whenever a batch's records
-become durable, which for a single writer is the memtable flush of §2 step D.
+A conforming implementation advances the in-process `visible_seq` at every
+commit (§1), and compaction uses that one.
 
 A long-lived reader **pins space and pins versions** — and now also pins
 **value-log segments**, which a garbage collector would otherwise have freed. A

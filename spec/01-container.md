@@ -151,8 +151,10 @@ that is unsealed in `S`. Nothing else can have been written since `S` (§6).
 
 1. Walk every tree and the manifest from `U`'s roots. A referenced page or
    extent that is not new is unchanged since `S` and is not descended into.
-2. Every new page MUST lie inside the file, pass its `checksum` (and tag), and
-   carry `S.commit_id < commit_id ≤ U.commit_id`. The id is what exposes an old
+2. Every new page that has a page header (§3), a value-log segment's head
+   included, MUST lie inside the file, pass its `checksum` (and tag), and
+   carry `S.commit_id < commit_id ≤ U.commit_id`; a value-log head's
+   `crc_seed` MUST lie in the same range. The id is what exposes an old
    page still in a reused place, whose checksum is good. This covers every
    page of a new tree segment, and overflow chains.
 3. Every new blob MUST match its pointer's `crc32c`.
@@ -164,16 +166,21 @@ that is unsealed in `S`. Nothing else can have been written since `S` (§6).
 If all hold, `U` is used and nothing is lost: this is the process-crash case. If
 any fails, `S` is used, and everything past it is debris; it needs no check. If
 `S` is not a valid synced superblock, a failing `U` is reported as corruption.
-**Before its first unsynced superblock, a writer session MUST publish a synced
-one whose `commit_id` is the greatest id of either valid slot plus 2³²**, and so
-MUST a writer that fell back, before it writes anything else. A crash can leave
-pages of commits no superblock records; without the jump a later commit could
-reuse their ids, and rule 2 would accept them. This publish carries no batch,
-forces no step D, adds no credit and does not run `maintain()`. A session that
-only ever commits synced does not need it.
+**The session publish.** Before a writer session writes anything else to the
+file, in every durability mode, it MUST publish a synced superblock whose
+`commit_id` is the greatest id of either valid slot plus 2³². A crash can leave
+pages and value-log segments of commits no superblock records; without the jump
+a later commit could reuse their ids, and rules 2 and 4 would accept them. The
+same publish raises `next_nonce` on an encrypted file (`14-security.md` §4.1) and
+MAY carry the sealing of step 8 above. It carries no batch, forces no step D,
+adds no credit and does not run `maintain()`. A session that writes nothing does
+not need it.
 
 A reader that joins a live writer (`13-operations.md` §8) skips the check: no
-crash lies between that writer and its superblock. The work is bounded by `sync_window` (`10-transactions.md` §7), not by the
+crash lies between that writer and its superblock. A writer is live while it
+holds the writer lock. Such a reader may read a slot while it is being
+overwritten: a slot that fails its checksum is read again, and if it still fails
+the other slot is used, without reporting corruption. The work is bounded by `sync_window` (`10-transactions.md` §7), not by the
 database. A clean close is synced, so it is never needed after one.
 
 ## 3. Page header
@@ -312,10 +319,18 @@ most-reclaimable extents first.
 **Reclamation rule.** An extent freed at `commit_id = N` may be reallocated once
 `N ≤ min_retained_commit`, the greatest commit id such that no live reader holds
 a snapshot at or below it.
-**Nothing `S` references is reused** (CFF 2.0): an extent that `S` (§1) still
-references, i.e. one freed after `S` was published, MUST NOT be reallocated until
-a later synced superblock is written, whatever `min_retained_commit` says. When
-every commit is synced this adds nothing: `S` is the last superblock.
+**Nothing `S` references is reused** (CFF 2.0): an extent freed after `S` (§1) was published MUST NOT be reallocated until a
+later synced superblock is written, whatever `min_retained_commit` says. That
+includes an extent also allocated after `S`, unless nothing was written to it:
+§2.2 relies on every place being written at most once between two synced
+superblocks. When every commit is synced this adds nothing: `S` is the last
+superblock. "Reclaimable" below includes this rule.
+
+**An extent written across a synced superblock.** A superblock that is the first
+to name an extent whose writing began before `S` was published, such as the
+output of a job that spanned it, MUST itself be synced: the part written before
+`S` carries ids §2.2 takes for leftovers. Value-log appends are exempt, since
+the watermark in `S` separates old bytes from new.
 One exception: pages freed by a value-log seal trim (`04-segments.md` §6.2)
 are reclaimable in the commit that frees them, before that commit's
 allocations, since no snapshot can read past a segment's `bytes`.

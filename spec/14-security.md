@@ -282,11 +282,17 @@ puts the nonce inside the AAD (§5.2) at no cost.
 Three MUSTs follow, and all three are needed — any two of them leave a hole:
 
 1. **On open, before allocating anything, a writer MUST durably publish a
-   superblock whose `next_nonce` is `persisted_next_nonce + 2²⁰`.**
+   superblock whose `next_nonce` is `persisted_next_nonce + 2²⁰`.** This is the
+   session publish of `01-container.md` §2.2, one write for both; the persisted
+   value is the greatest of either valid slot.
 2. A writer allocates from `persisted_next_nonce` upward and MUST NOT reach the
    value it published.
 3. On reaching it, the writer MUST publish `published + 2²⁰` and only then
    continue.
+
+**Durably means synced, whatever mode the user's commits use** (CFF 2.0). A
+raise carried only by an unsynced superblock can be lost to a power cut while
+pages encrypted under it survive, and the next session would reuse their nonces.
 
 Walk a crash through it. A session opens at a persisted watermark *W*,
 publishes *W + 2²⁰*, and allocates somewhere inside `[W, W + 2²⁰)` before
