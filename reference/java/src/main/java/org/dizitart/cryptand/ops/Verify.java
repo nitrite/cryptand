@@ -590,6 +590,13 @@ public final class Verify {
                 report(e, "value-log segment " + s.segmentId);
                 continue;
             }
+            // 01 §2.2 rule 2: a new head's crc_seed lies in (S, U].
+            long uCommit = engine.superblock().commitId;
+            if (sCommit >= 0 && isNew(s.startPage) && (Long.compareUnsigned(head.crcSeed, sCommit) <= 0
+                    || Long.compareUnsigned(head.crcSeed, uCommit) > 0)) {
+                findings.add(new Finding(Kind.CORRUPTION, "new value-log segment " + s.segmentId + " has crc_seed "
+                        + Long.toUnsignedString(head.crcSeed) + ", outside (" + sCommit + ", " + uCommit + "] (01 §2.2)"));
+            }
             // Invariant 8b: a head page and a tree-7 entry that disagree on
             // identity is corruption, not a discrepancy to reconcile.
             // CFF 2.0: tree 7 carries `stream` (head byte 36), not heat or created_seq.
