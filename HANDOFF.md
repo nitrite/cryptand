@@ -3,7 +3,7 @@
 ## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: fbca8e5.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 5c5515e.
   F-261 (tail truncation) fixed in R b4a220f, J 0364d96, D 5861f03; all must keep both slots' page_count.
   Vectors at D 29863cb: R (2d43b84, also its own 3) and D (8bb5892) replayed here, all pass; J reports all 8 pass (11de2ed).
 - NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
@@ -64,6 +64,11 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-23 01:10 (recommended option, human away): two spec gaps found by running R's n3-mobile vectors in J and D. Key rotation starts with an
+  ordinary `sync` commit, then closes (R skipped maintain()); a backup seals nothing in the source (J did). 13 §2.1, §5.
+  R re-records n3-mobile-s1..s3 after its fix; the eight shared vectors and half-layout-os must not change.
+  Checked here: J fe5cbc0 mvn verify 485 tests, 0 failed, 13 skipped, 8 vectors; D 57e7371 8 vectors; both match half-layout-os.
+  D random P2 on 57e7371: WA 2.266, peak 6,185,238,528, 478 MB, 1011 s.
 - 12-23 00:40: human away; decisions go to the recommended option and are logged here. Closing lists sent to all three; P2 order J, R, D.
   J's whole-tree rewrites: 85 MB of ~36 GB at 4 GB random, left as is; N6 checks them at 40 GB. D's 6094986 checked here.
 - 12-23: human: the superblock carrying a collection's free is synced (04 §6.8), so its extent is reusable at once; G2 stays 1.5x + 3.
