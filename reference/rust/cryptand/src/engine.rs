@@ -892,9 +892,7 @@ impl Engine {
         // this changed on every run.
         if !read_only {
             e.attach_writer();
-            if e.sb.cipher != 0 {
-                e.publish_nonce_floor()?;
-            }
+            e.session_publish()?;
             e.seal_unsealed_vlog_segments()?;
         }
         e.events.push(StoreEvent::Opened);
@@ -1054,14 +1052,34 @@ impl Engine {
     /// panics, hands out nonces from a floor that was never published — which
     /// is precisely the crash-reuse hole §4.1 exists to close.
     fn publish_nonce_floor(&mut self) -> Result<()> {
+        self.publish_floor(false)
+    }
+
+    /// 01 §2.2 the session publish (ceff981): before a writer session writes
+    /// anything else, a synced superblock whose commit_id is the greatest of
+    /// either valid slot plus 2^32 — ids of a lost session's leftovers can
+    /// then never be reissued. On an encrypted file it is also 14 §4.1's
+    /// nonce raise: one write for both.
+    fn session_publish(&mut self) -> Result<()> {
+        self.publish_floor(true)
+    }
+
+    fn publish_floor(&mut self, session: bool) -> Result<()> {
         let durable = (self.sb.next_nonce, self.sb.commit_id, self.nonce_next, self.nonce_limit);
         let crypto = self.pager.crypto.as_ref().map(|c| (c.next, c.limit));
-        self.nonce_next = self.sb.next_nonce;
-        self.sb.next_nonce = self.sb.next_nonce.saturating_add(crate::security::NONCE_GAP);
-        self.nonce_limit = self.sb.next_nonce;
-        if let Some(c) = &mut self.pager.crypto {
-            c.next = self.nonce_next;
-            c.limit = self.nonce_limit;
+        if self.sb.cipher != 0 {
+            // 14 §4.1: the persisted value is the greatest of either slot.
+            self.nonce_next = self.sb.next_nonce;
+            self.sb.next_nonce = self.sb.next_nonce.saturating_add(crate::security::NONCE_GAP);
+            self.nonce_limit = self.sb.next_nonce;
+            if let Some(c) = &mut self.pager.crypto {
+                c.next = self.nonce_next;
+                c.limit = self.nonce_limit;
+            }
+        }
+        if session {
+            let top = self.pager.slot_ids.iter().copied().max().unwrap_or(0).max(self.sb.commit_id);
+            self.sb.commit_id = top.saturating_add(1 << 32) - 1;
         }
         // F-074: an empty commit — the last commit's roots and `page_count`,
         // the new floor, the *next* commit_id. With the same commit_id it
