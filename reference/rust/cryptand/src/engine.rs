@@ -446,6 +446,8 @@ pub struct Engine {
     pub(crate) in_maint: bool,
     /// `space_bound` as last computed: the writer's O(1) gate (maint.rs).
     pub(crate) space_bound_cache: u64,
+    /// 01 §6: `page_count` was lowered; truncate once a superblock names it.
+    tail_cut: bool,
     /// 04 §6.8: `job.entries`, reused across collection jobs (G3).
     pub(crate) gc_buf: Vec<crate::maint::GcEntry>,
     /// 01 §6 (CFF 2.0): placed, unpublished job outputs: start -> (pages,
@@ -624,6 +626,7 @@ impl Engine {
             running: Default::default(),
             in_maint: false,
             space_bound_cache: 0,
+            tail_cut: false,
             gc_buf: Vec::new(),
             held_outputs: Default::default(),
             closed: false,
@@ -831,6 +834,7 @@ impl Engine {
             running: Default::default(),
             in_maint: false,
             space_bound_cache: 0,
+            tail_cut: false,
             gc_buf: Vec::new(),
             held_outputs: Default::default(),
             closed: false,
@@ -3591,6 +3595,11 @@ impl Engine {
         let r = self.commit_inner(durability);
         self.committing = false;
         let id = r?;
+        // 01 §6: the tail cut in commit_inner is named by the superblock just
+        // written, so the file may now follow it (SHOULD).
+        if std::mem::take(&mut self.tail_cut) {
+            self.pager.truncate_to_page_count()?;
+        }
         // 10 §6.1–§6.2: after step G the batch earns credit and the committer
         // runs the maintenance loop. A commit the loop itself makes (a flush,
         // a publish, a collection batch) does neither.
@@ -3657,6 +3666,10 @@ impl Engine {
             self.write_vlog_stats(id)?;
         }
         self.flush_reserved()?;
+        // 01 §6 tail truncation: what the last commit left free and
+        // reclaimable at the end leaves `page_count` before tree 1 and the
+        // superblock are written, so both agree with the file.
+        self.tail_cut |= self.pager.cut_free_tail();
         // Trees the commit itself edits, published as roots below.
         self.persist_freelist()?;
         // F-222: no claim lands between this read and the superblock below.

@@ -459,6 +459,27 @@ impl Pager {
         }
     }
 
+    /// 01 §6 tail truncation: while the extent ending at `page_count` is free
+    /// and reclaimable, lower `page_count` past it. Returns whether it moved.
+    pub fn cut_free_tail(&mut self) -> bool {
+        let mut moved = false;
+        loop {
+            let end = self.page_count;
+            let tail = self
+                .free
+                .range(..=(self.min_retained_commit, u64::MAX))
+                .find(|(k, n)| k.1 + **n as u64 == end)
+                .map(|(k, _)| k.1);
+            match tail {
+                Some(start) => {
+                    self.cut_at(start);
+                    moved = true;
+                }
+                None => return moved,
+            }
+        }
+    }
+
     /// Moves the end of the file down to `end`: reclaimable extents at or past
     /// it leave the list, one straddling it is clipped. The caller has checked
     /// that nothing live, and nothing a retained commit can see, lies past it.
