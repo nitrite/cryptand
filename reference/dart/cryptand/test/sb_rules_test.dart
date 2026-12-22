@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
+import 'package:cryptand/src/security.dart' show kNonceGap, nonceGap;
 import 'package:test/test.dart';
 
 (int, int) _slots(String path, int ps) {
@@ -26,6 +27,7 @@ void main() {
   spatialCheck();
   mergedSession();
   vectorGraphCheck();
+  syncedPageCountRules();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -313,6 +315,96 @@ void vectorGraphCheck() {
     final c2 = db.collection('c')!;
     expect(c2.all.length, 5, reason: 'U was kept with a lost graph page');
     expect(c2.vectorIndexes.single.size, 5);
+    await db.engine.close();
+  });
+}
+
+/// F-261 two-slot rule: every valid slot names only pages the file holds.
+void _slotsFit(String path, int ps) {
+  final b = File(path).readAsBytesSync();
+  for (final off in [0, ps]) {
+    final sb = Superblock.tryDecode(Uint8List.sublistView(b, off, off + 4096));
+    if (sb == null) continue;
+    expect(sb.pageCount * ps, lessThanOrEqualTo(b.length),
+        reason: 'slot at $off names pages past the end');
+  }
+}
+
+void syncedPageCountRules() {
+  final cred = Uint8List.fromList(List.filled(32, 9));
+  Future<(String, Database)> grown() async {
+    final path =
+        '${Directory.systemTemp.createTempSync('sbpc-').path}/db.cryptand';
+    final db = await DatabaseFile.create(path,
+        credential: cred, kdf: Keyslot.kdfRaw);
+    await db.engine.put(16, CNitriteId(0), Uint8List(10));
+    await db.engine.commit(durability: Durability.sync);
+    return (path, db);
+  }
+
+  Future<void> growOs(Database db) async {
+    for (var i = 1; i <= 300; i++) {
+      await db.engine.put(16, CNitriteId(i), Uint8List(3000));
+    }
+    await db.engine.commit(durability: Durability.os);
+    await db.engine.flush(); // no WAL: a kill keeps only flushed data
+    await db.engine.commit(durability: Durability.os);
+  }
+
+  Future<void> shrinkSync(Database db) async {
+    for (var i = 1; i <= 300; i++) {
+      await db.engine.remove(16, CNitriteId(i));
+    }
+    for (var r = 0; r < 4; r++) {
+      await db.engine.commit(durability: Durability.sync);
+      await db.engine.compact();
+    }
+  }
+
+  test('F-266: a nonce raise sets syncedPageCount from its image', () async {
+    nonceGap = 64; // raises between os commits
+    try {
+      final (path, db) = await grown();
+      final e = db.engine;
+      var raises = 0;
+      var lastOs = false;
+      for (var i = 1; i <= 300; i++) {
+        final c = e.slotCeiling;
+        await e.put(16, CNitriteId(i), Uint8List(3000)); // value-log nonces
+        final raised = e.slotCeiling != c;
+        if (i % 2 == 0) {
+          await e.commit(durability: Durability.os);
+          lastOs = e.durabilityAchieved != Durability.sync;
+        }
+        if (raised && lastOs) {
+          raises++;
+          expect(e.syncedPageCount, e.superblock!.pageCount,
+              reason: 'raise $raises kept the old page count');
+        }
+      }
+      expect(raises, greaterThan(0), reason: 'no raise over an os U');
+      await e.commit(durability: Durability.os);
+      final ps = db.engine.store.pageSize;
+      await shrinkSync(db);
+      _slotsFit(path, ps);
+      await db.engine.close();
+    } finally {
+      nonceGap = kNonceGap;
+    }
+  });
+
+  test('F-266: the session publish of an accepted U sets syncedPageCount',
+      () async {
+    var (path, db) = await grown();
+    await growOs(db);
+    db.engine.multiproc?.sidecar?.close();
+    db.engine.onClose!(); // a kill: U stays, unsynced
+    db = await DatabaseFile.open(path, key: cred);
+    expect(db.engine.get(16, CNitriteId(300)), isNotNull, reason: 'U taken');
+    expect(db.engine.syncedPageCount, db.engine.superblock!.pageCount);
+    final ps = db.engine.store.pageSize;
+    await shrinkSync(db);
+    _slotsFit(path, ps);
     await db.engine.close();
   });
 }

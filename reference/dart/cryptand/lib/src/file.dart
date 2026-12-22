@@ -119,15 +119,17 @@ abstract final class DatabaseFile {
 
   /// M5 step 5, Rust `Engine::commit` step G: [Engine.commit] has written and
   /// synced the data; write the trees, sync them, write the superblock to
-  /// the slot `commit_id`'s parity names, and sync again. The other slot
-  /// keeps the previous commit for a crash in between.
+  /// the slot not holding S, the last synced superblock (01 §1, CFF 2.0),
+  /// and sync again if the commit is synced. S's slot is never overwritten,
+  /// so a crash in between leaves it intact.
   static void _publishInPlace(Database db) {
     final e = db.engine;
     final store = e.store;
     final raf = store.file!;
     var sb = _superblock(db, achieved: e.durabilityAchieved);
-    if (sb.commitId <= e.slotCeiling) {
-      // F-266: a nonce raise ran while the trees were written. This commit
+    while (sb.commitId <= e.slotCeiling) {
+      // F-266: a nonce raise ran while the trees were written (the rebuild
+      // writes pages too, so it can happen again: loop). This commit
       // takes the next id above it, synced: its earlier pages carry an id
       // at or below the raise's, which 01 §2.2 would reject in an unsynced U.
       e
@@ -1448,6 +1450,7 @@ abstract final class DatabaseFile {
       ..commitId = id
       ..needJump = false
       ..syncedSlot = slot
+      ..syncedPageCount = sb.pageCount // F-266: the image written, maybe U's
       ..slotCeiling = id
       ..writtenAtSync = bytesWrittenTo(raf);
     e.store
@@ -1488,6 +1491,7 @@ abstract final class DatabaseFile {
       ..superblock = Superblock.tryDecode(image)
       ..commitId = id
       ..syncedSlot = slot
+      ..syncedPageCount = sb.pageCount // F-266: the image written, maybe U's
       ..slotCeiling = id
       ..writtenAtSync = bytesWrittenTo(raf);
     e.store
