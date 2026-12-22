@@ -185,6 +185,9 @@ impl LevelPolicy {
 /// §5.2 — a compaction job, decomposable into steps of at most
 /// `compaction_step_bytes`, between which it can yield.
 pub struct CompactionJob {
+    /// 01 §6 (ceff981): the S its outputs began under. Named after a later
+    /// synced superblock, they must be named by a synced one.
+    begun_s: u64,
     pub inputs: Vec<SegmentRef>,
     pub target_level: u8,
     pub target_group: u8,
@@ -450,6 +453,8 @@ pub struct Engine {
     pub(crate) in_maint: bool,
     /// `space_bound` as last computed: the writer's O(1) gate (maint.rs).
     pub(crate) space_bound_cache: u64,
+    /// 01 §6: the next superblock first names an extent written across S.
+    next_sb_synced: bool,
     /// 01 §6: `page_count` was lowered; truncate once a superblock names it.
     tail_cut: bool,
     /// 04 §6.8: `job.entries`, reused across collection jobs (G3).
@@ -632,6 +637,7 @@ impl Engine {
             running: Default::default(),
             in_maint: false,
             space_bound_cache: 0,
+            next_sb_synced: false,
             tail_cut: false,
             gc_buf: Vec::new(),
             held_outputs: Default::default(),
@@ -853,6 +859,7 @@ impl Engine {
             running: Default::default(),
             in_maint: false,
             space_bound_cache: 0,
+            next_sb_synced: false,
             tail_cut: false,
             gc_buf: Vec::new(),
             held_outputs: Default::default(),
@@ -1731,6 +1738,11 @@ impl Engine {
             let codec = self.vlog_codec_of(p.segment_id)?;
             vlog::raw_value(rec.rflags, codec, rec.value)
         }
+    }
+
+    /// `S.commit_id`, the newest synced superblock (01 §1); 0 if none.
+    pub fn s_id(&self) -> u64 {
+        self.pager.s_slot().map_or(0, |i| self.pager.slot_ids[i])
     }
 
     /// Value-log segment `id`'s `crc_seed` (head offset 48), read once.
@@ -2935,6 +2947,7 @@ impl Engine {
         let cap_bytes = self.sb.segment_target_bytes as u64;
         let runs = RunCursor::of(&inputs);
         Ok(Some(CompactionJob {
+            begun_s: self.s_id(),
             inputs,
             target_level: target,
             target_group: group,
@@ -3191,6 +3204,9 @@ impl Engine {
     /// place concurrent compactions serialize, and it is microseconds.
     pub fn finish_compaction(&mut self, mut job: CompactionJob) -> Result<()> {
         self.arm()?;
+        if job.begun_s != self.s_id() && !job.outputs.is_empty() {
+            self.next_sb_synced = true;
+        }
         // CFF 2.0: the maintenance loop publishes each job itself (10 §6.2).
         if let Err(e) = self.rotate_output(&mut job) {
             self.abandon_compaction(job);
@@ -3666,6 +3682,15 @@ impl Engine {
         if !self.in_maint && matches!(durability, Durability::Sync | Durability::Full) {
             self.flush()?;
         }
+        // 10 §7 sync window (f0c4f7d) and 01 §6's spanning extents: a none
+        // or os commit publishes as sync — barriers only, no step D.
+        let durability = if durability < Durability::Sync
+            && (self.next_sb_synced || self.pager.written_since_s >= self.sb.vlog_segment_bytes as u64)
+        {
+            Durability::Sync
+        } else {
+            durability
+        };
         self.committing = true;
         let r = self.commit_inner(durability);
         self.committing = false;
@@ -3947,6 +3972,10 @@ impl Engine {
         self.durability_achieved = achieved.min(achieved2);
         // A failed flush makes no new S (01 §1): `?` above leaves it unsynced.
         self.pager.slot_synced[slot] = self.durability_achieved >= Durability::Sync;
+        if self.pager.slot_synced[slot] {
+            self.pager.written_since_s = 0;
+            self.next_sb_synced = false;
+        }
         let floor = self.pager.floor_asked();
         self.pager.set_floor(floor);
         self.sb.durability_achieved = self.durability_achieved as u8;

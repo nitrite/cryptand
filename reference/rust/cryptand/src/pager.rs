@@ -144,6 +144,8 @@ pub struct Pager {
     pub slot_synced: [bool; 2],
     /// The slot the newest superblock was written to or read from.
     pub last_slot: usize,
+    /// 10 §7: bytes written to the file since `S`, superblocks excluded.
+    pub written_since_s: u64,
     pub page_reads: u64,
     /// Reads issued by `read_at`, each one syscall (F-237's control).
     pub read_calls: u64,
@@ -285,6 +287,7 @@ impl Pager {
             slot_ids: [0; 2],
             slot_synced: [false; 2],
             last_slot: 1,
+            written_since_s: 0,
             page_reads: 0,
             read_calls: 0,
             page_writes: 0,
@@ -662,6 +665,9 @@ impl Pager {
             }
         }
         self.bytes_written_device += data.len() as u64;
+        if self.write_kind != WK_SB {
+            self.written_since_s += data.len() as u64;
+        }
         self.written_by_kind[self.write_kind] += data.len() as u64;
         match &mut self.file {
             Some(f) => {
