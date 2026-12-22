@@ -5195,6 +5195,11 @@ public final class Engine implements AutoCloseable {
     /** 01 §1: the slot holding S, the last synced superblock, and S's commit_id. */
     private int sSlot;
     private long sCommit;
+
+    /** Tools: the commit id of S, the last synced superblock. */
+    public long sCommitId() {
+        return sCommit;
+    }
     /** {@link Pager#bytesWritten()} when S was published: 10 §7's sync window. */
     private long bytesAtS;
     /** Set around a publish that MUST be synced whatever the mode. */

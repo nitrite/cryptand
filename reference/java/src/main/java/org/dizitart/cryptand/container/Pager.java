@@ -501,12 +501,18 @@ public final class Pager {
      * reallocated only once no live reader holds a snapshot at or below
      * {@code N}. Failing that, the file grows at {@code page_count}.
      */
+    /** Tools: every extent allocation, {start, pages}, when set. */
+    public java.util.List<long[]> allocTrace;
+
     public synchronized long allocate(int pages) {
         if (pages < 1) {
             throw new InvalidArgumentException("an extent is at least one page, asked for " + pages);
         }
         long at = allocateUntracked(pages);
         unpublished.put(at, pages);
+        if (allocTrace != null) {
+            allocTrace.add(new long[] {at, pages});
+        }
         return at;
     }
 
@@ -713,6 +719,9 @@ public final class Pager {
         long start = pageCount;
         pageCount += pages;
         unpublished.put(start, pages);
+        if (allocTrace != null) {
+            allocTrace.add(new long[] {start, pages});
+        }
         return start;
     }
 
