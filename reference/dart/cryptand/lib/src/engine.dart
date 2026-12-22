@@ -497,6 +497,7 @@ final class Engine {
 
   /// 10 §7: an os/none commit is upgraded to a synced superblock once this
   /// many bytes (superblocks excluded) were written since S.
+  bool get syncWindowDue => _syncWindowDue;
   bool get _syncWindowDue {
     final f = store.file;
     return f != null && bytesWrittenTo(f) - writtenAtSync >= vlog.segmentBytes;
@@ -716,6 +717,7 @@ final class Engine {
   /// 04 §6.7 `live_key_bytes` (superblock offset 200), exact.
   int liveKeyBytes = 0;
   Durability _maintDurability = Durability.sync;
+  Durability get maintDurability => _maintDurability; // tests
 
   /// Superblock `compaction_jobs` (04 §5.1).
   int compactionJobs = Profile.desktop.compactionJobs;
@@ -1444,6 +1446,9 @@ final class Engine {
   }
 
   int _commit(Durability durability) {
+    // 10 §7: maintenance commits take the mode the user asked for, not the
+    // one a window or rule upgraded it to.
+    final asked = durability;
     // B/C: barrier over the open value-log segments' tails BEFORE anything
     // names them (§2.3 invariant 1).
     //
@@ -1515,7 +1520,7 @@ final class Engine {
     if (!_inMaint) {
       _credit += (maintPace ?? profile.maintPace) * _batchLogical;
       _batchLogical = 0;
-      _maintDurability = durability;
+      _maintDurability = asked;
       _maintain();
       afterCommit?.call();
     }

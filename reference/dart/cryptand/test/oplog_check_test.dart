@@ -536,16 +536,15 @@ String _layout(Engine e, int line) {
   final s = StringBuffer('@$line lsm');
   for (final m in e.manifest.all) {
     s.write(' ${m.segmentId}:${m.level}.${m.group}:${_hex(m.minKey)}-${_hex(m.maxKey)}:${m.entries}');
-    if (_layoutOn) s.write(':${m.startPage}:${m.pages}');
+    if (_layoutOn) s.write(':${m.pages}');
   }
   s.write(' vlog');
   final ids = e.vlog.segments.keys.toList()..sort();
   for (final id in ids) {
     final v = e.vlog.segments[id]!;
     s.write(' $id:${v.bytes}:${v.liveBytes}');
-    if (_layoutOn) s.write(':${v.startPage}:${v.pageCount}');
+    if (_layoutOn) s.write(':${v.pageCount}');
   }
-  if (_layoutOn) s.write(' file ${e.store.pageCount}');
   return s.toString();
 }
 

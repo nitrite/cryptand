@@ -17,6 +17,30 @@ Uint8List _k(String s) => Uint8List.fromList(s.codeUnits);
 String _s(Uint8List b) => String.fromCharCodes(b);
 
 void main() {
+  test('01 §6: best-fit ties go to the lowest commit_id, then start_page; '
+      'a split remainder keeps its tag', () {
+    final s = PageStore();
+    final a = s.allocExtent(4), b = s.allocExtent(4);
+    s.allocExtent(1);
+    final c = s.allocExtent(4);
+    s.allocExtent(1);
+    final d = s.allocExtent(6);
+    s.allocExtent(1);
+    s.published();
+    s.commitId = 5;
+    s.freeExtent(c, 4); // tag 4, freed before a
+    s.freeExtent(a, 4); // tag 4
+    s.freeExtent(d, 6); // tag 4
+    s.commitId = 4;
+    s.freeExtent(b, 4); // tag 3: oldest, though not the lowest start
+    s
+      ..commitId = 10
+      ..minRetainedCommit = 100;
+    expect([for (var i = 0; i < 3; i++) s.allocExtent(4)], [b, a, c]);
+    expect(s.allocExtent(3), d, reason: 'smallest fit is the 6-page extent');
+    expect(s.allocExtent(3), d + 3, reason: 'the remainder, still free');
+  });
+
   group('CowTree', () {
     test('an empty tree has root 0 and reads nothing', () {
       final t = CowTree(PageStore(), treeId: TreeId.catalog);

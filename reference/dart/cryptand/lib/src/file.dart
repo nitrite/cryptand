@@ -127,6 +127,12 @@ abstract final class DatabaseFile {
     final store = e.store;
     final raf = store.file!;
     var sb = _superblock(db, achieved: e.durabilityAchieved);
+    // 10 §7: `w` read after this commit's own tree pages are written, just
+    // before the superblock, so no commit passes the window unsynced.
+    if (e.durabilityAchieved.code < Durability.sync.code && e.syncWindowDue) {
+      e.durabilityAchieved = Durability.sync;
+      sb = _superblock(db, achieved: Durability.sync);
+    }
     while (sb.commitId <= e.slotCeiling) {
       // F-266: a nonce raise ran while the trees were written (the rebuild
       // writes pages too, so it can happen again: loop). This commit

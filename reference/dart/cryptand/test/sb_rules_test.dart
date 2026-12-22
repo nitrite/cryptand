@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
+import 'package:cryptand/src/cow.dart' show bytesWrittenTo;
 import 'package:cryptand/src/security.dart' show kNonceGap, nonceGap;
 import 'package:test/test.dart';
 
@@ -31,6 +32,7 @@ void main() {
   reopenSlotCheck();
   cleanCloseTail();
   superblockConstants();
+  syncWindowTiming();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -512,6 +514,25 @@ void superblockConstants() {
             .header
             .filterBitsPerKey,
         13);
+    await e.close();
+  });
+}
+
+void syncWindowTiming() {
+  test('10 §7: w is read after the tree pages; maintenance keeps the asked mode',
+      () async {
+    final (_, e) = await _fresh(64 << 20);
+    await e.put(16, CNitriteId(1), Uint8List(9000)); // a value-log append
+    e.vlog.flushTails(); // its bytes written before step E
+    final f = e.store.file!;
+    // One byte short of the window: only the commit's tree pages cross it.
+    e.writtenAtSync = bytesWrittenTo(f) - e.vlog.segmentBytes + 1;
+    expect(e.syncWindowDue, isFalse);
+    await e.commit(durability: Durability.os);
+    expect(e.durabilityAchieved, Durability.sync);
+    expect(e.store.syncedCommit, e.commitId);
+    expect(e.maintDurability, Durability.os,
+        reason: 'the asked mode, not the window-upgraded one');
     await e.close();
   });
 }
