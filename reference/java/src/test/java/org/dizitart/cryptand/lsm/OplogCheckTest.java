@@ -365,12 +365,14 @@ class OplogCheckTest {
                     e.unpin(s);
                 }
                     break;
-                case "commit": case "checkpoint": e.commitNow(true); break;
-                case "compact": {
-                    e.compact();
-                    e.collectIfNeeded(); // Rust's compact runs GC while over debt
+                // trace/README: commit forces step D only for sync/full; checkpoint is flush + full.
+                case "commit": {
+                    String d = j.get("d").asText();
+                    e.commitNow(d.equals("sync") || d.equals("full"));
                 }
                     break;
+                case "checkpoint": e.commitNow(true); break;
+                case "compact": e.compact(); break;
                 case "shrink": e.shrink(); break;
                 case "ttl_advance": clock += j.get("ms").asLong(); break;
                 // M2.2's maintenance ops: no model effect; skipped where they do
@@ -406,7 +408,8 @@ class OplogCheckTest {
                 case "backup": {
                     Path dest = path.resolveSibling(path.getFileName() + ".bak");
                     Files.deleteIfExists(dest);
-                    org.dizitart.cryptand.ops.Backup.full(e, dest, encrypted
+                    // The file's cipher, not the log's: a decrypt waits for pinned segments (14 §8.3).
+                    org.dizitart.cryptand.ops.Backup.full(e, dest, e.superblock().cipher != 0
                             ? org.dizitart.cryptand.ops.Backup.Mode.CIPHERTEXT_COPY
                             : org.dizitart.cryptand.ops.Backup.Mode.PLAINTEXT, false);
                 }
@@ -434,7 +437,7 @@ class OplogCheckTest {
                 default: throw new Diverged("unknown op " + j.get("op"));
             }
             if (maintain) {
-                e.maintain();
+                // CFF 2.0: the loop runs inside commits (10 §6.2); nothing to add between ops.
             }
             // Nothing below the published visible_seq can be snapshotted again.
             Long floor = history.floorKey(Snapshot.of(e.superblock()).seq());
@@ -458,7 +461,7 @@ class OplogCheckTest {
                     .append(hex(m.minKey)).append('-').append(hex(m.maxKey)).append(':').append(m.entryCount);
         }
         s.append(" vlog");
-        List<VlogStats> v = new ArrayList<>(e.vlog().allStats());
+        List<VlogStats> v = new ArrayList<>(e.vlog().currentStats());
         v.sort(java.util.Comparator.comparingLong(x -> x.segmentId));
         for (VlogStats x : v) {
             if (x.lastGcSeq == 0) {

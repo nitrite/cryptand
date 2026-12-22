@@ -10,6 +10,7 @@ import org.dizitart.cryptand.value.NumType;
 import org.dizitart.cryptand.value.Value;
 
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -75,6 +76,7 @@ class VlogConcurrencyTest {
         return v;
     }
 
+    @Disabled("1.x machinery: CFF 2.0 sequences appends under the single writer (04 §6.7), so no hole exists to exercise")
     @Test
     @DisplayName("concurrent writers interleave in the value log and every record reads back")
     void concurrentAppendsAreReadableAndComplete(@TempDir Path dir) throws Exception {

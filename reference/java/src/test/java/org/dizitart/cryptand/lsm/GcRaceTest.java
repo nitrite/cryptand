@@ -3,6 +3,7 @@ package org.dizitart.cryptand.lsm;
 import org.dizitart.cryptand.container.Superblock;
 import org.dizitart.cryptand.key.Cke;
 import org.dizitart.cryptand.value.Value;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -304,7 +305,7 @@ class GcRaceTest {
             e.batch().remove(1, key(2, k)).commit();
         }
         e.commitNow(true);
-        e.clusterIfNeeded(); // recounts liveness, so collection picks the segment
+        // CFF 2.0: liveness is counted at write time (04 §6.7); nothing to recount.
         Thread[] gc = new Thread[1];
         Engine first = e;
         Engine.afterEntriesHook = () -> {
@@ -361,8 +362,7 @@ class GcRaceTest {
         e.commitNow(true);
         long before = e.superblock().visibleSeq;
         long gc = e.bytesWrittenGc();
-        e.requestLivenessScan(); // F-240: only compaction drops count otherwise
-        e.collectIfNeeded();
+        e.collect(); // 10 §6.2: ignores the space trigger (zeros compress below it)
         assertTrue(e.bytesWrittenGc() > gc, "GC moved nothing; the test needs it to");
         // A cursor registers the old seq, as a snapshot pinned mid-GC would;
         // point reads check the segment's watermark in tree 7.
@@ -402,8 +402,7 @@ class GcRaceTest {
         clock[0] = 2000; // the entry expires
         e.commitNow(true);
         long gc = e.bytesWrittenGc();
-        e.requestLivenessScan(); // F-240: only compaction drops count otherwise
-        e.collectIfNeeded();
+        e.collect(); // 10 §6.2: ignores the space trigger (zeros compress below it)
         e.commitNow(true);
         assertTrue(e.vlog().allStats().stream().noneMatch(st -> st.segmentId == 1),
                 "segment 1 was not collected; the test needs it to be (GC moved " + (e.bytesWrittenGc() - gc) + " bytes)");

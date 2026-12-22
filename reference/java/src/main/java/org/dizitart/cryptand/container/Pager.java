@@ -427,6 +427,22 @@ public final class Pager {
         this.readCeiling = commitId;
     }
 
+    /**
+     * F-220: a reader whose pages lie past the file's end saw the writer cut
+     * them (01 §6 tail truncation, a seal trim): reclaimed, as a reused page.
+     */
+    private void readRaw(long pos, byte[] b, int off, int len) {
+        try {
+            file.readFully(pos, b, off, len);
+        } catch (CorruptionException x) {
+            if (readCeiling != Long.MAX_VALUE && String.valueOf(x.getMessage()).startsWith("short read")) {
+                throw new CorruptionException("offset " + pos + " is past the file's end: reclaimed under"
+                        + " this reader (13 §8): reopen", pos / Math.max(1, pageSize), null);
+            }
+            throw x;
+        }
+    }
+
     /** F-220: every page a snapshot reaches was written at or before it. */
     public void checkCeiling(long pageId, PageHeader h) {
         if (Long.compareUnsigned(h.commitId, readCeiling) > 0) {
@@ -800,7 +816,7 @@ public final class Pager {
         pageReads.incrementAndGet();
         byte[] page = new byte[pageSize];
         checkInFile(pageId);
-        file.readFully(offsetOf(pageId), page, 0, pageSize);
+        readRaw(offsetOf(pageId), page, 0, pageSize);
         PageHeader h = PageHeader.verify(page, pageId);
         checkCeiling(pageId, h);
         byte[] payload = decodePayload(page, h, pageId);
@@ -827,7 +843,7 @@ public final class Pager {
             pageReads.incrementAndGet();
             byte[] page = new byte[pageSize];
             checkInFile(pageId);
-            file.readFully(offsetOf(pageId), page, 0, pageSize);
+            readRaw(offsetOf(pageId), page, 0, pageSize);
             PageHeader h = PageHeader.verify(page, pageId);
             checkCommit(pageId, h, headCommit);
             hit = decodePayload(page, h, pageId);
@@ -909,7 +925,7 @@ public final class Pager {
         pageReads.incrementAndGet();
         byte[] page = new byte[pageSize];
         checkInFile(pageId);
-        file.readFully(offsetOf(pageId), page, 0, pageSize);
+        readRaw(offsetOf(pageId), page, 0, pageSize);
         PageHeader h = PageHeader.verify(page, pageId);
         checkCommit(pageId, h, headCommit);
         byte[] payload = decodePayload(page, h, pageId);
@@ -1006,12 +1022,12 @@ public final class Pager {
                 // newest record can be short. Read exactly what was asked for
                 // and cache nothing: the page is still being filled.
                 pageReads.incrementAndGet();
-                file.readFully(abs, dst, dstOff + copied, n);
+                readRaw(abs, dst, dstOff + copied, n);
             } else {
                 cacheMisses.incrementAndGet();
                 pageReads.incrementAndGet();
                 page = new byte[pageSize];
-                file.readFully(pageId * (long) pageSize, page, 0, pageSize);
+                readRaw(pageId * (long) pageSize, page, 0, pageSize);
                 admit(pageId, page);
                 System.arraycopy(page, within, dst, dstOff + copied, n);
             }
@@ -1039,7 +1055,7 @@ public final class Pager {
         pageReads.incrementAndGet();
         byte[] page = new byte[pageSize];
         checkInFile(pageId);
-        file.readFully(offsetOf(pageId), page, 0, pageSize);
+        readRaw(offsetOf(pageId), page, 0, pageSize);
         admit(pageId, page);
         return page;
     }

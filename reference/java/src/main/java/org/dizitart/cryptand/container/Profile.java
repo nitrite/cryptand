@@ -37,17 +37,17 @@ public enum Profile {
     /** 0 — the constants were set individually and match no named profile. */
     CUSTOM(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
 
-    MOBILE(1, 4096, 1, 1024, 65536, 2, 4, 2, 1, 2 * 1024 * 1024, 4 * 1024 * 1024,
-            12, 10, 120, 20, 128, 8, 4 * 1024 * 1024),
+    MOBILE(1, 4096, 1, 64, 65536, 2, 4, 2, 1, 2 * 1024 * 1024, 4 * 1024 * 1024,
+            12, 10, 150, 4, 128, 8, 4 * 1024 * 1024),
 
-    TABLET(2, 4096, 2, 1024, 131072, 4, 6, 3, 2, 8 * 1024 * 1024, 16 * 1024 * 1024,
-            14, 10, 130, 20, 256, 8, 16 * 1024 * 1024),
+    TABLET(2, 4096, 2, 64, 131072, 4, 6, 3, 2, 8 * 1024 * 1024, 16 * 1024 * 1024,
+            14, 10, 150, 4, 256, 8, 16 * 1024 * 1024),
 
-    DESKTOP(3, 8192, 8, 2048, 262144, 4, 4, 4, 2, 32 * 1024 * 1024, 64 * 1024 * 1024,
-            16, 10, 150, 20, 256, 25, 64 * 1024 * 1024),
+    DESKTOP(3, 8192, 8, 64, 262144, 4, 4, 4, 2, 32 * 1024 * 1024, 64 * 1024 * 1024,
+            16, 10, 150, 4, 256, 25, 64 * 1024 * 1024),
 
-    SERVER(4, 16384, 32, 4096, 262144, 8, 10, 6, 3, 128 * 1024 * 1024, 256 * 1024 * 1024,
-            16, 10, 150, 25, 1024, 100, 512 * 1024 * 1024);
+    SERVER(4, 16384, 32, 64, 262144, 8, 10, 6, 3, 128 * 1024 * 1024, 256 * 1024 * 1024,
+            16, 10, 150, 4, 1024, 100, 512 * 1024 * 1024);
 
     private final int id;
     private final int pageSize;
@@ -121,6 +121,26 @@ public enum Profile {
      */
     public int vlogMin() {
         return vlogMin;
+    }
+
+    /** 12 §1 "memtable budget (total)"; CUSTOM takes MOBILE's. */
+    public long memtableBudget() {
+        switch (this) {
+            case TABLET: return 8L << 20;
+            case DESKTOP: return 32L << 20;
+            case SERVER: return 256L << 20;
+            default: return 2L << 20;
+        }
+    }
+
+    /** 12 §1 {@code compaction_step_bytes}; CUSTOM takes MOBILE's. */
+    public long compactionStepBytes() {
+        switch (this) {
+            case TABLET: return 1L << 20;
+            case DESKTOP: return 8L << 20;
+            case SERVER: return 32L << 20;
+            default: return 256L << 10;
+        }
     }
 
     public int blobThreshold() {

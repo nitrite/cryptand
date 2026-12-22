@@ -598,8 +598,8 @@ class EngineTest {
             for (int i = 0; i < 500; i++) {
                 e.batch().put(TREE, key(i), val("u" + i)).commit();
             }
-            e.commitNow();
-            e.maintain();
+            e.commitNow(true); // 2.0: a forced flush, then compact() (10 §6.2)
+            e.compact();
             assertTrue(e.compactionCount() > 0, "something compacted");
             for (int i = 0; i < 2000; i++) {
                 String want = i < 500 ? "u" + i : "v" + i;

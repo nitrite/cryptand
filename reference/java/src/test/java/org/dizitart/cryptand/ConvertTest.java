@@ -282,7 +282,9 @@ class ConvertTest {
             while (e.convertStep()) {
                 // until nothing plaintext remains
             }
-            assertTrue(e.fullyEncrypted());
+            // 14 §8.3 (36a2642): pinned versions stay in their plaintext retired
+            // segments, so CONVERTING waits for the snapshot.
+            assertTrue(!e.fullyEncrypted(), "CONVERTING waits for the pin");
             for (int i = 0; i < N; i++) {
                 assertArrayEquals(value(i), e.get(T, key(i), snap.seq(), 0), "encrypted, snapshot: key " + i);
             }
@@ -310,6 +312,8 @@ class ConvertTest {
                 }
             }
             e.unpin(snap);
+            e.commitNow(true); // the pin is gone: the last decrypt finishes
+            assertEquals(0, e.superblock().cipher, "decrypt finished once the snapshot was released");
         } finally {
             e.close();
         }

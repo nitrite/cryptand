@@ -87,6 +87,8 @@ public final class Vlog {
         long records;
         long liveBytes;
         long liveRecords;
+        long liveRaw;
+        long publishedLiveRaw;
         /** What the last publish already folded into tree 7, so a republish adds a delta. */
         long publishedLiveBytes;
         long publishedLiveRecords;
@@ -294,7 +296,7 @@ public final class Vlog {
 
     /** Appends one record to the hot tier, routed by heat class. */
     public VlogPointer append(VlogSegment.Record rec, int heatClass) {
-        return write(reserve(true, heatClass, rec));
+        return write(reserve(true, heatClass, rec), rec);
     }
 
     /**
@@ -303,7 +305,7 @@ public final class Vlog {
      * which may skip the hot tier and the promotion write entirely.
      */
     public VlogPointer appendCold(VlogSegment.Record rec) {
-        return write(reserve(false, 0, rec));
+        return write(reserve(false, 0, rec), rec);
     }
 
     /**
@@ -326,11 +328,11 @@ public final class Vlog {
      * first time it was tried: without it a completed write behind an earlier
      * in-flight one was rejected by its own reader.
      */
-    private VlogPointer write(Reservation r) {
+    private VlogPointer write(Reservation r, VlogSegment.Record rec) {
         try {
             pager.writeAt(pager.offsetOf(r.open().seg.startPage) + r.offset(), r.record());
         } catch (RuntimeException x) {
-            abandon(r);
+            abandon(r, rec.key().length + rec.value().length);
             throw x;
         }
         completeWrite(r);
@@ -344,12 +346,13 @@ public final class Vlog {
      */
     // ponytail: tail-only rollback; mark mid-segment debris if concurrent
     // writers ever meet a full device.
-    private synchronized void abandon(Reservation r) {
+    private synchronized void abandon(Reservation r, long raw) {
         Open o = r.open();
         if (o.tail.compareAndSet(r.end(), r.offset())) {
             o.records--;
             o.liveBytes -= r.size();
             o.liveRecords--;
+            o.liveRaw -= raw;
         }
     }
 
@@ -420,6 +423,7 @@ public final class Vlog {
         open.records++;
         open.liveBytes += size;
         open.liveRecords++;
+        open.liveRaw += rec.key().length + rec.value().length;
 
         byte[] sortKey = Ikey.userKey(treeId, cke);
         if (open.lastSortKey != null && BtreePage.memcmp(open.lastSortKey, sortKey) > 0) {
@@ -596,6 +600,20 @@ public final class Vlog {
     public synchronized void retire(VlogStats st, long commit) {
         statsTree.remove(VlogStats.key(st.segmentId));
         retired.put(st.segmentId, new Retired(st, commit));
+    }
+
+    /** Whether a retired segment a snapshot may still read has this framing (14 §8.3). */
+    public synchronized boolean retiredIn(boolean encrypted) {
+        for (Retired r : retired.values()) {
+            VlogSegment seg = known.get(r.stats().segmentId);
+            if (seg == null) {
+                seg = readHead(pager, r.stats().startPage);
+            }
+            if ((seg.encrypted != 0) == encrypted) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Forgets segments retired at or before {@code oldestReaderCommit}. */
@@ -873,6 +891,10 @@ public final class Vlog {
                 : VlogSegment.decodeRecord(buf, 0, buf.length, seg.codec);
     }
 
+    synchronized boolean isOpen(long id) {
+        return openOf(id) != null;
+    }
+
     private Open openOf(long id) {
         for (Open o : hot.values()) {
             if (o.seg.segmentId == id) {
@@ -951,6 +973,167 @@ public final class Vlog {
         if (cold != null) {
             publish(cold, false);
         }
+        foldPending();
+    }
+
+    /** Folds the superseded counts into tree 7's sealed segments (committed with the next commit). */
+    private void foldPending() {
+        for (Long id : new ArrayList<>(pendingDead.keySet())) {
+            if (statsTree.get(VlogStats.key(id)) == null || openOf(id) != null) {
+                if (openOf(id) == null) {
+                    pendingDead.remove(id); // freed already: nothing to decrement
+                }
+                continue; // an open segment's fold happens at its publish
+            }
+            VlogStats s = existing(id);
+            foldDead(s);
+            statsTree.put(s.key(), Cve.encode(s.toValue()));
+        }
+    }
+
+    /** 04 §6.7: {bytes, raw, records} superseded since the last publish, per segment. */
+    private final Map<Long, long[]> pendingDead = new HashMap<>();
+    /** Subtractions whose write is still only in the memtable: {seq, segment, bytes, raw, records}. */
+    private final List<long[]> unflushed = new ArrayList<>();
+    private long flushedSeq;
+
+    synchronized long flushedSeq() {
+        return flushedSeq;
+    }
+
+    /** Every write at or below {@code through} is now in a segment. */
+    public synchronized void markFlushed(long through) {
+        if (through <= flushedSeq) {
+            return;
+        }
+        flushedSeq = through;
+        unflushed.removeIf(u -> {
+            if (u[0] > through) {
+                return false;
+            }
+            long[] d = pendingDead.computeIfAbsent(u[1], k -> new long[3]);
+            d[0] += u[2];
+            d[1] += u[3];
+            d[2] += u[4];
+            return true;
+        });
+    }
+
+    /**
+     * 04 §6.7: a write superseded the record at {@code p}; it leaves its
+     * segment's counters in the commit that publishes the write. {@code sign}
+     * -1 takes back a count (a GC move whose condition failed).
+     */
+    public synchronized void countDead(VlogPointer p, long raw, int sign) {
+        countDead(p, raw, sign, 0);
+    }
+
+    /**
+     * As {@link #countDead(VlogPointer, long, int)} for a write at {@code seq}:
+     * tree 7 takes the subtraction only once that write is in a segment, or a
+     * crash under none/os would keep the count and lose the write, understating
+     * a live record (FaultTest). The in-memory view applies it at once.
+     */
+    public synchronized void countDead(VlogPointer p, long raw, int sign, long seq) {
+        if (seq > flushedSeq) {
+            unflushed.add(new long[]{seq, p.segmentId(), sign * (long) p.len(), sign * raw, sign});
+            return;
+        }
+        long[] d = pendingDead.computeIfAbsent(p.segmentId(), k -> new long[3]);
+        d[0] += sign * (long) p.len();
+        d[1] += sign * raw;
+        d[2] += sign;
+    }
+
+    private void foldDead(VlogStats s) {
+        long[] d = pendingDead.remove(s.segmentId);
+        if (d != null) {
+            // Clamped at 0, as Dart's markDead: an expired newest version can be
+            // dropped after a newer write already counted it (04 §6.7).
+            s.liveBytes = Math.max(0, s.liveBytes - d[0]);
+            s.liveRaw = Math.max(0, s.liveRaw - d[1]);
+            s.liveRecords = Math.max(0, s.liveRecords - d[2]);
+        }
+    }
+
+    /**
+     * Tree 7 as the next commit will write it: open segments at their
+     * watermark, every superseded count applied. What the schedule (10 §6.1)
+     * and the trace read.
+     */
+    public synchronized List<VlogStats> currentStats() {
+        List<VlogStats> out = allStats();
+        java.util.Set<Long> have = new java.util.HashSet<>();
+        for (VlogStats s : out) {
+            have.add(s.segmentId);
+        }
+        List<Open> opens = new ArrayList<>(hot.values());
+        if (cold != null) {
+            opens.add(cold);
+        }
+        for (Open o : opens) {
+            if (!have.contains(o.seg.segmentId)) { // opened since the last commit
+                VlogStats s = new VlogStats();
+                s.segmentId = o.seg.segmentId;
+                s.startPage = o.seg.startPage;
+                s.pages = o.seg.pages;
+                s.tier = o.seg.tier;
+                out.add(s);
+            }
+        }
+        for (VlogStats s : out) {
+            Open o = openOf(s.segmentId);
+            if (o != null) {
+                s.bytes = o.watermark - o.seg.dataOffset;
+                s.records = o.records;
+                s.liveBytes += o.liveBytes - o.publishedLiveBytes;
+                s.liveRecords += o.liveRecords - o.publishedLiveRecords;
+                s.liveRaw += o.liveRaw - o.publishedLiveRaw;
+                long[] d = pendingDead.get(s.segmentId);
+                if (d != null) {
+                    s.liveBytes = Math.max(0, s.liveBytes - d[0]);
+                    s.liveRaw = Math.max(0, s.liveRaw - d[1]);
+                    s.liveRecords = Math.max(0, s.liveRecords - d[2]);
+                }
+            }
+        }
+        for (long[] u : unflushed) {
+            for (VlogStats st : out) {
+                if (st.segmentId == u[1]) {
+                    st.liveBytes = Math.max(0, st.liveBytes - u[2]);
+                    st.liveRaw = Math.max(0, st.liveRaw - u[3]);
+                    st.liveRecords = Math.max(0, st.liveRecords - u[4]);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** {@link #liveRawTotal()} with the unflushed subtractions too: the in-memory {@code L}. */
+    public synchronized long liveRawCurrent() {
+        long t = liveRawTotal();
+        for (long[] u : unflushed) {
+            t -= u[3];
+        }
+        return t;
+    }
+
+    /** Σ live_raw over tree 7, published or pending (04 §6.7 {@code L}). */
+    public synchronized long liveRawTotal() {
+        long t = 0;
+        for (VlogStats s : allStats()) {
+            t += s.liveRaw;
+        }
+        for (Open o : hot.values()) {
+            t += o.liveRaw - o.publishedLiveRaw;
+        }
+        if (cold != null) {
+            t += cold.liveRaw - cold.publishedLiveRaw;
+        }
+        for (long[] d : pendingDead.values()) {
+            t -= d[1];
+        }
+        return t;
     }
 
     private void publish(Open o, boolean sealNow) {
@@ -987,8 +1170,11 @@ public final class Vlog {
         // never be collected, because its liveness never falls.
         s.liveBytes += o.liveBytes - o.publishedLiveBytes;
         s.liveRecords += o.liveRecords - o.publishedLiveRecords;
+        s.liveRaw += o.liveRaw - o.publishedLiveRaw;
         o.publishedLiveBytes = o.liveBytes;
         o.publishedLiveRecords = o.liveRecords;
+        o.publishedLiveRaw = o.liveRaw;
+        foldDead(s);
         s.tier = o.seg.tier;
         s.heat = o.seg.heatClass;
         s.createdSeq = o.seg.createdSeq;
@@ -1165,6 +1351,7 @@ public final class Vlog {
     }
 
     public synchronized List<VlogStats> allStats() {
+        foldPending(); // 04 §6.7: what the schedule reads includes writes not yet committed
         List<VlogStats> out = new ArrayList<>();
         for (Map.Entry<byte[], byte[]> e : statsTree.map().entrySet()) {
             out.add(VlogStats.fromValue(e.getKey(), Cve.decode(e.getValue())));
