@@ -72,6 +72,14 @@ public final class P2 {
     }
 
     static long filePeak;
+    static long loadEng;
+
+    /** Bytes the engine wrote: value log, GC, flush, compaction, copy-on-write pages. */
+    static long engineBytes() {
+        Engine e = engine;
+        return e.bytesWrittenValue() + e.bytesWrittenGc() + e.bytesWrittenFlush() + e.bytesWrittenCompaction()
+                + e.pager().pageBytesWritten();
+    }
 
     private static void fill(long i, long rev, byte[] buf) {
         long s = (i * 0x9E3779B97F4A7C15L) ^ (rev * 0xD1B54A32D192ED03L) | 1;
@@ -161,7 +169,7 @@ public final class P2 {
                     inBatch = 0;
                 }
                 if ((i + 1) % BARRIER == 0) {
-                    e.commitNow();
+                    e.commitNow(false); // unforced: step D only over budget (10 §2.1.1)
                     filePeak = Math.max(filePeak, Files.size(path)); // G2: every batch
                 }
                 if ((i + 1) % loadEvery == 0) {
@@ -173,10 +181,11 @@ public final class P2 {
                 b = e.batch();
                 inBatch = 0;
             }
-            e.commitNow();
+            e.commitNow(false); // unforced: step D only over budget (10 §2.1.1)
             report("load", n, path, t0);
             loadLogical = logical;
             loadDev = deviceWritten(true) - dev0;
+            loadEng = engineBytes();
             long total = n * mult;
             long every = Math.max(1, total / 60);
             long seed = 0x51EDC0DEL;
@@ -193,7 +202,7 @@ public final class P2 {
                     filePeak = Math.max(filePeak, Files.size(path)); // G2: every batch
                 }
                 if ((op + 1) % BARRIER == 0) {
-                    e.commitNow();
+                    e.commitNow(false); // unforced: step D only over budget (10 §2.1.1)
                     filePeak = Math.max(filePeak, Files.size(path));
                 }
                 if ((op + 1) % every == 0) {
@@ -203,8 +212,12 @@ public final class P2 {
             if (inBatch > 0) {
                 b.commit();
             }
-            e.commitNow();
+            e.commitNow(false); // unforced: step D only over budget (10 §2.1.1)
             report("final", n + total, path, t0);
+            long eng = engineBytes();
+            System.out.printf("engine_wa_load=%.3f engine_wa_steady=%.3f engine_wa_total=%.3f%n",
+                    (double) loadEng / loadLogical, (double) (eng - loadEng) / (logical - loadLogical),
+                    (double) eng / logical);
         }
         long dev = deviceWritten(true) - dev0;
         System.out.printf("cryptand-java_wa_steady=%.3f unit=ratio%n",
@@ -224,10 +237,11 @@ public final class P2 {
         if (e != null) {
             long used = e.spaceUsed();
             System.out.printf("  bytes vlog_user=%d gc=%d flush=%d compaction=%d cow=%d"
-                    + " used=%d free=%d file=%d L=%d space_bound=%d space_waits=%d%n",
+                    + " used=%d free=%d file=%d L=%d space_bound=%d space_waits=%d engine_wa=%.3f%n",
                     e.bytesWrittenValue(), e.bytesWrittenGc(), e.bytesWrittenFlush(), e.bytesWrittenCompaction(),
                     e.pager().pageBytesWritten(), used, Files.size(path) - used, Files.size(path),
-                    e.liveLogicalBytes(), e.spaceBound(), e.spaceWaits());
+                    e.liveLogicalBytes(), e.spaceBound(), e.spaceWaits(),
+                    (double) engineBytes() / Math.max(1, logical));
         }
         System.out.flush();
     }

@@ -531,4 +531,65 @@ class UnsyncedCutTest {
             org.dizitart.cryptand.crypto.FileCipher.raiseGapForTest = org.dizitart.cryptand.crypto.Security.NONCE_GAP;
         }
     }
+
+    /**
+     * F-264 (10 §2.3), directed: one writer is held with only the first entry
+     * of its batch in the memtable while another thread forces step D, then the
+     * process dies. After a reopen and a later commit, that batch must be
+     * wholly absent.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS})
+    void aFlushDuringAHalfPublishedBatchExposesNoneOfIt(int durability, @TempDir Path dir) throws Exception {
+        Path p = dir.resolve("half-" + durability + ".cff");
+        Engine e = Engine.create(p, options(durability, false, true));
+        for (int b = 0; b < 4; b++) {
+            e.batch().put(TREE, k(b), new byte[] {1}).commit();
+        }
+        e.commitNow(true);
+        java.util.concurrent.atomic.AtomicBoolean flushed = new java.util.concurrent.atomic.AtomicBoolean();
+        e.midPublishHook = () -> {
+            e.midPublishHook = null;
+            Thread t = new Thread(() -> {
+                try {
+                    e.commitNow(true);
+                    flushed.set(true);
+                } catch (RuntimeException ignored) {
+                    // abandoned under it
+                }
+            });
+            t.start();
+            try {
+                t.join(3000);
+            } catch (InterruptedException x) {
+                Thread.currentThread().interrupt();
+            }
+            e.abandon(); // the process dies with the batch half published
+            throw new IllegalStateException("killed");
+        };
+        Engine.Batch half = e.batch();
+        for (int i = 0; i < 8; i++) {
+            half.put(TREE, k(100 + i), new byte[] {2});
+        }
+        try {
+            half.commit();
+        } catch (RuntimeException killed) {
+            // expected
+        }
+        try (Engine back = Engine.open(p, options(durability, false, false))) {
+            cleanOrFail(back, "mode " + durability + " flushed=" + flushed.get());
+            back.batch().put(TREE, k(200), new byte[] {3}).commit();
+            back.commitNow(true);
+            int present = 0;
+            for (int i = 0; i < 8; i++) {
+                if (back.get(TREE, k(100 + i)) != null) {
+                    present++;
+                }
+            }
+            assertEquals(0, present, "a killed half-published batch surfaced (flushed=" + flushed.get() + ")");
+            for (int b = 0; b < 4; b++) {
+                assertTrue(back.get(TREE, k(b)) != null, "an acked batch was lost");
+            }
+        }
+    }
 }

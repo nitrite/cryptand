@@ -1252,6 +1252,10 @@ public final class Engine implements AutoCloseable {
                 }
                 int sh = shardIndex(e.treeId, e.cke);
                 BtreePage.Leaf replaced = shards[sh].put(ik, cell);
+                Runnable mid = midPublishHook;
+                if (mid != null && seq == base) {
+                    mid.run(); // tests: one entry of the batch is in the memtable
+                }
                 memtableBytes.addAndGet(recordBytes(cell) - (replaced == null ? 0 : recordBytes(replaced)));
                 if (replaced == null) {
                     // The shard this write landed in is the only one whose
@@ -3827,6 +3831,8 @@ public final class Engine implements AutoCloseable {
     static volatile long rewriteDelayNanos;
     /** Test seam (F-093): runs between a batch's value-log appends and its memtable publish. */
     static volatile Runnable afterValuesHook;
+    /** Tests: runs once a batch's first entry is in the memtable and the rest are not. */
+    public volatile Runnable midPublishHook;
     /** Test seam (F-102): runs between a batch's memtable publish and its completion. */
     static volatile Runnable afterEntriesHook;
     /** Test seam (F-101): runs between tree 7's publish and the superblock. */

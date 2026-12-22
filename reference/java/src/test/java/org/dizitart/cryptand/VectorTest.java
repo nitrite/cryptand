@@ -419,4 +419,27 @@ class VectorTest {
             }
         }
     }
+
+    /** F-269 (09 §6): after a reopen, the highest slot unmapped by a changed vector is not handed out again. */
+    @Test
+    @DisplayName("a reopen never reissues an unmapped slot still in the graph")
+    void aReopenNeverReissuesTheTopSlot(@TempDir Path dir) {
+        Path f = dir.resolve("r.cryptand");
+        long a;
+        try (Database db = Database.create(f, options())) {
+            Collection c = db.collection("docs");
+            c.createVectorIndex("embedding", 2, VectorIndex.METRIC_L2, 8);
+            c.insert(doc("x", vec(5, 5)));
+            a = c.insert(doc("a", vec(1, 0)));
+            c.update(a, doc("a", vec(2, 0))); // slot 2 unmapped, a now at slot 3
+            c.update(a, doc("a", vec(3, 0))); // slot 3 unmapped, a at slot 4
+            c.remove(a);                      // slot 4 unmapped: top slot mapped by nobody
+        }
+        try (Database db = Database.open(f, options())) {
+            Collection c = db.collection("docs");
+            long b = c.insert(doc("b", vec(7, 7)));
+            long slot = c.vectorIndexes().get(0).slotOf(b);
+            assertTrue(slot > 4, "slot " + slot + " was handed out again");
+        }
+    }
 }

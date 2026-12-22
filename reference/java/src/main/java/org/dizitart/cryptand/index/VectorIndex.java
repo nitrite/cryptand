@@ -186,6 +186,13 @@ public final class VectorIndex {
                 nextSlot = Math.max(nextSlot, slot + 1);
             }
         }
+        // F-269 (09 §6): an unmapped slot still in the graph may be mapped by
+        // the other superblock slot, a snapshot or a checkpoint; never reissue it.
+        byte[] last = adjacency.lastKey();
+        if (last != null) {
+            List<Value> k = ((Value.Array) Cke.decode(last)).items();
+            nextSlot = Math.max(nextSlot, SegmentMeta.longOf(k.get(1)) + 1);
+        }
     }
 
     // ==================================================================
@@ -352,6 +359,11 @@ public final class VectorIndex {
             descriptor = new TreeDescriptor(Value.Doc.of(fields));
             db.putDescriptor(name, descriptor);
         }
+    }
+
+    /** The slot a document's vector is in, 0 if none. */
+    public synchronized long slotOf(long nitriteId) {
+        return docToSlot.get(nitriteId);
     }
 
     private void map(long slot, long doc) {
