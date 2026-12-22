@@ -190,6 +190,20 @@ MUST skip a slot with no document mapping — this is what makes deletes correct
 immediately even though the graph is repaired later, which is the FreshDiskANN
 property `nitrite-vector` already implements.
 
+**A changed vector takes a new slot** (CFF 2.0). A writer MUST NOT overwrite a
+slot that either superblock slot, a live snapshot or a named checkpoint can still
+map to a document. When a document's vector changes, the new vector goes to an
+unused slot, both maps move to it, and the old slot is treated as a deleted one.
+Slots are written in place, before the commit, so overwriting a mapped slot would
+leave the old document with the new vector after a crash, in every durability
+mode. Consolidation (§7) MAY reuse a slot only under the same rule.
+
+**A commit that writes any byte of a vector region MUST be synced**, whatever
+mode was asked for (CFF 2.0). Region bytes have no checksum
+(`01-container.md` §3), so the check of `01-container.md` §2.2 cannot tell
+whether they reached the device. As with `sync_window` (`10-transactions.md`
+§7), this forces no step D.
+
 ## 7. Consolidation and rebuild
 
 - **Consolidation** removes deleted slots from neighbour lists and reclaims their

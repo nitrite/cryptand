@@ -157,7 +157,9 @@ that is unsealed in `S`. Nothing else can have been written since `S` (§6).
    `crc_seed` MUST lie in the same range. The id is what exposes an old
    page still in a reused place, whose checksum is good. This covers every
    page of a new tree segment, and overflow chains.
-3. Every new blob MUST match its pointer's `crc32c`.
+3. Every new blob MUST match its pointer's `crc32c`. Vector regions need no
+   check beyond their head page: a commit that writes one is synced
+   (`09-vector.md` §6).
 4. Every value-log segment's new bytes, up to its watermark in `U`, MUST parse
    as records with valid `crc32c`, and every `VLOG` pointer in a new page that
    points into new bytes MUST resolve to a record with its key and `seq`. The
