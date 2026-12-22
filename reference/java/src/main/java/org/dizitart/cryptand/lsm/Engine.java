@@ -4157,7 +4157,7 @@ public final class Engine implements AutoCloseable {
     /** 04 §11 invariant 11: over space_bound while an eligible victim exists. Caller holds structure. */
     public boolean overSpaceBound() {
         long[] sp = spaceRow();
-        return sp[0] > sp[2] && pickVictim(false) != null;
+        return sp[0] > sp[2] && (pickVictim(false) != null || !deferredFree.isEmpty());
     }
 
     private final java.util.concurrent.atomic.AtomicLong spaceWaits = new java.util.concurrent.atomic.AtomicLong();
@@ -4196,7 +4196,8 @@ public final class Engine implements AutoCloseable {
                 spaceWaits.incrementAndGet();
             }
             last = sp[0];
-            commitNow(false);
+            // A finished victim waiting on the flush that covers its killers frees at a forced step D.
+            commitNow(!deferredFree.isEmpty());
         }
     }
 
@@ -4216,7 +4217,9 @@ public final class Engine implements AutoCloseable {
 
     private void publishSpaceState() {
         long[] sp = spaceRow();
-        spaceState = new long[]{sp[0], sp[1], sp[2], sp[0] > sp[2] && pickVictim(false) != null ? 1 : 0};
+        // 16841d6: a victim already being collected (running, or done and awaiting its flush) counts.
+        spaceState = new long[]{sp[0], sp[1], sp[2],
+                sp[0] > sp[2] && (pickVictim(false) != null || !deferredFree.isEmpty()) ? 1 : 0};
     }
 
     private static double overshoot(int current, int soft, int hard) {

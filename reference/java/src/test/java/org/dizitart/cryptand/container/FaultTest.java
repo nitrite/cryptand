@@ -167,7 +167,7 @@ class FaultTest {
         try {
             List<String> bad = new ArrayList<>();
             for (Verify.Finding f : Verify.run(back).findings()) {
-                if (f.kind() != Verify.Kind.POLICY) { // advisory, not damage
+                if (f.kind() != Verify.Kind.POLICY && f.kind() != Verify.Kind.WARNING) { // advisory, not damage
                     bad.add(f.toString());
                 }
             }

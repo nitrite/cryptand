@@ -51,7 +51,9 @@ public final class Verify {
         /** One page claimed twice. Not repairable; report precisely what is affected. */
         DOUBLE_ALLOCATION,
         /** A bound the format states as a MUST that this file is outside. */
-        POLICY
+        POLICY,
+        /** Possibly within the rules; the file cannot say (04 §11 invariant 11). Never corruption. */
+        WARNING
     }
 
     public static final class Finding {
@@ -145,7 +147,7 @@ public final class Verify {
         }
 
         public boolean clean() {
-            return findings.isEmpty();
+            return findings.stream().allMatch(f -> f.kind() == Kind.WARNING);
         }
 
         public List<Finding> of(Kind kind) {
@@ -223,7 +225,8 @@ public final class Verify {
         verifyValueLog();
         verifyFreeSpace(sb);
         if (engine.overSpaceBound()) { // 04 §11 invariant 11
-            findings.add(new Finding(Kind.POLICY, "used > space_bound while an eligible victim exists (04 §6.7)"));
+            findings.add(new Finding(Kind.WARNING, "used > space_bound while an eligible victim exists"
+                    + " (04 §6.7; the last commit alone may have carried it over)"));
         }
 
         long free = 0;

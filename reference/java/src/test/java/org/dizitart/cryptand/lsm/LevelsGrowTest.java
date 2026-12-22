@@ -42,7 +42,7 @@ class LevelsGrowTest {
             grown = e.superblock().levelCount;
             assertTrue(grown > 4, "level_count stayed " + grown);
             for (Verify.Kind k : Verify.Kind.values()) {
-                if (k != Verify.Kind.POLICY) {
+                if (k != Verify.Kind.POLICY && k != Verify.Kind.WARNING) {
                     assertTrue(Verify.run(e).of(k).isEmpty(), k + " findings");
                 }
             }

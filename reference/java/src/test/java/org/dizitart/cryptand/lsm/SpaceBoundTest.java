@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -69,24 +70,50 @@ class SpaceBoundTest {
     }
 
     @Test
-    void aSnapshotPinningFreedSpaceDoesNotHangTheWriter(@TempDir Path dir) {
+    void pinnedFreeSpaceIsNotUsedSoAReaderNeverCausesAWait(@TempDir Path dir) {
         assertTimeoutPreemptively(Duration.ofSeconds(120), () -> {
             Engine e = starved(dir.resolve("p.cff"));
             Random r = new Random(2);
             for (int k = 0; k < KEYS; k++) {
                 e.batch().put(1, key(k), value(r)).commit();
             }
-            org.dizitart.cryptand.Snapshot pin = e.pin(); // retains every extent freed from here on
+            org.dizitart.cryptand.Snapshot pin = e.pin(); // keeps every extent freed from here on
+            long worst = 0;
             for (int i = 0; i < 80; i++) {
                 Engine.Batch b = e.batch();
                 for (int j = 0; j < BATCH; j++) {
                     b.put(1, key(r.nextInt(KEYS)), value(r));
                 }
                 b.commit();
+                worst = Math.max(worst, e.spaceUsed() - e.spaceBound());
             }
-            assertTrue(e.spaceWaits() > 0, "the writer must reach the wait under the pin");
+            // 16841d6: pinned frees are free, so collection still brings used under the bound...
+            assertTrue(worst <= (long) BATCH * VALUE + e.superblock().vlogSegmentBytes, "used over by " + worst);
+            // ...while the file holds the pinned space on top of it.
+            assertTrue(java.nio.file.Files.size(dir.resolve("p.cff")) > e.spaceUsed() + e.spaceBound() / 4,
+                    "the pin should hold freed space outside used");
             e.unpin(pin);
             e.close();
         });
+    }
+
+    @Test
+    void oneCommitMayCarryUsedPastTheBoundAndVerifyWarnsOnly(@TempDir Path dir) {
+        Engine e = starved(dir.resolve("b.cff"));
+        Random r = new Random(3);
+        long bound = e.spaceBound();
+        Engine.Batch b = e.batch();
+        long bytes = 0;
+        for (int i = 0; bytes < 2 * bound; i++) { // several segments in one batch, overwrites: L stays
+            b.put(1, key(i % KEYS), value(r));
+            bytes += VALUE;
+        }
+        b.commit(); // checked before the batch: used was under, so no wait
+        assertEquals(0, e.spaceWaits(), "the check precedes the batch");
+        assertTrue(e.spaceUsed() > e.spaceBound(), "the batch alone carried used over");
+        Verify.Report rep = Verify.run(e);
+        assertTrue(rep.clean(), rep.toString()); // invariant 11 is a warning, never corruption
+        assertTrue(rep.findings().stream().anyMatch(f -> f.kind() == Verify.Kind.WARNING), rep.toString());
+        e.close();
     }
 }

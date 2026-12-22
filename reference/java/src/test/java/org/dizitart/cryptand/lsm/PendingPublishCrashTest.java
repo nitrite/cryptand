@@ -53,7 +53,7 @@ class PendingPublishCrashTest {
         e.abandon(); // killed before the carrying commit
         Engine back = Engine.open(f, o);
         try {
-            assertTrue(Verify.run(back).findings().stream().allMatch(x -> x.kind() == Verify.Kind.POLICY),
+            assertTrue(Verify.run(back).findings().stream().allMatch(x -> x.kind() == Verify.Kind.POLICY || x.kind() == Verify.Kind.WARNING),
                     Verify.run(back).toString());
             for (int i = 0; i < n; i++) {
                 assertArrayEquals(("v" + i).getBytes(), back.get(1, key(i)), "key " + i);

@@ -238,7 +238,7 @@ class OplogCheckTest {
         /** §9's integrity pass: damage diverges; a LEAK (repairable) and POLICY (maintenance not run in idle replays) do not. */
         void verify() {
             for (var f : org.dizitart.cryptand.ops.Verify.run(e).findings()) {
-                if (f.kind() != org.dizitart.cryptand.ops.Verify.Kind.LEAK && f.kind() != org.dizitart.cryptand.ops.Verify.Kind.POLICY) {
+                if (f.kind() != org.dizitart.cryptand.ops.Verify.Kind.LEAK && f.kind() != org.dizitart.cryptand.ops.Verify.Kind.POLICY && f.kind() != org.dizitart.cryptand.ops.Verify.Kind.WARNING) {
                     throw new Diverged("verify: " + f.kind() + " " + f.message());
                 }
             }
@@ -678,7 +678,7 @@ class OplogCheckTest {
         }
         try {
             for (var f : org.dizitart.cryptand.ops.Verify.run(r.e).findings()) {
-                if (f.kind() != org.dizitart.cryptand.ops.Verify.Kind.POLICY) {
+                if (f.kind() != org.dizitart.cryptand.ops.Verify.Kind.POLICY && f.kind() != org.dizitart.cryptand.ops.Verify.Kind.WARNING) {
                     throw new Diverged("verify: " + f.kind() + " " + f.message());
                 }
             }
