@@ -453,4 +453,82 @@ class UnsyncedCutTest {
             org.dizitart.cryptand.crypto.FileCipher.raiseGapForTest = org.dizitart.cryptand.crypto.Security.NONCE_GAP;
         }
     }
+
+    /**
+     * F-268: with a 16-nonce raise step, raises land while commits write
+     * their trees. A power cut that keeps a random subset of unsynced writes
+     * must leave a clean file in a state some prefix of the acked batches left.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS})
+    void aPowerCutWithRaisesInsideCommitsKeepsAPrefix(int durability, @TempDir Path dir) throws Exception {
+        org.dizitart.cryptand.crypto.FileCipher.raiseGapForTest = 16;
+        try {
+            for (long seed = 0; seed < 8; seed++) {
+                long[] rng = {seed * 31 + 7 + durability};
+                Path p = dir.resolve("raisecut-" + durability + "-" + seed + ".cff");
+                TreeMap<Long, byte[]> model = new TreeMap<>();
+                List<TreeMap<Long, byte[]>> history = new ArrayList<>();
+                history.add(new TreeMap<>());
+                Engine e = Engine.create(p, options(durability, true, true));
+                Faults.arm(p, new Faults.Plan());
+                workload(e, rng, model, history);
+                e.abandon();
+                int dropped = Faults.crash(p, Faults.splitmix(rng));
+                try (Engine back = Engine.open(p, options(durability, true, false))) {
+                    cleanOrFail(back, "seed " + seed + " dropped=" + dropped);
+                    assertTrue(match(read(back), history) >= 0, "seed " + seed + ": no prefix of the acked batches");
+                } finally {
+                    Faults.disarm(p);
+                }
+            }
+        } finally {
+            org.dizitart.cryptand.crypto.FileCipher.raiseGapForTest = org.dizitart.cryptand.crypto.Security.NONCE_GAP;
+        }
+    }
+
+    /**
+     * F-268, as Dart's sweep: a 16-nonce raise step, and power lost at every
+     * k-th write of an encrypted session (unsynced writes then dropped at
+     * random). Raises land inside commits; the file must come back clean and
+     * in a state some prefix of the acked batches left.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {Superblock.Durability.NONE, Superblock.Durability.OS})
+    void powerLostAtEveryWriteWithRaisesInsideCommits(int durability, @TempDir Path dir) throws Exception {
+        org.dizitart.cryptand.crypto.FileCipher.raiseGapForTest = 16;
+        try {
+            Path probe = dir.resolve("probe.cff");
+            Engine pe = Engine.create(probe, options(durability, true, true));
+            Faults.arm(probe, new Faults.Plan());
+            workload(pe, new long[] {durability + 5L}, new TreeMap<>(), new ArrayList<>());
+            long writes = Faults.counts(probe)[0];
+            Faults.disarm(probe);
+            pe.abandon();
+            long step = Math.max(1, writes / 60);
+            for (long k = 0; k < writes; k += step) {
+                Path p = dir.resolve("w-" + durability + "-" + k + ".cff");
+                TreeMap<Long, byte[]> model = new TreeMap<>();
+                List<TreeMap<Long, byte[]>> history = new ArrayList<>();
+                history.add(new TreeMap<>());
+                Engine e = Engine.create(p, options(durability, true, true));
+                Faults.Plan plan = new Faults.Plan();
+                plan.crashAtWrite = k;
+                Faults.arm(p, plan);
+                try {
+                    workload(e, new long[] {durability + 5L}, model, history);
+                } catch (RuntimeException lost) {
+                    // the power went
+                }
+                e.abandon();
+                Faults.crash(p, k);
+                try (Engine back = Engine.open(p, options(durability, true, false))) {
+                    cleanOrFail(back, "write " + k);
+                    assertTrue(match(read(back), history) >= 0, "write " + k + ": no prefix of the acked batches");
+                }
+            }
+        } finally {
+            org.dizitart.cryptand.crypto.FileCipher.raiseGapForTest = org.dizitart.cryptand.crypto.Security.NONCE_GAP;
+        }
+    }
 }

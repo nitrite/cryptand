@@ -373,6 +373,7 @@ public final class Engine implements AutoCloseable {
         this.nextSeq = new AtomicLong(sb.nextSeq);
         this.visibleSeq = sb.visibleSeq;
         this.diskVisible = sb.visibleSeq;
+        this.lastWritten = Superblock.decode(sb.encode());
         // A reopened database has already published everything up to
         // `visible_seq`. Starting the contiguous-prefix tracker at zero would
         // make the first commit of the new session publish `visible_seq = 0`
@@ -720,33 +721,44 @@ public final class Engine implements AutoCloseable {
     private void publishNonceFloor(long floor) {
         structure.lock();
         try {
-            long durableNonce = sb.nextNonce;
+            // F-268: a raise can come while a commit has already put new roots
+            // into `sb`. It republishes the last published superblock, never
+            // that half-built one, under the next id with the raised nonce.
+            Superblock r = Superblock.decode(lastWritten.encode());
+            r.nextNonce = floor;
+            r.commitId = sb.commitId + 1;
+            // 01 §1: never the slot holding S; 14 §4.1: a raise is synced in every mode.
+            r.durabilityAchieved = Math.max(file.achieved(), Superblock.Durability.SYNC);
+            int slot = 1 - sSlot;
+            file.forceSync();
+            file.write(slot == 0 ? 0 : sb.pageSize(), sealSuperblock(r));
+            file.forceSync();
+            slotPageCounts[slot] = r.pageCount;
+            sSlot = slot;
+            sCommit = r.commitId;
+            bytesAtS = pager.bytesWritten();
+            lastWritten = r;
             sb.nextNonce = floor;
-            sb.commitId += 1;
-            try {
-                // 01 §1: never the slot holding S; 14 §4.1: a raise is synced in every mode.
-                sb.durabilityAchieved = Math.max(file.achieved(), Superblock.Durability.SYNC);
-                int slot = 1 - sSlot;
-                file.forceSync();
-                file.write(slot == 0 ? 0 : sb.pageSize(), sealSuperblock());
-                file.forceSync();
-                slotPageCounts[slot] = sb.pageCount;
-                sSlot = slot;
-                sCommit = sb.commitId;
-                bytesAtS = pager.bytesWritten();
-            } catch (RuntimeException x) {
-                sb.commitId -= 1; // F-095, as in publishSuperblock
-                sb.nextNonce = durableNonce;
-                throw x;
-            }
+            sb.commitId = r.commitId;
             pager.setCommitId(sb.commitId);
+            // Pages the pending commit wrote before the raise carry an id at or
+            // below it, so 01 §2.2 would reject that commit unsynced; its frees
+            // stay blocked meanwhile, since r still names those extents.
+            requireSyncedCommit();
         } finally {
             structure.unlock();
         }
     }
 
+    /** The last superblock written to a slot: what a nonce raise republishes. */
+    private Superblock lastWritten;
+
     /** The superblock image, MAC'd when the file is encrypted and plain when it is not. */
     private byte[] sealSuperblock() {
+        return sealSuperblock(sb);
+    }
+
+    private byte[] sealSuperblock(Superblock sb) {
         if (cipher == null) {
             return sb.encode();
         }
@@ -1765,6 +1777,7 @@ public final class Engine implements AutoCloseable {
                 pager.sync();
             }
             slotPageCounts[slot] = sb.pageCount;
+            this.lastWritten = Superblock.decode(sb.encode());
         } catch (RuntimeException x) {
             sb.commitId = durableCommit;
             sb.minRetainedCommit = durableMinRetained;

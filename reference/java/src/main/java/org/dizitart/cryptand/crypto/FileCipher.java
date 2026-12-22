@@ -86,7 +86,7 @@ public final class FileCipher implements PageCrypto, AutoCloseable {
      */
     public void attach(NoncePublisher publisher) {
         this.publisher = publisher;
-        long floor = addSaturating(nextNonce.get(), Security.NONCE_GAP);
+        long floor = addSaturating(nextNonce.get(), raiseGapForTest);
         publisher.publishNonceFloor(floor);
         publishedFloor = floor;
     }
@@ -100,7 +100,7 @@ public final class FileCipher implements PageCrypto, AutoCloseable {
         this.publisher = publisher;
         long p = maxUnsigned(nextNonce.get(), persisted);
         nextNonce.set(p);
-        publishedFloor = addSaturating(p, Security.NONCE_GAP);
+        publishedFloor = addSaturating(p, raiseGapForTest);
         return publishedFloor;
     }
 
