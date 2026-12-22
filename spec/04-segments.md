@@ -1115,6 +1115,11 @@ frees the victim, so the moved pointers and the free are published in one
 superblock: freeing while the new pointers live only in the memtable would
 leave a crash pointing into a free, reusable extent. The forced flush is an
 ordinary flush (segment ids from `next_segment_id`) and adds no credit. The
+superblock that carries the free, of a job's victim or of an empty segment
+freed directly, MUST be synced in every mode: barriers only, as for the sync
+window (`10-transactions.md` §7), with no step D beyond the one above. Until a
+synced superblock the extent cannot be reused (`01-container.md` §6), and the
+file would grow by a segment while a free one waits. The
 victim becomes allocatable only once no live snapshot
 predates that commit (`min_retained_commit`). A snapshot reading an old version
 through an old pointer keeps working until then.

@@ -583,7 +583,8 @@ read once everything else the commit writes is in the file, just before its
 superblock: the commit's own value-log bytes and tree pages count. A commit the
 maintenance loop makes (§6.2, a collection job's moves) takes the mode asked for
 by the commit that ran the loop, not the `durability_achieved` a window sync gave
-it, and is held to the same window. This
+it, and is held to the same window. A commit that carries a collection's free
+is synced too (`04-segments.md` §6.8). This
 bounds the check on open, the space held for the last synced state, and how much
 a power cut can lose. The writer that triggers it is not made to wait for more
 than its own mode promises.
