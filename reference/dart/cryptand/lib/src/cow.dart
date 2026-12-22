@@ -405,8 +405,12 @@ final class PageStore {
   /// Allocation order is §6's: "best-fit from the free tree among extents with
   /// `commit_id <= min_retained_commit`; failing that, extend the file at
   /// `page_count`."
+  /// Allocation log for the cross-engine order check (Rust alloc_trace).
+  List<(int, int)>? allocTrace;
+
   int allocExtent(int pages) {
     final at = _allocExtent(pages);
+    allocTrace?.add((at, pages));
     _unpublished[at] = pages;
     _allocS[at] = syncedCommit;
     return at;
