@@ -806,7 +806,13 @@ public final class Pager {
      * <p>It does not become allocatable until {@code min_retained_commit}
      * reaches that id, which is what protects a long-running reader's pages.
      */
+    /** Tools: every free, {start, pages, the commit id that carries it}, when set. */
+    public java.util.List<long[]> freeTrace;
+
     public synchronized void freeExtent(long startPage, int pages) {
+        if (freeTrace != null) {
+            freeTrace.add(new long[] {startPage, pages, writeCommitId()});
+        }
         freeVersion++; // a free tail may have appeared (01 §6 tail check)
         // Past `page_count` is not the file's any more: `shrink()` lets the
         // old tree 1 go after moving the end below it.

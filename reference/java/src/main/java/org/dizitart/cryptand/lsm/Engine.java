@@ -4199,6 +4199,7 @@ public final class Engine implements AutoCloseable {
         for (VlogStats stats : pendingVlogRemoval) {
             pager.freeExtent(stats.startPage, stats.pages);
             vlog.retire(stats, sb.commitId);
+            requireSyncedCommit(); // 04 §6.8 (fbca8e5): the superblock carrying the free is synced
         }
         pendingVlogRemoval.clear();
         // F-037: a snapshot, cursor or get pinned before this commit may still
@@ -4424,6 +4425,24 @@ public final class Engine implements AutoCloseable {
 
     public Vlog vlog() {
         return vlog;
+    }
+
+    /** Diagnostics: pages a rebuild of each internal tree writes now (a dirty tree is rebuilt whole each commit). */
+    public synchronized java.util.Map<String, Integer> diagTreePages() {
+        java.util.Map<String, Integer> m = new java.util.LinkedHashMap<>();
+        structure.lock();
+        try {
+            m.put("catalog", catalogTree.pagesNeeded());
+            m.put("free", freeTree.pagesNeeded());
+            m.put("attributes", attributesTree.pagesNeeded());
+            m.put("manifest", manifestTree.pagesNeeded());
+            m.put("vlog_stats", vlogStatsTree.pagesNeeded());
+            m.put("checkpoint", checkpointTree.pagesNeeded());
+            m.put("changefeed", changefeedTree.pagesNeeded());
+        } finally {
+            structure.unlock();
+        }
+        return m;
     }
 
     public PageTree catalogTree() {
@@ -7167,6 +7186,7 @@ public final class Engine implements AutoCloseable {
     private void freeVlog(VlogStats v) {
         pager.freeExtent(v.startPage, v.pages);
         vlog.retire(v, sb.commitId);
+        requireSyncedCommit(); // 04 §6.8 (fbca8e5)
     }
 
     private void runToEnd(Object j) {

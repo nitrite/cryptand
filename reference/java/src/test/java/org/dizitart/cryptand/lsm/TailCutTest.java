@@ -51,7 +51,19 @@ class TailCutTest {
         if (durability < Superblock.Durability.SYNC) {
             // 01 §6: the frees are newer than S, so no unsynced commit may reuse
             // them or cut past them; the cut waits for a synced superblock.
-            assertTrue(cut >= peak / 2, "an unsynced commit cut what S references: " + cut + " of " + peak);
+            // 01 §6: never below what S names. 04 §6.8 (fbca8e5) syncs a commit
+            // carrying a collection's free, and that synced publish may cut.
+            byte[] raw = java.nio.file.Files.readAllBytes(f);
+            int ps = Superblock.decode(java.util.Arrays.copyOf(raw, Superblock.BYTES)).pageSize();
+            long sPages = -1;
+            for (int slot = 0; slot < 2; slot++) {
+                Superblock sb = Superblock.decode(java.util.Arrays.copyOfRange(raw, slot * ps, slot * ps + Superblock.BYTES));
+                if (sb.commitId == e.sCommitId()) {
+                    sPages = sb.pageCount;
+                }
+            }
+            assertTrue(sPages >= 0 && raw.length / ps >= sPages,
+                    "the file was cut below what S references: " + raw.length / ps + " < " + sPages);
             e.abandon();
             try (Engine back = Engine.open(f, o)) {
                 assertTrue(Verify.run(back).clean(), Verify.run(back).toString());

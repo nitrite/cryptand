@@ -215,6 +215,11 @@ public final class P2 {
             }
             e.commitNow(false); // unforced: step D only over budget (10 §2.1.1)
             report("final", n + total, path, t0);
+            long cow0 = e.pager().pageBytesWritten();
+            e.batch().put(tree, key(0), buf.clone()).commit();
+            e.commitNow(false);
+            System.out.printf("tree_pages %s page_size=%d one_commit_cow_bytes=%d%n", e.diagTreePages(),
+                    e.superblock().pageSize(), e.pager().pageBytesWritten() - cow0);
             long eng = engineBytes();
             System.out.printf("engine_wa_load=%.3f engine_wa_steady=%.3f engine_wa_total=%.3f%n",
                     (double) loadEng / loadLogical, (double) (eng - loadEng) / (logical - loadLogical),

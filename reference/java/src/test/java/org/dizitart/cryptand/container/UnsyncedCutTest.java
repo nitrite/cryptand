@@ -13,6 +13,7 @@ import org.dizitart.cryptand.lsm.Engine;
 import org.dizitart.cryptand.ops.Verify;
 import org.dizitart.cryptand.value.Value;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -621,7 +622,76 @@ class UnsyncedCutTest {
         Superblock a = Superblock.decode(Arrays.copyOfRange(raw, 0, Superblock.BYTES));
         int ps = a.pageSize();
         Superblock b = Superblock.decode(Arrays.copyOfRange(raw, ps, ps + Superblock.BYTES));
-        assertEquals(a.pageCount, b.pageCount, "the slots disagree on page_count after a clean close");
-        assertEquals(a.pageCount * (long) ps, raw.length, "the file is not truncated to page_count");
+        Superblock newest = Long.compareUnsigned(a.commitId, b.commitId) > 0 ? a : b;
+        Superblock other = newest == a ? b : a;
+        // 10 §10 step 4: the other slot never names more pages than the newest.
+        assertTrue(other.pageCount <= newest.pageCount, "the older slot names a tail the close released");
+        assertEquals(newest.pageCount * (long) ps, raw.length, "the file is not truncated to page_count");
+    }
+
+    /**
+     * 04 §6.8 (fbca8e5): under os the superblock that carries a collection's
+     * free is synced, the move commit before it is not, and the next segment
+     * reuses the freed extent instead of growing the file.
+     */
+    @Test
+    void aCollectionsFreeIsSyncedAndReusedAtOnce(@TempDir Path dir) {
+        Path p = dir.resolve("gcfree.cff");
+        Engine.Options o = options(Superblock.Durability.OS, false, true);
+        try (Engine e = Engine.create(p, o)) {
+            java.util.Random rnd = new java.util.Random(11);
+            for (int round = 0; round < 2; round++) { // the second round makes the first one's segments dead
+                for (int i = 0; i < 2500; i++) {
+                    byte[] v = new byte[2000];
+                    rnd.nextBytes(v);
+                    e.batch().put(TREE, k(i), v).commit();
+                }
+                e.commitNow(true);
+            }
+            int vlogPagesAll = (int) (Integer.toUnsignedLong(e.superblock().vlogSegmentBytes) / e.superblock().pageSize());
+            e.pager().freeTrace = new ArrayList<>();
+            List<long[]> freed = new ArrayList<>();
+            long carrier = -1;
+            for (int c = 0; c < 200; c++) {
+                e.batch().put(TREE, k(8000 + c), new byte[] {1}).commit();
+                if (c == 0) {
+                    e.collect();
+                } else {
+                    e.commitNow(false);
+                }
+                long now = e.superblock().commitId;
+                for (long[] f : e.pager().freeTrace) {
+                    if (f[1] >= vlogPagesAll / 2 && f[2] <= now) { // a segment, carried by a published superblock
+                        freed.add(f);
+                        carrier = Math.max(carrier, f[2]);
+                    }
+                }
+                if (carrier >= 0) {
+                    break;
+                }
+            }
+            assertTrue(carrier >= 0, "no segment was freed");
+            // S cannot fall back, so S >= carrier means the carrier (or one after it) was synced;
+            // with no commit between the carrier and now, it was the carrier itself.
+            assertEquals(e.superblock().commitId, carrier, "the free was carried by an earlier superblock than the last");
+            assertEquals(carrier, e.sCommitId(), "the superblock carrying the free was not synced");
+            e.pager().freeTrace = null;
+            e.batch().put(TREE, k(9001), new byte[] {1}).commit();
+            e.commitNow(false);
+            assertTrue(e.sCommitId() != e.superblock().commitId, "the commit after it was synced too");
+            long pc = e.pager().pageCount();
+            int vlogPages = (int) (Integer.toUnsignedLong(e.superblock().vlogSegmentBytes) / e.superblock().pageSize());
+            e.pager().allocTrace = new ArrayList<>();
+            for (int i = 0; i < 3000 && e.pager().allocTrace.stream().noneMatch(a -> a[1] >= vlogPages); i++) {
+                byte[] v = new byte[2000];
+                rnd.nextBytes(v);
+                e.batch().put(TREE, k(10000 + i), v).commit();
+            }
+            long[] seg = e.pager().allocTrace.stream().filter(a -> a[1] >= vlogPages).findFirst().orElseThrow();
+            assertTrue(seg[0] + seg[1] <= pc, "the next segment grew the file: page " + seg[0]
+                    + ", page_count was " + pc);
+            assertTrue(freed.stream().anyMatch(f -> seg[0] < f[0] + f[1] && f[0] < seg[0] + seg[1]),
+                    "the next segment (page " + seg[0] + ") reused no freed segment");
+        }
     }
 }
