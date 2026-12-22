@@ -3,10 +3,10 @@
 ## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 390308d.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 6360f52.
   F-261 (tail truncation) fixed in R b4a220f, J 0364d96, D 5861f03; all must keep both slots' page_count.
-  Vectors at D 29863cb: J reports all 8 pass (snapshot-pin bug F-262 fixed). R passes seed2/3/4/7-enc; seed21/22
-  (and probably seed1) fail on visible_seq, seed16-enc on shrink, both now ruled in the spec.
+  Vectors at D 29863cb: R passes all 8 and its own 3 n3-mobile (checked here, build after fdd091a); D reports them unchanged
+  after shrink; J passed all 8 before its power-cut and shrink work, rerun owed.
 - NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
   superblock never overwritten nor its extents reused, check on open, `sync_window`, commit-id jump; four more
   rules in ceff981. D done to ceff981 (c092a60) and J (3f3b639) report it in;
@@ -58,12 +58,13 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N3 (sessions restarted 12-22 18:20 after the usage limit): R does visible_seq and shrink, then reruns the 8 vectors;
-   J and D align their power-cut work with ceff981; D re-records the shrink vectors. Then crash tests in all three,
+1. N3: R finishes power-cut safety; J does shrink and reruns the vectors; D fixes F-264 (flush inside a batch) and the open
+   check; all three do the vector rules (09 §6). D has the remote for P2. Then crash tests in all three,
    final P2 at 4 GB at `os` (random + JSON), one language at a time, and ask the human about merging the branches.
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: in-process visible_seq also advances at a step-D flush (10 §1, text only). R passes all vectors.
 - 12-22: human: a changed vector takes a new slot, never overwritten in place; commits that write vectors are always synced (09 §6). Found from D's report; all three to fix.
 - 12-22: all three sessions stopped on the usage limit about 16:15; restarted 18:20, no work lost.
 - 12-22: human: snapshots see every commit; four holes in the power-cut design closed (synced nonce raises, session publish, no double reuse, jobs across a sync).
