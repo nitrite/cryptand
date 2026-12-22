@@ -3,11 +3,12 @@
 ## State (2026-12-08)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 83b9c5c.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 99dec05.
   R: engine committed, 2 of 6 Dart vectors pass. J: only the format layer is committed; the engine
   (~1300 lines) is uncommitted and red. D: green at 42c0282 with the first vectors, which 6d30513 outdates.
-- P2 4 GB, random bytes, old trigger: R WA 1.98, file/live 1.60; D WA 3.35, 1.57 (D writes ~22 GB more, cause unknown).
-  G2 missed in both. The new trigger counts the index; it should meet G2, and random-byte WA may pass 2.0.
+- P2 4 GB, random bytes: D on 6385842 (V + K trigger, bytes) WA 2.24, steady 2.59; file 6.27 GB = used 5.73 +
+  free 0.54, live 4.12 (file/live 1.52, used/live 1.39). R on 233539a (old trigger) WA 1.98, file/live 1.60.
+  G1 incompressible (2.0) and G2 on the file (1.5) both missed so far; no compressible run yet.
 - Human 12-08: WA, memory and speed must be optimized hard in R+J+D (WA 1.x), and the
   three must run the same algorithm. Format/spec may change (unreleased). Decisions:
   file <= 1.5x live with value compression on by default, one value log with a write stream and a key-ordered GC-survivor stream (drop tiers/promotion/locality debt), algorithm
@@ -51,11 +52,12 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N3: D aligns to 83b9c5c, finds its extra writes, re-records the vectors; R and J then pass them.
+1. N3: D commits F-258 (wait at the space bound) on the page-based trigger and re-records; R and J then pass the vectors.
    Then P2 at 4 GB per language, and ask the human about merging the three branches.
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-22: human: the GC trigger counts reserved value-log pages, not bytes (D F-258: seed22-mobile hit the hard bound before collection began). D's double write was F-254 (zero-fill): WA 3.35 -> 2.24.
 - 12-22: human: loop publishes ride the next commit, no superblock or fsync of their own (83b9c5c; R stall test 9-24 ms vs 8). Unsynced publishes rejected: they overwrite both slots.
 - 12-22: human ruled Java gaps 8-15 and the GC trigger (6d30513): exact drop rules, V + K trigger with 1/8-dead victims, forced flush on empty-segment free and compact(), capped neighbours in tiered levels. Sessions restarted.
 - 12-20: conversion leaves pinned versions (36a2642); sessions stopped on the usage limit.
