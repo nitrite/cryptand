@@ -25,6 +25,7 @@ void main() {
   vectorRules();
   spatialCheck();
   mergedSession();
+  vectorGraphCheck();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -275,6 +276,43 @@ void mergedSession() {
     await db.engine.close();
     db = await DatabaseFile.open(path, key: cred);
     expect(db.engine.get(16, CNitriteId(2)), isNotNull);
+    await db.engine.close();
+  });
+}
+
+void vectorGraphCheck() {
+  test('01 §2.2: the open check walks a vector_graph tree', () async {
+    final path =
+        '${Directory.systemTemp.createTempSync('sbvg-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
+    var db = await DatabaseFile.open(path);
+    final c = await db.createCollection('c');
+    final idx = await c.createVectorIndex('emb', dim: 2, initialSlots: 1024);
+    for (var i = 1; i <= 5; i++) {
+      await c.put(CNitriteId(i), CDoc({'emb': CVector.f32([i.toDouble(), 0])}));
+    }
+    await db.engine.commit(durability: Durability.sync);
+    for (var i = 6; i <= 400; i++) {
+      await c.put(CNitriteId(i), CDoc({'emb': CVector.f32([i.toDouble(), 1])}));
+    }
+    // 09 §6 makes this commit synced; skipping that rule here is the only
+    // way to get an unsynced U with new graph pages to check.
+    db.engine.store.syncNext = false;
+    await db.engine.commit(durability: Durability.os);
+    expect(db.engine.durabilityAchieved, isNot(Durability.sync));
+    final root = idx.descriptor.root!;
+    db.engine.multiproc?.sidecar?.close();
+    db.engine.onClose!();
+    final f = File(path).openSync(mode: FileMode.append);
+    f
+      ..setPositionSync(root * 4096)
+      ..writeFromSync(Uint8List(4096))
+      ..closeSync();
+    db = await DatabaseFile.open(path);
+    final c2 = db.collection('c')!;
+    expect(c2.all.length, 5, reason: 'U was kept with a lost graph page');
+    expect(c2.vectorIndexes.single.size, 5);
     await db.engine.close();
   });
 }

@@ -215,7 +215,7 @@ final class VectorRegion {
         dataOffset: store.pageSize,
         nextRegion: 0);
     // F-263: the head carries the commit that publishes it (01 §3).
-    store.regionWritten = true; // 09 §6: this commit is synced
+    store.syncNext = true; // 09 §6: this commit is synced
     store.writeInExtent(start,
         header.encode(store.pageSize, extentPages: pages, commitId: store.commitId));
     // A reused extent holds whatever was there; a sealed chunk is read before
@@ -258,7 +258,7 @@ final class VectorRegion {
     for (var i = 0; i < dim; i++) {
       bd.setFloat32(i * 4, v[i], Endian.little);
     }
-    store.regionWritten = true; // 09 §6: this commit is synced
+    store.syncNext = true; // 09 §6: this commit is synced
     store.writeExtentData(
         startPage, header.dataOffset, slot * stride, buf, encrypted);
   }

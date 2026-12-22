@@ -1464,7 +1464,7 @@ final class Engine {
     // step D forced: that decision is above).
     if (durability.code < Durability.sync.code &&
         (_syncWindowDue ||
-            store.regionWritten ||
+            store.syncNext ||
             (store.file != null && store.namesAcrossSync))) {
       durability = Durability.sync;
     }

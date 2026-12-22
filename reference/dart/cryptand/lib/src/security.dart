@@ -206,6 +206,10 @@ class NonceDomain {
 /// before it must publish a new floor. Section 4.1.
 const int kNonceGap = 1 << 20;
 
+/// The gap in use: [kNonceGap], lowered only by tests to reach a rule-3
+/// raise quickly. ponytail: a test knob, not a format setting.
+int nonceGap = kNonceGap;
+
 /// ```
 /// nonce := u8 domain || u64 counter || u64 object_id || u56 offset
 /// ```
@@ -265,7 +269,7 @@ final class NonceAllocator {
   /// durable must not proceed.
   factory NonceAllocator.open(
       int persistedNextNonce, void Function(int nextNonce) publish) {
-    final floor = _addSaturating(persistedNextNonce, kNonceGap);
+    final floor = _addSaturating(persistedNextNonce, nonceGap);
     publish(floor); // rule 1: durable before anything is allocated
     return NonceAllocator._(persistedNextNonce, floor, publish);
   }
@@ -293,7 +297,7 @@ final class NonceAllocator {
   bool get mustPublish => _cmpU64(_next, _published) >= 0;
 
   /// The value to publish next.
-  int get toPublish => _addSaturating(_published, kNonceGap);
+  int get toPublish => _addSaturating(_published, nonceGap);
 
   int allocate() {
     // F-172: rule 3, publish before crossing. Nothing called [published]

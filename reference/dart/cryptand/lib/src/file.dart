@@ -125,7 +125,16 @@ abstract final class DatabaseFile {
     final e = db.engine;
     final store = e.store;
     final raf = store.file!;
-    final sb = _superblock(db, achieved: e.durabilityAchieved);
+    var sb = _superblock(db, achieved: e.durabilityAchieved);
+    if (sb.commitId <= e.slotCeiling) {
+      // F-266: a nonce raise ran while the trees were written. This commit
+      // takes the next id above it, synced: its earlier pages carry an id
+      // at or below the raise's, which 01 §2.2 would reject in an unsynced U.
+      e
+        ..commitId = e.slotCeiling + 1
+        ..durabilityAchieved = Durability.sync;
+      sb = _superblock(db, achieved: Durability.sync);
+    }
     final image = sb.encode();
     sealSuperblock(image, e.keys);
     final want = store.pageCount * store.pageSize;
@@ -147,7 +156,7 @@ abstract final class DatabaseFile {
       e
         ..syncedSlot = slot
         ..writtenAtSync = bytesWrittenTo(raf);
-      store..syncedCommit = sb.commitId..regionWritten = false;
+      store..syncedCommit = sb.commitId..syncNext = false;
     }
     // 01 §6 (F-261): the filesystem sees the cut once a synced superblock
     // names it, and never below the other slot's page_count, so a torn
@@ -452,13 +461,21 @@ abstract final class DatabaseFile {
     // the store-metadata attributes. Building it first would leave those pages
     // in the clear for the life of the file: §8.3's conversion mixture, on a
     // database nobody converted.
+    var atCreate = true;
     e
       ..superblock = sb
       ..installKeys(
           ring,
-          NonceAllocator.open(
-              0,
-              (floor) => _publishNonceFloor(raf, e.superblock!, ring, floor)));
+          NonceAllocator.open(0, (floor) {
+            // The first floor goes in both slots of the new file; every later
+            // raise is rule 3's, one synced slot (F-266).
+            if (atCreate) {
+              atCreate = false;
+              _publishNonceFloor(raf, e.superblock!, ring, floor);
+            } else {
+              _raiseNonce(raf, e, ring, floor);
+            }
+          }));
     final db = Database(engine: e);
     // Both slots hold the first superblock, synced (01 §2.2: it MUST be).
     e
@@ -1257,7 +1274,7 @@ abstract final class DatabaseFile {
                       atOpen = false;
                       return;
                     }
-                    _publishNonceFloor(raf, e.superblock!, ring, floor);
+                    _raiseNonce(raf, e, ring!, floor);
                   }));
       }
 
@@ -1434,8 +1451,48 @@ abstract final class DatabaseFile {
       ..slotCeiling = id
       ..writtenAtSync = bytesWrittenTo(raf);
     e.store
-      ..commitId = id
+      ..commitId = id + 1 // F-266: pages of the next commit carry its id
       ..syncedCommit = id;
+  }
+
+  /// 14 §4.1 rule 3 (F-266): data synced first, then one superblock (the last
+  /// published, with the raised `next_nonce` and the next commit_id, marked
+  /// synced) to the slot not holding S, then synced. Nothing allocates from
+  /// the new range before this returns.
+  ///
+  /// A raise inside a commit: that commit's pages already carry this id, so
+  /// the commit itself is synced ([PageStore.syncNext]) and §2.2 never
+  /// checks them. `syncedCommit` stays put: this image names what the
+  /// pending commit freed, so those extents stay blocked until it lands.
+  static void _raiseNonce(
+      RandomAccessFile raf, Engine e, KeyRing ring, int floor) {
+    fileSync(raf);
+    final sb = e.superblock!;
+    final id = math.max(e.slotCeiling, e.commitId) + 1;
+    final image = sb.encode();
+    ByteData.view(image.buffer, image.offsetInBytes, image.length)
+      ..setUint64(Sb.commitId, id, Endian.little)
+      ..setUint64(Sb.nextNonce, floor, Endian.little)
+      ..setUint8(Sb.durabilityAchieved, Durability.sync.code);
+    sealSuperblock(image, ring);
+    final slot = 1 - e.syncedSlot;
+    final k = writeKind;
+    writeKind = 'superblock';
+    try {
+      fileWrite(raf, slot * sb.pageSize, image);
+    } finally {
+      writeKind = k;
+    }
+    fileSync(raf);
+    e
+      ..superblock = Superblock.tryDecode(image)
+      ..commitId = id
+      ..syncedSlot = slot
+      ..slotCeiling = id
+      ..writtenAtSync = bytesWrittenTo(raf);
+    e.store
+      ..commitId = id + 1
+      ..syncNext = true;
   }
 
   static void _publishNonceFloor(
@@ -1795,8 +1852,7 @@ extension ConvertApi on Database {
       ..installKeys(
           ring,
           NonceAllocator.open(sb.nextNonce,
-              (floor) => DatabaseFile._publishNonceFloor(
-                  raf, e.superblock!, ring, floor)));
+              (floor) => DatabaseFile._raiseNonce(raf, e, ring, floor)));
     e.commitSync();
   }
 

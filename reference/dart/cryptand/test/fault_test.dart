@@ -16,6 +16,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
+import 'package:cryptand/src/security.dart' show kNonceGap, nonceGap;
 import 'package:cryptand/src/cow.dart';
 import 'package:test/test.dart';
 
@@ -441,6 +442,37 @@ void main() {
     test('the same workload after a fall-back, then a second cut', () async {
       await _check('twice', (c, rng) => Plan(), twice: true);
     }, timeout: const Timeout(Duration(minutes: 10)));
+    test('F-266: a power cut at every write, nonce raises mid-commit',
+        () async {
+      nonceGap = 16; // a rule-3 raise every 16 allocations
+      final dir = Directory.systemTemp.createTempSync('fault-');
+      final out = <String>[];
+      try {
+        for (final modes in [_modes, const [Durability.sync]]) {
+          _modes = modes;
+          for (final seed in [1, 3]) {
+            final dry = '${dir.path}/n${modes.length}-$seed.cryptand';
+            final d = await _create(dry, true);
+            Faults.arm(dry, Plan());
+            await _workload(d.engine, seed);
+            final writes = Faults.counts(dry).$1;
+            Faults.disarm(dry);
+            _abandon(d);
+            for (var k = 0; k < writes; k++) {
+              if (await _one(dir, 'n${modes.length}-$k', seed,
+                      (c, rng) => Plan()..crashAtWrite = k)
+                  case final f?) {
+                out.add('modes=${modes.length} k=$k $f');
+              }
+            }
+          }
+        }
+      } finally {
+        nonceGap = kNonceGap;
+        dir.deleteSync(recursive: true);
+      }
+      expect(out, isEmpty, reason: out.take(5).join('\n'));
+    }, timeout: const Timeout(Duration(minutes: 20)));
     test('F-264: a kill never splits a batch larger than the memtable cap',
         () async {
       _memEntries = 8; // batches run to 40 writes
