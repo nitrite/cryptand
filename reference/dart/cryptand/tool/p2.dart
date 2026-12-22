@@ -41,6 +41,8 @@ int next(int s) {
 }
 
 /// Incompressible bytes, different per (key, revision), as Rust's `value`.
+final compressible = Platform.environment.containsKey('P2_COMPRESSIBLE');
+
 void value(int i, int rev, Uint8List buf) {
   var s = (i * 0x9E3779B97F4A7C15) ^ (rev * 0xD1B54A32D192ED03) | 1;
   final bd = ByteData.sublistView(buf);
@@ -52,6 +54,14 @@ void value(int i, int rev, Uint8List buf) {
       for (var b = 0; o + b < buf.length; b++) {
         buf[o + b] = (s >>> (8 * b)) & 0xFF;
       }
+    }
+  }
+  // P2_COMPRESSIBLE=1: a random quarter, repeated, as Rust's p2 (G1's
+  // compressible corpus).
+  if (compressible) {
+    final q = buf.length ~/ 4 < 1 ? 1 : buf.length ~/ 4;
+    for (var j = q; j < buf.length; j++) {
+      buf[j] = buf[j % q];
     }
   }
 }
