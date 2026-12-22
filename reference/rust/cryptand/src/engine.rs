@@ -400,6 +400,9 @@ pub struct Engine {
     pub now_ms: Option<u64>,
 
     pub visible_seq: u64,
+    /// 10 §1: the last seq a step-D flush reached — the superblock's
+    /// `visible_seq`, which lags the in-process one under none/os.
+    pub flushed_seq: u64,
     pub next_seq: u64,
     pub(crate) live_snapshots: Vec<Snapshot>,
     written_at: HashMap<Vec<u8>, u64>,
@@ -604,6 +607,7 @@ impl Engine {
             vlog_dirty: HashSet::new(),
             now_ms: None,
             visible_seq: 0,
+            flushed_seq: 0,
             next_seq: 1,
             live_snapshots: Vec::new(),
             written_at: HashMap::new(),
@@ -761,6 +765,11 @@ impl Engine {
         } else {
             Pager::open(path, sb.page_size(), sb.page_count)?
         };
+        let mut pager = pager;
+        for which in 0..2u8 {
+            let pc = pager.read_slot(which).ok().and_then(|raw| Superblock::parse(&raw).ok()).map_or(0, |s| s.page_count);
+            pager.slot_pages[which as usize] = pc;
+        }
         let pc = ProfileConstants::from_superblock(&sb);
         let shards = sb.memtable_shards.max(1) as usize;
         let mut e = Engine {
@@ -812,6 +821,7 @@ impl Engine {
             vlog_dirty: HashSet::new(),
             now_ms: None,
             visible_seq: sb.visible_seq,
+            flushed_seq: sb.visible_seq,
             next_seq: sb.next_seq,
             live_snapshots: Vec::new(),
             written_at: HashMap::new(),
@@ -1808,7 +1818,8 @@ impl Engine {
     fn flush_untagged(&mut self) -> Result<()> {
         self.arm()?;
         if self.memtable_len() == 0 {
-            self.visible_seq = self.next_seq.saturating_sub(1);
+            self.flushed_seq = self.next_seq.saturating_sub(1);
+            self.visible_seq = self.flushed_seq;
             return Ok(());
         }
         let mut all: Vec<(Vec<u8>, MemEntry)> = Vec::with_capacity(self.memtable_len());
@@ -1832,7 +1843,11 @@ impl Engine {
             b.add(SegEntry { internal_key: ik, value_kind: e.value_kind, value: e.value, expiry_ms: e.expiry_ms })?;
         }
         self.publish_flushed(b)?;
-        self.visible_seq = self.next_seq.saturating_sub(1);
+        // A flush also advances the in-process value, as Dart's does: what a
+        // published segment holds is visible, and compact()'s merge (10 §6)
+        // floors at it (asked the parent: 10 §1 names only step G).
+        self.flushed_seq = self.next_seq.saturating_sub(1);
+        self.visible_seq = self.flushed_seq;
         Ok(())
     }
 
@@ -3272,15 +3287,31 @@ impl Engine {
         // 13 §5: shrink() seals the open value-log segments first.
         self.seal_unsealed_vlog_segments()?;
         let before = self.pager.page_count;
-        // What was freed since the last commit is reusable from the next. Every
-        // commit but the one the truncate follows is at the durability the
-        // caller last asked for, as in `compact()`.
-        self.commit(self.durability_achieved)?;
-        self.pager.low_first = true;
-        let moved = self.relocate_all();
-        self.pager.low_first = false;
-        moved?;
-        self.cut_tail()?;
+        // 01 §6 step 2 (1769917): one ordinary sync commit, even when nothing
+        // will move — step D, credit and maintain() as any user commit — and
+        // the jobs it leaves running are finished.
+        self.commit(Durability::Sync)?;
+        self.drain_running()?;
+        // Step 3: moves and the cut are maintenance publishes, synced (they
+        // inherit `durability_achieved` from the commit above): no step D,
+        // no credit, no maintain(), so their number cannot reach the trace.
+        let was = std::mem::replace(&mut self.in_maint, true);
+        let r = (|| -> Result<()> {
+            self.pager.low_first = true;
+            let moved = self.relocate_all();
+            self.pager.low_first = false;
+            moved?;
+            self.cut_tail()?;
+            // 01 §6: the file follows the cut only when neither slot names
+            // pages past it; one more synced superblock fills the other slot.
+            if self.pager.slot_pages.iter().any(|&p| p > self.pager.page_count) {
+                self.commit(Durability::Sync)?;
+                self.pager.truncate_to_page_count()?;
+            }
+            Ok(())
+        })();
+        self.in_maint = was;
+        r?;
         Ok(before.saturating_sub(self.pager.page_count))
     }
 
@@ -3595,6 +3626,10 @@ impl Engine {
         let r = self.commit_inner(durability);
         self.committing = false;
         let id = r?;
+        // 10 §1 (ceff981): step G advances the in-process visible_seq in
+        // every mode — a snapshot taken now sees this commit, memtable
+        // included, and min_retained_seq floors at it.
+        self.visible_seq = self.next_seq.saturating_sub(1);
         // 01 §6: the tail cut in commit_inner is named by the superblock just
         // written; the file follows it (SHOULD) only once that superblock is
         // durable. Until then the older slot, which a torn write falls back
@@ -3680,7 +3715,8 @@ impl Engine {
         let durable = (self.sb.commit_id, self.sb.min_retained_commit, self.pager.min_retained_commit);
         let new_commit = self.sb.commit_id + 1;
         self.sb.commit_id = new_commit;
-        self.sb.visible_seq = self.visible_seq;
+        // 10 §1: the superblock's visible_seq is what its roots reach.
+        self.sb.visible_seq = self.flushed_seq;
         self.sb.next_seq = self.next_seq;
         self.sb.next_tree_id = self.catalog.next_tree_id;
         self.sb.catalog_root = self.catalog.tree.root;
@@ -3693,7 +3729,7 @@ impl Engine {
         self.sb.root_nonces = self.root_nonces();
         // §8 rule 2: other processes' live slots pin like our own snapshots.
         self.sb.min_retained_commit = pinned.map_or(self.min_retained_commit(), |c| self.min_retained_commit().min(c.saturating_sub(1)));
-        self.sb.min_retained_seq = self.min_retained_seq();
+        self.sb.min_retained_seq = self.min_retained_seq().min(self.flushed_seq);
         self.sb.modified_utc_ms = now_millis();
         self.pager.min_retained_commit = self.sb.min_retained_commit;
         if let Err(e) = self.write_superblock(durability) {
@@ -3707,7 +3743,7 @@ impl Engine {
         self.prune_written_at();
         self.events.push(StoreEvent::Commit {
             commit_id: new_commit,
-            visible_seq: self.visible_seq,
+            visible_seq: self.next_seq.saturating_sub(1),
         });
         Ok(new_commit)
     }
@@ -3856,6 +3892,7 @@ impl Engine {
             );
         }
         self.pager.write_at(offset, &image)?;
+        self.pager.slot_pages[(offset != 0) as usize] = page_count;
         let achieved2 = self.pager.sync(durability)?;
         self.durability_achieved = achieved.min(achieved2);
         self.sb.durability_achieved = self.durability_achieved as u8;

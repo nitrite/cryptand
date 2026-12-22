@@ -230,6 +230,7 @@ impl Checkpoints for Engine {
         self.vlog_stats_tree.root = c.vlog_stats_root;
         self.changefeed.root = c.changefeed_root;
         self.visible_seq = c.seq;
+        self.flushed_seq = c.seq;
         self.commit(crate::container::Durability::Sync)?;
         Ok(())
     }

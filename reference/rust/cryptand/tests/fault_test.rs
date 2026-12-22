@@ -496,3 +496,36 @@ fn a_durable_tail_cut_survives_power_loss_at_any_write() {
     tail_sweep(false, true);
     tail_sweep(true, true);
 }
+
+/// 01 §6 (f0c4f7d): the file is never cut below either slot's page_count.
+/// A synced commit cuts the tail; its own slot is then damaged, so open
+/// falls back to the other slot, whose free tree still names the cut pages.
+#[test]
+fn a_cut_never_goes_below_the_older_slot() {
+    for encrypted in [false, true] {
+        let t = TempDb::new("tail-older-slot");
+        let (mut e, high) = tail_setup(&t.path, encrypted);
+        // Synced commits until one cuts: its predecessor still names `high`.
+        for _ in 0..4 {
+            if e.pager.page_count < high {
+                break;
+            }
+            e.commit(Durability::Sync).unwrap();
+        }
+        let cut = e.pager.page_count;
+        assert!(cut < high, "enc={encrypted}: no tail was cut");
+        let ps = e.pager.page_size as u64;
+        let newest = e.sb.commit_id;
+        drop(e);
+        let slot = if newest % 2 == 1 { 0 } else { ps };
+        let mut f = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+        use std::io::{Seek, SeekFrom, Write};
+        f.seek(SeekFrom::Start(slot + 64)).unwrap();
+        f.write_all(&[0xA5; 256]).unwrap();
+        drop(f);
+        let mut e = Engine::open(&t.path, encrypted.then_some(&KEY[..])).unwrap();
+        assert_eq!(e.pager.page_count, high, "enc={encrypted}: open did not fall back to the older slot");
+        let bad: Vec<_> = e.verify().unwrap().findings.into_iter().filter(|f| f.class != Class::Warning).collect();
+        assert!(bad.is_empty(), "enc={encrypted}: {bad:?}");
+    }
+}

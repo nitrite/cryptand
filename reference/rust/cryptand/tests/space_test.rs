@@ -36,8 +36,10 @@ fn f150_overwriting_the_same_values_does_not_grow_the_file() {
     assert!(len <= at_50 + at_50 / 10, "still growing: {at_50} at cycle 50, {len} at 100");
     // CFF 2.0 (04 §6.2): an open value-log extent is vlog_segment_bytes
     // (64 MiB on desktop) and a sealed tail is freed, so one extent's worth
-    // of free space may sit inside the file.
-    assert!(len < (64 << 20) + (16 << 20), "file {len} bytes for 1 MiB live");
+    // of free space may sit inside the file. 01 §6 (f0c4f7d): the file is
+    // never cut below the other slot's page_count, which still names the
+    // extent the commit before the cut had open: one more extent.
+    assert!(len < 2 * (64 << 20) + (16 << 20), "file {len} bytes for 1 MiB live");
 }
 
 #[test]

@@ -516,6 +516,15 @@ impl EngineVerify for Engine {
             }
             covered = covered.max(next.1).max(next.0.min(page_count));
         }
+        // §9 step 7, 01 §6: a free extent lies inside the file. A cut below
+        // the fallback slot's page_count leaves its free tree naming pages
+        // the file no longer holds.
+        let ps = self.pager.page_size as u64;
+        for &(start, end) in &free {
+            if self.pager.ensure_within(start * ps, (end - start) * ps).is_err() {
+                r.add(Class::Corruption, format!("free extent claims {} pages from {start}, but the file ends before it", end - start));
+            }
+        }
 
         // §11 invariant 11 (04 §6.7): used ≤ space_bound, unless no eligible
         // victim exists or the last commit alone carried it over. The file

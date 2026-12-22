@@ -136,6 +136,9 @@ pub struct Pager {
     pub page_count: u64,
     free: FreeMap,
     pub min_retained_commit: u64,
+    /// `page_count` of the superblock in slot A and slot B (0: none valid).
+    /// 01 §6: the file is never cut below either.
+    pub slot_pages: [u64; 2],
     pub page_reads: u64,
     /// Reads issued by `read_at`, each one syscall (F-237's control).
     pub read_calls: u64,
@@ -266,6 +269,7 @@ impl Pager {
             page_count: 0,
             free: FreeMap::default(),
             min_retained_commit: 0,
+            slot_pages: [0; 2],
             page_reads: 0,
             read_calls: 0,
             page_writes: 0,
@@ -1280,7 +1284,10 @@ impl Pager {
     /// `10-transactions.md` §4: an implementation MAY truncate to `page_count`
     /// on open; it MUST NOT require truncation to be correct.
     pub fn truncate_to_page_count(&mut self) -> Result<()> {
-        let bytes = self.page_count * self.page_size as u64;
+        // 01 §6: never below either slot's page_count — a torn newest slot
+        // falls back to the other, whose free tree names pages up to its own.
+        let pages = self.page_count.max(self.slot_pages[0]).max(self.slot_pages[1]);
+        let bytes = pages * self.page_size as u64;
         match &mut self.file {
             Some(f) => {
                 #[cfg(feature = "faults")]
