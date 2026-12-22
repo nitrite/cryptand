@@ -129,12 +129,17 @@ abstract final class DatabaseFile {
     sealSuperblock(image, e.keys);
     final want = store.pageCount * store.pageSize;
     if (raf.lengthSync() < want) raf.truncateSync(want);
+    final prevPages = e.superblock?.pageCount ?? 0;
     final durable = e.durabilityAchieved == Durability.sync;
     if (durable) store.sync();
     fileWrite(raf, sb.commitId.isOdd ? 0 : store.pageSize, image);
     if (durable) store.sync();
-    // 01 §6 (F-261): the filesystem sees the cut once the superblock is out.
-    if (raf.lengthSync() > want) raf.truncateSync(want);
+    // 01 §6 (F-261): the filesystem sees the cut once a synced superblock
+    // names it, and never below the other slot's page_count, so a torn
+    // newest slot falls back to a superblock whose pages are all in the file.
+    final keep = (prevPages > store.pageCount ? prevPages : store.pageCount) *
+        store.pageSize;
+    if (durable && raf.lengthSync() > keep) raf.truncateSync(keep);
     // The nonce floor rewrites both slots from this, so it must be the latest.
     e.superblock = sb;
   }

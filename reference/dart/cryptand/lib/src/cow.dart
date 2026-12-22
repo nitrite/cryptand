@@ -181,8 +181,7 @@ final class PageStore {
   int _pageCount = 0;
 
   /// §6's free tree, in memory. Keyed `(commit_id, start_page)`.
-  final SplayTreeMap<(int, int), int> _free = SplayTreeMap((a, b) =>
-      a.$1 != b.$1 ? a.$1.compareTo(b.$1) : a.$2.compareTo(b.$2));
+  final _FreeMap _free = _FreeMap();
 
   /// §6's reclamation rule: "an extent freed at `commit_id = N` may be
   /// reallocated once `N <= min_retained_commit`". Until a caller sets this,
@@ -491,18 +490,18 @@ final class PageStore {
   /// `page_count` is free and reclaimable, lower `page_count` past it.
   void cutFreeTail() {
     while (true) {
-      (int, int)? tail;
-      for (final e in _free.entries) {
-        if (e.key.$2 + e.value == _pageCount &&
-            e.key.$1 <= minRetainedCommit &&
-            e.key.$1 < commitId - 1) {
-          tail = e.key;
-          break;
-        }
+      // F-199: the extent ending at page_count is the one with the highest
+      // start, found through [_FreeMap.byStart] rather than a scan.
+      final last = _free.byStart.lastKey();
+      if (last == null) return;
+      final k = _free.byStart[last]!;
+      if (k.$2 + _free[k]! != _pageCount ||
+          k.$1 > minRetainedCommit ||
+          k.$1 >= commitId - 1) {
+        return;
       }
-      if (tail == null) return;
-      _free.remove(tail);
-      _pageCount = tail.$2;
+      _free.remove(k);
+      _pageCount = k.$2;
       if (file == null) _pages.length = _pageCount;
     }
   }
@@ -2171,3 +2170,49 @@ final class _Posix {
 /// Unsigned 64-bit `a > b` (commit ids are `u64`, Dart `int` is signed).
 bool _gtU64(int a, int b) => (a ^ _signBit) > (b ^ _signBit);
 const int _signBit = -0x8000000000000000;
+
+/// The free list keyed `(commit_id, start_page)`, with an index by start page
+/// so [PageStore.cutFreeTail] finds the tail extent without a scan (F-199).
+final class _FreeMap extends MapBase<(int, int), int> {
+  final SplayTreeMap<(int, int), int> _m = SplayTreeMap((a, b) =>
+      a.$1 != b.$1 ? a.$1.compareTo(b.$1) : a.$2.compareTo(b.$2));
+
+  final SplayTreeMap<int, (int, int)> byStart = SplayTreeMap();
+
+  @override
+  int? operator [](Object? key) => _m[key];
+
+  @override
+  void operator []=((int, int) key, int value) {
+    _m[key] = value;
+    byStart[key.$2] = key;
+  }
+
+  @override
+  int? remove(Object? key) {
+    final v = _m.remove(key);
+    if (v != null && key is (int, int)) byStart.remove(key.$2);
+    return v;
+  }
+
+  @override
+  void clear() {
+    _m.clear();
+    byStart.clear();
+  }
+
+  @override
+  Iterable<(int, int)> get keys => _m.keys;
+
+  @override
+  Iterable<MapEntry<(int, int), int>> get entries => _m.entries;
+
+  @override
+  Iterable<int> get values => _m.values;
+
+  @override
+  void removeWhere(bool Function((int, int) key, int value) test) {
+    _m.removeWhere(test);
+    byStart.removeWhere((_, k) => !_m.containsKey(k));
+  }
+}
