@@ -80,7 +80,9 @@ backends can offer at any price.
 
 The source database stays open and writable throughout. Nothing is locked;
 nothing is quiesced. That falls out of immutability — every extent the backup
-reads is one nothing will ever modify.
+reads is one nothing will ever modify. A backup MUST NOT change the source's
+layout: it seals none of its value-log segments. An open segment is copied up to
+the `bytes` of the commit being backed up.
 
 The destination is a normal `.cryptand` file with a **new `database_uuid`** and
 its `writers` list carried over plus the backup tool's id. An implementation MUST
@@ -206,7 +208,7 @@ An implementation MUST expose, and all MUST be incremental and resumable
 | `reprofile()` | convert to the current profile's constants (`12-profiles.md` §6) |
 | `encrypt()` / `decrypt()` | convert the file's pages to or from encrypted, page by page (`14-security.md` §8.3) |
 | `add_key()` / `remove_key()` | add or drop a keyslot — one superblock write, no data touched |
-| `rotate_master_key()` | re-encrypt every page and record under a fresh master key |
+| `rotate_master_key()` | one ordinary `sync` commit (step D, credit and `maintain()` as for any), then the steps of a close (`10-transactions.md` §10), then re-encrypt every page and record under a fresh master key. The rotated file is opened like any other: credit starts at 0 |
 | `crypto_erase()` | zero every keyslot in both superblock slots; irreversible (`14-security.md` §8.2) |
 
 None may block longer than `max_foreground_stall_ms` per step.
