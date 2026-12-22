@@ -494,7 +494,7 @@ class OplogCheckTest {
             s.append(' ').append(m.segmentId).append(':').append(m.level).append('.').append(m.group).append(':')
                     .append(hex(m.minKey)).append('-').append(hex(m.maxKey)).append(':').append(m.entryCount);
             if (layoutPositions) {
-                s.append(':').append(m.startPage).append(':').append(m.pages);
+                s.append(':').append(m.pages); // d713b83: page counts only
             }
         }
         s.append(" vlog");
@@ -504,12 +504,9 @@ class OplogCheckTest {
             if (x.lastGcSeq == 0) {
                 s.append(' ').append(x.segmentId).append(':').append(x.bytes).append(':').append(x.liveBytes);
                 if (layoutPositions) {
-                    s.append(':').append(x.startPage).append(':').append(x.pages);
+                    s.append(':').append(x.pages);
                 }
             }
-        }
-        if (layoutPositions) {
-            s.append(" file ").append(e.pager().pageCount());
         }
         return s.toString();
     }

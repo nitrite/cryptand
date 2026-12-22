@@ -21,5 +21,13 @@ class BestFitTest {
         assertEquals(300, free.get(Pager.bestFit(free, 4, 8)).startPage());
         assertEquals(100, free.get(Pager.bestFit(free, 5, 8)).startPage());
         assertEquals(-1, Pager.bestFit(free, 9, 8));
+
+        // A split remainder keeps its commit_id and lands last in the list; it
+        // still wins a tie against a later commit_id or a higher start_page.
+        List<Pager.FreeExtent> split = new ArrayList<>();
+        split.add(new Pager.FreeExtent(6, 50, 4));
+        split.add(new Pager.FreeExtent(4, 700, 4));
+        split.add(new Pager.FreeExtent(4, 604, 4)); // remainder of (4, 600, 8) after 4 pages
+        assertEquals(604, split.get(Pager.bestFit(split, 4, 8)).startPage());
     }
 }
