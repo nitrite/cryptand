@@ -216,6 +216,37 @@ void main(List<String> args) async {
       'live_key_bytes=${e.liveKeyBytes} used=$used space_bound=$bound '
       'free=${e.store.freedPages * e.store.pageSize} '
       'pages=${e.store.pageCount} page_size=${e.store.pageSize}');
+  // Free-extent histogram (N3 G2): buckets by size in pages (powers of 2).
+  final st = e.store, pc = st.pageCount;
+  final hist = <int, (int, int)>{};
+  var reclaimable = 0, inLast10 = 0;
+  for (final x in st.freeExtents) {
+    final b = x.pages.bitLength - 1; // bucket [2^b, 2^(b+1))
+    final h = hist[b] ?? (0, 0);
+    hist[b] = (h.$1 + 1, h.$2 + x.pages);
+    if (x.commitId <= st.minRetainedCommit && x.commitId < st.commitId - 1) {
+      reclaimable += x.pages;
+    }
+    final lo = x.startPage > pc * 9 ~/ 10 ? x.startPage : pc * 9 ~/ 10;
+    if (x.startPage + x.pages > lo) inLast10 += x.startPage + x.pages - lo;
+  }
+  for (final b in hist.keys.toList()..sort()) {
+    stdout.writeln('free_hist pages=[${1 << b},${1 << (b + 1)}) '
+        'count=${hist[b]!.$1} pages_total=${hist[b]!.$2}');
+  }
+  String tail = 'other (tree / LSM page)';
+  for (final x in st.freeExtents) {
+    if (x.startPage + x.pages == pc) {
+      tail = 'free extent ${x.pages} pages, commit ${x.commitId}';
+    }
+  }
+  for (final x in e.vlog.segments.values) {
+    if (x.startPage + x.pageCount == pc) {
+      tail = 'vlog segment ${x.id}, ${x.pageCount} pages';
+    }
+  }
+  stdout.writeln('free_total=${st.freedPages} reclaimable=$reclaimable '
+      'in_last_10pct=$inLast10 page_count=$pc tail="$tail"');
   stdout.writeln('space_peak=${e.spacePeak.toStringAsFixed(3)} '
       'space_waits=${e.spaceWaits}');
   stdout.writeln('# done');
