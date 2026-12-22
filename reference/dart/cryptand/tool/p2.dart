@@ -23,6 +23,10 @@ import '../bench/harness.dart';
 final barrier =
     int.tryParse(Platform.environment['P2_BARRIER'] ?? '') ?? 100000;
 
+/// P2_DURABILITY: none | os | sync (default) | full, for every commit.
+final Durability _durability = Durability.values.firstWhere(
+    (d) => d.name == (Platform.environment['P2_DURABILITY'] ?? 'sync'));
+
 /// Whole-disk bytes written; `settle` syncs first (as Rust `device_written`).
 int deviceWritten(bool settle) {
   if (settle) Process.runSync('sync', []);
@@ -183,10 +187,10 @@ void main(List<String> args) async {
     value(i, 0, buf);
     await e.put(tree, CNitriteId(snowflakeId(i)), buf);
     logical += rec;
-    if ((i + 1) % barrier == 0) await e.commit();
+    if ((i + 1) % barrier == 0) await e.commit(durability: _durability);
     if ((i + 1) % (n ~/ 20).clamp(1, n) == 0) report('load', i + 1);
   }
-  await e.commit();
+  await e.commit(durability: _durability);
   report('load', n);
   final loadLogical = logical;
   final loadDev = deviceWritten(true) - dev0;
@@ -198,12 +202,12 @@ void main(List<String> args) async {
     value(i, op + 1, buf);
     await e.put(tree, CNitriteId(snowflakeId(i)), buf);
     logical += rec;
-    if ((op + 1) % barrier == 0) await e.commit();
+    if ((op + 1) % barrier == 0) await e.commit(durability: _durability);
     if ((op + 1) % (total ~/ 60).clamp(1, total) == 0) {
       report('overwrite', op + 1);
     }
   }
-  await e.commit();
+  await e.commit(durability: _durability);
   report('final', n + total);
   await e.close();
   final dev = deviceWritten(true) - dev0;
