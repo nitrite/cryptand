@@ -64,6 +64,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-23 00:40: human away; decisions go to the recommended option and are logged here. Closing lists sent to all three; P2 order J, R, D.
+  J's whole-tree rewrites: 85 MB of ~36 GB at 4 GB random, left as is; N6 checks them at 40 GB. D's 6094986 checked here.
 - 12-23: human: the superblock carrying a collection's free is synced (04 §6.8), so its extent is reusable at once; G2 stays 1.5x + 3.
   Cause of J's 9 MB: freed segments wait for the next sync. Scratch Rust, 1 GB: peak 4 MB under the limit to 38 MB under, 132 to 173 syncs.
   A commit larger than a segment on a small database can still go over. J JSON P2: WA 0.827, peak 6.201 GB.
