@@ -114,6 +114,8 @@ final class VlogSegment {
     this.codec = 0,
     PageStore? store,
   }) : store = store ?? PageStore(pageSize: pageSize) {
+    // 04 §6.2 (CFF 2.0): the commit_id the segment is created under.
+    crcSeed = this.store.commitId;
     startPage = this.store.allocExtent(pageCount);
     _writeHeadPage();
   }
@@ -153,6 +155,8 @@ final class VlogSegment {
     r.u8(); // reserved (1.x heat_class)
     final codec = r.u8();
     final encrypted = r.u8() == 1; // byte 39
+    r.u64(); // nonce_base
+    final crcSeed = r.u64(); // offset 48
     if (off != dataOffset) {
       throw CorruptionException('data_offset $off is not $dataOffset');
     }
@@ -166,7 +170,8 @@ final class VlogSegment {
         codec: codec,
         store: store)
       ..startPage = startPage
-      ..encrypted = encrypted;
+      ..encrypted = encrypted
+      ..crcSeed = crcSeed;
     if (sealed && pages < s.pageCount) s._pages = pages; // trimmed at seal
     if (capacity < 0 || s.pageCount != pages) {
       throw CorruptionException(
@@ -210,6 +215,11 @@ final class VlogSegment {
   final int pageSize;
   final int capacity;
   final int createdSeq;
+
+  /// Head offset 48 (CFF 2.0): `crc_seed`, which every record's crc32c covers
+  /// first, so a record left by a lost commit fails in a later life of the
+  /// extent (01 §2.2). Kept when the extent is relocated.
+  int crcSeed = 0;
 
   /// Head byte 38: the codec a COMPRESSED record here uses; 0 when encrypted.
   final int codec;
@@ -269,7 +279,8 @@ final class VlogSegment {
       ..u8(encrypted ? 0 : codec)
       ..u8(encrypted ? 1 : 0)
       ..u64(0) // nonce_base
-      ..bytes(Uint8List(16));
+      ..u64(crcSeed)
+      ..bytes(Uint8List(8));
     final page = Uint8List(pageSize)
       ..setRange(PageHeader.size, PageHeader.size + w.length, w.view);
     // The head page is a page, so it carries the 40-byte header of
@@ -361,8 +372,8 @@ final class VlogSegment {
     // encrypted record it starts after the clear counter, so a walker that has
     // no key still bounds the damage.
     final crc = crypto == null
-        ? crc32c(body.view)
-        : crc32c(body.view, 8, body.length);
+        ? crc32cSeeded(crcSeed, body.view)
+        : crc32cSeeded(crcSeed, body.view, 8, body.length);
     final recordLen = body.length + 4;
     final head = ByteWriter(10)..uvar(recordLen);
     final total = head.length + recordLen;
@@ -452,9 +463,10 @@ final class VlogSegment {
     // authority on the rest. ponytail: per-record probe, per-segment once M5
     // writes byte 39.
     final plain = crypto == null ||
-        (!crypto.strict && crc32c(buf, bodyStart, crcAt) == stored);
+        (!crypto.strict &&
+            crc32cSeeded(crcSeed, buf, bodyStart, crcAt) == stored);
     final crcFrom = plain ? bodyStart : bodyStart + 8;
-    if (crc32c(buf, crcFrom, crcAt) != stored) {
+    if (crc32cSeeded(crcSeed, buf, crcFrom, crcAt) != stored) {
       throw CorruptionException('value-log record CRC mismatch at $ptr');
     }
     if (plain) {
@@ -542,7 +554,7 @@ final class VlogSegment {
     final crcAt = body + len - 4;
     final plain = crypto == null ||
         (!crypto.strict &&
-            crc32c(buf, body, crcAt) ==
+            crc32cSeeded(crcSeed, buf, body, crcAt) ==
                 ByteData.sublistView(buf).getUint32(crcAt, Endian.little));
     if (!plain) {
       final rec = _decode(ptr, buf, crypto);

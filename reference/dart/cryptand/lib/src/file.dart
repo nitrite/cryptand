@@ -691,7 +691,8 @@ abstract final class DatabaseFile {
           final body = r.position, crcAt = body + len - 4;
           final next = body + len;
           // F-132: a converting file's plaintext records stay as they are.
-          if (crc32c(raw, body, crcAt) != bd.getUint32(crcAt, Endian.little)) {
+          if (crc32cSeeded(v.crcSeed, raw, body, crcAt) !=
+              bd.getUint32(crcAt, Endian.little)) {
             final counter = bd.getUint64(body, Endian.little);
             final treeId = bd.getUint32(body + 8, Endian.little);
             final seq = bd.getUint64(body + 12, Endian.little);
@@ -722,7 +723,8 @@ abstract final class DatabaseFile {
             raw
               ..setRange(body + 21, crcAt - 16, c.ciphertext)
               ..setRange(crcAt - 16, crcAt, c.tag);
-            bd.setUint32(crcAt, crc32c(raw, body + 8, crcAt), Endian.little);
+            bd.setUint32(
+                crcAt, crc32cSeeded(v.crcSeed, raw, body + 8, crcAt), Endian.little);
             write(base + off, Uint8List.sublistView(raw, off, next));
           }
           off = next;
@@ -1637,7 +1639,7 @@ extension ConvertApi on Database {
         throw CorruptionException('value-log segment ${v.id} first record');
       }
       final raw = store.readAt(at + r.position, len);
-      final plain = crc32c(raw, 0, len - 4) ==
+      final plain = crc32cSeeded(v.crcSeed, raw, 0, len - 4) ==
           ByteData.sublistView(raw).getUint32(len - 4, Endian.little);
       if (plain != want) {
         converted++;
