@@ -1914,18 +1914,26 @@ public final class Engine implements AutoCloseable {
     /** Pins a snapshot against version collapsing and page reuse. It MUST be released. */
     public Snapshot pin() {
         Snapshot s = Snapshot.of(sb);
-        liveSnapshots.add(new long[]{s.seq(), s.commitId(), options.clock.getAsLong()});
+        long[] e = {s.seq(), s.commitId(), options.clock.getAsLong()};
+        synchronized (pinEntries) {
+            pinEntries.put(s, e);
+        }
+        liveSnapshots.add(e);
         return s;
     }
 
     public void unpin(Snapshot s) {
-        for (long[] e : liveSnapshots) {
-            if (e[0] == s.seq() && e[1] == s.commitId()) {
-                liveSnapshots.remove(e);
-                return;
-            }
+        long[] e;
+        synchronized (pinEntries) {
+            e = pinEntries.remove(s);
+        }
+        if (e != null) {
+            liveSnapshots.remove(e); // F-261: the exact entry (long[] equals is identity), never one alike
         }
     }
+
+    /** F-261: each pin's own retention entry. */
+    private final java.util.IdentityHashMap<Snapshot, long[]> pinEntries = new java.util.IdentityHashMap<>();
 
     /**
      * Commits a tree whose root lives in its catalog descriptor, creating,
@@ -2563,6 +2571,7 @@ public final class Engine implements AutoCloseable {
         private Row current;
         private boolean closed;
         private final long pinnedCommit;
+        private final long[] snapEntry;
 
         Cursor(int treeId, byte[] lowCke, byte[] highCke, boolean reverse, long snapshotSeq, long nowMs) {
             checkReader();
@@ -2576,7 +2585,8 @@ public final class Engine implements AutoCloseable {
             if (liveSnapshots.isEmpty()) {
                 oldestSnapshotOpenedAtMs = nowMs;
             }
-            liveSnapshots.add(new long[]{snapshotSeq, pinnedCommit, nowMs});
+            snapEntry = new long[]{snapshotSeq, pinnedCommit, nowMs};
+            liveSnapshots.add(snapEntry);
             readPins.acquire(pinnedCommit);
 
             byte[] from = Ikey.seekFloor(lowUk);
@@ -2723,12 +2733,7 @@ public final class Engine implements AutoCloseable {
             if (!closed) {
                 closed = true;
                 readPins.release();
-                for (long[] e : liveSnapshots) {
-                    if (e[0] == snapshotSeq && e[1] == pinnedCommit) {
-                        liveSnapshots.remove(e);
-                        break;
-                    }
-                }
+                liveSnapshots.remove(snapEntry); // F-261: its own entry, not a pin's with the same seq
             }
         }
     }
