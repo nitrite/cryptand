@@ -64,6 +64,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-23 08:45: D d9e3d05 verified here (787 passed, 46 skipped, analyze clean, 12 vectors against the scratch-fixed R).
+  J traced its G1 miss to load-phase syncs and asked to change 01 §6 allocation or accept 2.319. Both declined: with the same allocation
+  order R loads at WA 1.110 (J 1.280, D 1.111; load limit 1.2). J compares its syncs with R's; if R skips required syncs, all WA figures are reopened.
 - 12-23 08:40: J's last vector difference (s3) is a seal in finishDecrypt() that 14 §8.3 does not have; not the backup, as the 01:10 line says.
   With scratch fixes to R (conversion start) and J (that seal), R, J and D give the same traces on all 12 vectors. Neither fix is committed yet.
 - 12-23 08:20 (recommended option, human away): 14 §8.3 how encrypt()/decrypt() start: one ordinary `sync` commit, finish running jobs, seal,
