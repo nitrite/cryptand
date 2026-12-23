@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 
 use crate::container::{Durability, Profile};
@@ -44,15 +44,20 @@ pub struct Shared {
     pub next_nonce: AtomicU64,
     pub shards: Vec<Mutex<Shard>>,
     pub visible_seq: AtomicU64,
-    /// Sequence numbers handed out, and rows that have actually landed in a
-    /// shard. `10-transactions.md` §2.3 invariant 2 in its general form: the
-    /// watermark advances **only over a contiguous prefix of completed
-    /// reservations**, and with `fetch_add` allocation the prefix is complete
-    /// exactly when these two agree. Two atomics rather than a shared list,
-    /// because §2.2 forbids routing writers through a shared buffer and a
-    /// mutex-guarded list of pending ranges is one.
-    pub issued: AtomicU64,
-    pub landed: AtomicU64,
+    /// `10-transactions.md` §2.3 invariant 2: the watermark advances only over
+    /// completed reservations. A writer holds this for reading from taking its
+    /// seq until its rows are in a shard; the committer takes it for writing
+    /// just to drain, so every seq below `next_seq` is in what it drained.
+    /// Taken before the engine lock, never while holding it.
+    // ponytail: a drain waits for the writers in flight, and new ones wait for
+    // it; per-shard prefixes if that shows up in write latency.
+    in_flight: RwLock<()>,
+    /// One commit cycle at a time (F-275): from drain to publish the rows are
+    /// in neither a shard nor the engine, and a second cycle would publish a
+    /// watermark past them, or report nothing to commit.
+    cycle: Mutex<()>,
+    /// Odd while drained rows are on their way into the engine; `get` retries.
+    handover: AtomicU64,
     pub woken: Condvar,
     pub stop: AtomicBool,
     pub commits: AtomicU64,
@@ -65,6 +70,43 @@ pub struct Shared {
 impl Shared {
     fn shard_of(&self, key: &[u8]) -> usize {
         (crate::hash::cfh64(key) % self.shards.len() as u64) as usize
+    }
+
+    /// Steps A-G once. Returns 0 when nothing was buffered; every row written
+    /// before the call is then already published.
+    fn commit_cycle(&self, engine: &Mutex<Engine>, durability: Durability) -> Result<u64> {
+        let _cycle = self.cycle.lock().unwrap();
+        let mut drained: Vec<(Vec<u8>, MemEntry)> = Vec::new();
+        let next_seq = {
+            let _all_landed = self.in_flight.write().unwrap();
+            self.handover.fetch_add(1, Ordering::SeqCst);
+            for s in &self.shards {
+                let mut sh = s.lock().unwrap();
+                drained.extend(std::mem::take(&mut sh.rows));
+                sh.bytes = 0;
+            }
+            self.next_seq.load(Ordering::SeqCst)
+        };
+        if drained.is_empty() {
+            self.handover.fetch_add(1, Ordering::SeqCst);
+            return Ok(0);
+        }
+        let mut e = engine.lock().unwrap();
+        e.next_seq = e.next_seq.max(next_seq);
+        drained.sort_by_key(|(ik, _)| crate::segment::parse_internal_key(ik).map(|k| k.seq).unwrap_or(0));
+        for (ik, v) in drained {
+            e.adopt(ik, v);
+        }
+        self.handover.fetch_add(1, Ordering::SeqCst);
+        e.flush()?;
+        // The commit runs the maintenance loop (10 §6.2).
+        let id = e.commit(durability)?;
+        // Step G: wake every writer waiting at or below visible_seq.
+        self.visible_seq.store(e.visible_seq, Ordering::SeqCst);
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        drop(e);
+        self.woken.notify_all();
+        Ok(id)
     }
 }
 
@@ -95,8 +137,9 @@ impl Store {
             next_nonce: AtomicU64::new(engine.sb.next_nonce),
             shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
             visible_seq: AtomicU64::new(engine.visible_seq),
-            issued: AtomicU64::new(0),
-            landed: AtomicU64::new(0),
+            in_flight: RwLock::new(()),
+            cycle: Mutex::new(()),
+            handover: AtomicU64::new(0),
             woken: Condvar::new(),
             stop: AtomicBool::new(false),
             commits: AtomicU64::new(0),
@@ -124,15 +167,14 @@ impl Store {
         }
         self.check_committer()?;
         encoded.sort_by(|a, b| a.0.cmp(&b.0));
+        let _in_flight = self.shared.in_flight.read().unwrap();
         let base = self.shared.next_seq.fetch_add(rows.len() as u64, Ordering::SeqCst);
-        self.shared.issued.fetch_add(rows.len() as u64, Ordering::SeqCst);
         for (i, (cke_key, value)) in encoded.into_iter().enumerate() {
             let seq = base + i as u64;
             let entry = self.value_entry(tree, seq, &cke_key, value)?;
             let ik = internal_key(tree, &cke_key, seq, op::PUT);
             self.insert(ik, entry);
         }
-        self.shared.landed.fetch_add(rows.len() as u64, Ordering::SeqCst);
         Ok(base)
     }
 
@@ -140,8 +182,8 @@ impl Store {
         self.check_committer()?;
         let cke_key = crate::cke::encode(key)?;
         // Step 4: one fetch_add.
+        let _in_flight = self.shared.in_flight.read().unwrap();
         let seq = self.shared.next_seq.fetch_add(1, Ordering::SeqCst);
-        self.shared.issued.fetch_add(1, Ordering::SeqCst);
         let entry = if op_code == op::DELETE {
             MemEntry { value_kind: value_kind::EMPTY, value: Vec::new(), expiry_ms: None }
         } else {
@@ -150,9 +192,6 @@ impl Store {
         // Step 5: publish into shard h(key) % shards.
         let ik = internal_key(tree, &cke_key, seq, op_code);
         self.insert(ik, entry);
-        // Step 6: the row is now visible to the committer, and the completion
-        // count is what lets it recognise a contiguous prefix.
-        self.shared.landed.fetch_add(1, Ordering::SeqCst);
         Ok(seq)
     }
 
@@ -188,39 +227,7 @@ impl Store {
     /// engine's memtable, flushes, and publishes one superblock — **one barrier
     /// over *n* batches**, however many threads produced them.
     pub fn commit_once(&self) -> Result<u64> {
-        let issued = self.shared.issued.load(Ordering::SeqCst);
-        let mut drained: Vec<(Vec<u8>, MemEntry)> = Vec::new();
-        for s in &self.shared.shards {
-            let mut sh = s.lock().unwrap();
-            drained.extend(std::mem::take(&mut sh.rows));
-            sh.bytes = 0;
-        }
-        if drained.is_empty() {
-            return Ok(0);
-        }
-        // A writer that took a seq and has not yet inserted leaves a hole; the
-        // watermark must not advance past it (§2.3 invariant 2).
-        let complete = self.shared.landed.load(Ordering::SeqCst) >= issued;
-        let mut e = self.engine.lock().unwrap();
-        e.next_seq = e.next_seq.max(self.shared.next_seq.load(Ordering::SeqCst));
-        drained.sort_by_key(|(ik, _)| crate::segment::parse_internal_key(ik).map(|k| k.seq).unwrap_or(0));
-        for (ik, v) in drained {
-            e.adopt(ik, v);
-        }
-        e.flush()?;
-        if !complete {
-            // Hold the watermark where it was: the rows are in the memtable and
-            // will be published by the next commit, once every reservation
-            // below them has completed.
-            e.visible_seq = self.shared.visible_seq.load(Ordering::SeqCst);
-        }
-        let id = e.commit(self.durability)?;
-        // Step G: wake every writer waiting at or below visible_seq.
-        self.shared.visible_seq.store(e.visible_seq, Ordering::SeqCst);
-        self.shared.commits.fetch_add(1, Ordering::SeqCst);
-        drop(e);
-        self.shared.woken.notify_all();
-        Ok(id)
+        self.shared.commit_cycle(&self.engine, self.durability)
     }
 
     /// §2's committer, running off the writer threads.
@@ -231,37 +238,8 @@ impl Store {
         self.committer = Some(std::thread::spawn(move || {
             while !shared.stop.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(window_ms));
-                let issued = shared.issued.load(Ordering::SeqCst);
-                let mut drained: Vec<(Vec<u8>, MemEntry)> = Vec::new();
-                for s in &shared.shards {
-                    let mut sh = s.lock().unwrap();
-                    drained.extend(std::mem::take(&mut sh.rows));
-                    sh.bytes = 0;
-                }
-                if drained.is_empty() {
-                    continue;
-                }
-                let complete = shared.landed.load(Ordering::SeqCst) >= issued;
-                let Ok(mut e) = engine.lock() else { break };
-                e.next_seq = e.next_seq.max(shared.next_seq.load(Ordering::SeqCst));
-                drained.sort_by_key(|(ik, _)| crate::segment::parse_internal_key(ik).map(|k| k.seq).unwrap_or(0));
-                for (ik, v) in drained {
-                    e.adopt(ik, v);
-                }
-                if e.flush().is_err() {
-                    continue;
-                }
-                if !complete {
-                    e.visible_seq = shared.visible_seq.load(Ordering::SeqCst);
-                }
-                if e.commit(durability).is_err() {
-                    continue;
-                }
-                shared.visible_seq.store(e.visible_seq, Ordering::SeqCst);
-                shared.commits.fetch_add(1, Ordering::SeqCst);
-                // The commit above ran the maintenance loop (10 §6.2).
-                drop(e);
-                shared.woken.notify_all();
+                // A failed commit leaves its rows in the memtable for the next.
+                let _ = shared.commit_cycle(&engine, durability);
             }
         }));
     }
@@ -306,20 +284,29 @@ impl Store {
         let prefix = crate::segment::user_prefix(tree, &cke_key);
         // A read sees the shards first: every write since the last commit lives
         // there, and a point read that skipped them would not see them.
-        let mut best: Option<(u64, MemEntry)> = None;
-        for s in &self.shared.shards {
-            let sh = s.lock().unwrap();
-            for (ik, v) in sh.rows.range(prefix.clone()..) {
-                if !ik.starts_with(&prefix) || ik.len() != prefix.len() + 9 {
-                    break;
-                }
-                let seq = crate::segment::parse_internal_key(ik)?.seq;
-                if best.as_ref().map_or(true, |(s, _)| seq > *s) {
-                    best = Some((seq, v.clone()));
+        let (best, mut e) = loop {
+            let handover = self.shared.handover.load(Ordering::SeqCst);
+            let mut best: Option<(u64, MemEntry)> = None;
+            for s in &self.shared.shards {
+                let sh = s.lock().unwrap();
+                for (ik, v) in sh.rows.range(prefix.clone()..) {
+                    if !ik.starts_with(&prefix) || ik.len() != prefix.len() + 9 {
+                        break;
+                    }
+                    let seq = crate::segment::parse_internal_key(ik)?.seq;
+                    if best.as_ref().map_or(true, |(s, _)| seq > *s) {
+                        best = Some((seq, v.clone()));
+                    }
                 }
             }
-        }
-        let mut e = self.engine.lock().unwrap();
+            let e = self.engine.lock().unwrap();
+            // F-275: rows drained meanwhile may be in neither place yet.
+            if best.is_some() || (handover % 2 == 0 && self.shared.handover.load(Ordering::SeqCst) == handover) {
+                break (best, e);
+            }
+            drop(e);
+            std::thread::yield_now();
+        };
         if let Some((_, v)) = best {
             if v.value_kind == value_kind::EMPTY {
                 return Ok(None);
@@ -358,6 +345,35 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-275: rows drained by one commit and not yet in the engine are not
+    /// skipped by a second commit, nor missed by a read.
+    #[test]
+    fn a_commit_waits_for_rows_another_commit_drained() {
+        let store = Arc::new(Store::create_in_memory(Profile::Desktop).unwrap());
+        for round in 0..50i64 {
+            let key = Value::NitriteId(round);
+            let seq = store.put(16, &key, b"v").unwrap();
+            let held = store.engine.lock().unwrap();
+            let first = std::thread::spawn({ let s = store.clone(); move || s.commit_once().unwrap() });
+            while store.buffered_rows() > 0 {
+                std::thread::yield_now();
+            }
+            let second = std::thread::spawn({
+                let s = store.clone();
+                move || {
+                    s.commit_once().unwrap();
+                    s.shared.visible_seq.load(Ordering::SeqCst)
+                }
+            });
+            let read = std::thread::spawn({ let s = store.clone(); move || s.get(16, &key).unwrap() });
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            drop(held);
+            assert_eq!(read.join().unwrap().as_deref(), Some(&b"v"[..]), "round {round}: a finished write was not read");
+            assert!(second.join().unwrap() >= seq, "round {round}: commit_once returned before the row was published");
+            first.join().unwrap();
+        }
+    }
 
     /// F-162: a dead committer fails the next write instead of buffering forever.
     #[test]
