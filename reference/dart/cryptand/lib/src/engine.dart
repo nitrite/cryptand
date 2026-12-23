@@ -731,6 +731,13 @@ final class Engine {
             (e.key, VlogPointer.decode(e.value.value))
       ];
 
+  /// For `verify`: every memtable entry as (internal key, value kind, value).
+  Iterable<(Uint8List, int, Uint8List)> get memtableEntriesNow =>
+      _memtable.values.map((p) => (p.internalKey, p.valueKind, p.value));
+
+  /// A restore put older roots back: the next `verify` sets [liveKeyBytes].
+  bool recountKeyBytes = false;
+
   /// For `verify`: the seq of [user]'s current entry, expired or not.
   int? currentSeq(Uint8List user) => _winnerAt(user, null, expiry: false)?.seq;
 
@@ -1151,7 +1158,10 @@ final class Engine {
     final leaks = <(int, int)>[];
     final claims = afterRestore?.call() ?? const [];
     // Damage hides pages from the walk: leave them leaked, never free them.
-    if (verifyStructure(claims: claims, leaks: leaks).isSound) {
+    recountKeyBytes = true;
+    final sound = verifyStructure(claims: claims, leaks: leaks).isSound;
+    recountKeyBytes = false;
+    if (sound) {
       for (final (start, end) in leaks) {
         store.freeExtent(start, end - start);
       }
@@ -1532,7 +1542,10 @@ final class Engine {
   int _commitS({Durability durability = Durability.sync}) {
     if (_closed) throw const InvalidArgumentException('engine is closed');
     sessionPublish();
-    if (!_inMaint && !_committing) _waitForSpace(); // 10 §6, F-258
+    if (!_inMaint && !_committing) {
+      checkpoints.dropExpired(nowMs); // 13 §1 (F-296)
+      _waitForSpace(); // 10 §6, F-258
+    }
     _publishDue = false;
     _committing = true;
     try {

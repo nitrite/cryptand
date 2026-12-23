@@ -264,6 +264,14 @@ void main() {
       final e = await seeded(n: 20);
       await e.createCheckpoint('temp', expires: 5000, nowMs: 1000);
       await e.createCheckpoint('keep', nowMs: 1000);
+      // F-296: a commit past the expiry drops it unasked.
+      e.nowMs = 2999;
+      await e.createCheckpoint('auto', expires: 3000, nowMs: 1000);
+      await e.commit();
+      expect(e.checkpoints.get('auto'), isNotNull);
+      e.nowMs = 3000;
+      await e.commit();
+      expect(e.checkpoints.get('auto'), isNull);
       expect(e.dropExpiredCheckpoints(4000), isEmpty);
       expect(e.dropExpiredCheckpoints(5000), ['temp']);
       expect(e.checkpoints.all.map((c) => c.name), ['keep']);

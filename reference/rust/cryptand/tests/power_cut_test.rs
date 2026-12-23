@@ -510,6 +510,29 @@ fn a_nonce_raise_inside_a_batch_makes_its_commit_synced() {
     assert_eq!(state(&mut e), m, "the batch was lost");
 }
 
+/// F-299: a raise between step D and the superblock republishes the last
+/// commit's roots, so it carries that commit's counters, not the flushed ones.
+#[test]
+fn a_nonce_raise_after_the_flush_keeps_the_last_commits_counters() {
+    let t = TempDb::new("pc-raise-count");
+    let (mut e, m) = base(&t.path, true);
+    e.commit(Durability::Sync).unwrap();
+    for k in 500..520i64 {
+        e.put(T, &Value::NitriteId(k), b"inline").unwrap();
+        e.put(T, &Value::NitriteId(k + 100), &[7; 2500]).unwrap();
+    }
+    e.flush().unwrap();
+    let before = e.sb.commit_id;
+    e.narrow_nonce_window(0);
+    e.allocate_nonce().unwrap();
+    assert!(e.sb.commit_id > before, "no raise happened");
+    drop(e); // killed before the commit
+    let mut e = open(&t.path, true);
+    let bad: Vec<_> = e.verify().unwrap().findings.into_iter().filter(|f| f.class == Class::Corruption).collect();
+    assert!(bad.is_empty(), "verify: {bad:?}");
+    assert_eq!(state(&mut e), m);
+}
+
 /// F-266 item 3: an extent the pending commit freed is still named by the
 /// superblock a nonce raise publishes, so it stays blocked after the raise.
 #[test]

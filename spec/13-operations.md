@@ -48,7 +48,8 @@ MUST:
 - refuse, by default, to create a checkpoint that would pin more than
   `checkpoint_space_limit` (default: 25 % of the live size), unless the caller
   overrides it;
-- honour `expires` and drop the checkpoint automatically past it.
+- honour `expires` and drop the checkpoint automatically past it, at the latest
+  in the first commit the host makes after that time.
 
 **Opening one.** `open_at(checkpoint)` yields a read-only database at that
 snapshot. **Restoring one** rewrites the superblock to the checkpoint's roots;
@@ -185,6 +186,11 @@ When a page fails its checksum, an implementation MUST:
    range, never with a wrong or empty answer;
 5. mark the affected trees so that a query planner does not silently substitute
    an index scan that would return incomplete results.
+
+Background compaction and value-log collection MAY stop until the database is
+reopened once they meet corruption, provided commits and flushes continue and
+the reason is reported: compacting around the damage could drop a tombstone that
+hides an older row inside it.
 
 A corrupt segment at a level above the last is often fully recoverable: the
 older versions of its keys survive lower down, so dropping it loses only the

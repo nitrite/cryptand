@@ -129,6 +129,7 @@ extension EngineVerify on Engine {
     var segs = 0;
     var entries = 0;
     final live = <int, (int, int, int)>{};
+    final keyBytes = [0];
 
     final byLevel = <int, List<SegmentRef>>{};
     for (var l = 0; l <= lastLevel; l++) {
@@ -158,11 +159,11 @@ extension EngineVerify on Engine {
         }
 
         _checkHeaderAgainstManifest(f, ref, seg, entry.key);
-        if (deep) entries += _checkContents(f, ref, seg, live);
+        if (deep) entries += _checkContents(f, ref, seg, live, keyBytes);
       }
     }
 
-    if (deep) _checkLive(f, live);
+    if (deep) _checkLive(f, live, keyBytes);
     _checkDisjointness(f, byLevel);
     _checkPageAccounting(f, claims, leaks);
     // 04 §11 invariant 11 (16841d6): the file cannot say whether no eligible
@@ -402,6 +403,15 @@ extension EngineVerify on Engine {
 
   /// Resolves [p], and adds its record to its segment's live sums (bytes, raw,
   /// records) if the entry at internal key [k] is its key's current one.
+  /// 04 §6.7 `live_key_bytes`: a current entry's key and inline value bytes.
+  void _tallyKey(List<int> sum, Uint8List k, int kind, int valueLen) {
+    final p = parseInternalKey(k);
+    if (p.op != Op.put) return;
+    final user = Uint8List.sublistView(k, 0, k.length - 9);
+    if (currentSeq(user) != p.seq) return;
+    sum[0] += user.length - 4 + (kind == ValueKind.inline ? valueLen : 0);
+  }
+
   void _tallyLive(Map<int, (int, int, int)> live, Uint8List k, VlogPointer p) {
     final value = vlog.readValue(p);
     final user = Uint8List.sublistView(k, 0, k.length - 9);
@@ -412,8 +422,18 @@ extension EngineVerify on Engine {
 
   /// §11.10 (04 §6.7): tree 7's live counters are exact. Damage already found
   /// hides entries, so then nothing is compared.
-  void _checkLive(List<Finding> f, Map<int, (int, int, int)> live) {
+  void _checkLive(
+      List<Finding> f, Map<int, (int, int, int)> live, List<int> keyBytes) {
     if (f.isNotEmpty) return;
+    for (final (k, kind, value) in memtableEntriesNow) {
+      _tallyKey(keyBytes, k, kind, value.length);
+    }
+    if (recountKeyBytes) {
+      liveKeyBytes = flushedKeyBytes = keyBytes[0];
+    } else if (liveKeyBytes != keyBytes[0]) {
+      f.add(Finding('11.10',
+          'live_key_bytes is $liveKeyBytes, the index holds ${keyBytes[0]}'));
+    }
     for (final (k, p) in memtablePointers) {
       _tallyLive(live, k, p);
     }
@@ -429,7 +449,7 @@ extension EngineVerify on Engine {
 
   /// Invariants 1, 3, 4, 5 and 7 over a segment's entries.
   int _checkContents(List<Finding> f, SegmentRef ref, Segment seg,
-      Map<int, (int, int, int)> live) {
+      Map<int, (int, int, int)> live, List<int> keyBytes) {
     final h = seg.header;
     Uint8List? prev;
     var n = 0;
@@ -473,6 +493,8 @@ extension EngineVerify on Engine {
           minExpiry = rec.expiryMs!;
         }
       }
+
+      _tallyKey(keyBytes, k, rec.valueKind, rec.value.length);
 
       // §11.8: every VLOG pointer resolves to a record whose stored key
       // matches. A dangling pointer is the failure mode no checksum catches,

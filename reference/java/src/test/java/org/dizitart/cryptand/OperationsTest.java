@@ -315,10 +315,21 @@ class OperationsTest {
     @Test
     @DisplayName("13 §1: a checkpoint past its expiry is dropped, others stay")
     void expiredCheckpointsAreDropped(@TempDir Path dir) {
-        try (Engine e = Engine.create(dir.resolve("x.cryptand"), options())) {
+        long[] now = {1_000};
+        Engine.Options o = options();
+        o.clock = () -> now[0];
+        try (Engine e = Engine.create(dir.resolve("x.cryptand"), o)) {
             e.batch().put(TREE, key(1), val("a")).commit();
             e.checkpoint("old", 5_000L, true);
             e.checkpoint("kept", null, true);
+            // F-296: a commit past the expiry drops it unasked.
+            e.checkpoint("auto", 3_000L, true);
+            now[0] = 2_999;
+            e.commitNow();
+            assertNotNull(e.checkpointNamed("auto"));
+            now[0] = 3_000;
+            e.commitNow();
+            assertNull(e.checkpointNamed("auto"));
             assertEquals(List.of(), e.dropExpiredCheckpoints(4_999));
             assertEquals(List.of("old"), e.dropExpiredCheckpoints(5_000));
             assertNotNull(e.checkpointNamed("kept"));

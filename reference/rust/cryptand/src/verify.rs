@@ -123,6 +123,7 @@ impl EngineVerify for Engine {
         // entry per page cost O(pages): ~8.6M at 10^8 documents.
         let mut reachable: Vec<(u64, u64, u64)> = Vec::new();
         let mut live: HashMap<u64, (u64, u64, u64)> = HashMap::new();
+        let mut key_bytes = 0u64;
         // Pages 0 and 1 are the superblock slots.
         reachable.push((0, 2, u64::MAX));
 
@@ -216,6 +217,14 @@ impl EngineVerify for Engine {
                     let pages = 1 + len.saturating_sub(head).div_ceil(chunk);
                     // Versions of one key may share a blob; only a foreign owner collides.
                     reachable.push((start, start.saturating_add(pages), BLOB_OWNER));
+                }
+                // 04 §6.7 `live_key_bytes`: the key's current entry, expired or not.
+                if parsed.op == crate::segment::op::PUT {
+                    let uk = user_part(&rec.internal_key);
+                    if self.current_entry(uk).ok().flatten().is_some_and(|c| c.seq() == parsed.seq) {
+                        let inline = if rec.value_kind == crate::segment::value_kind::INLINE { rec.value.len() } else { 0 };
+                        key_bytes += (uk.len() - 4 + inline) as u64;
+                    }
                 }
                 // §9 step 4 and §11 invariant 8.
                 if rec.value_kind == crate::segment::value_kind::VLOG {
@@ -328,7 +337,21 @@ impl EngineVerify for Engine {
         for (uk, seq, p) in self.memtable_pointers()? {
             self.tally_live(&mut live, &uk, seq, &p)?;
         }
+        for (uk, seq, share) in self.memtable_key_shares()? {
+            if self.current_entry(&uk)?.is_some_and(|c| c.seq() == seq) {
+                key_bytes += share;
+            }
+        }
         let sound = !r.findings.iter().any(|f| f.class != Class::Leak && f.class != Class::Warning);
+        if sound && self.recount_key_bytes {
+            self.sb.live_key_bytes = key_bytes;
+            self.unflushed_key_bytes = 0;
+        } else if sound && self.sb.live_key_bytes != key_bytes {
+            r.add(
+                Class::Corruption,
+                format!("live_key_bytes is {}, the index holds {key_bytes}", self.sb.live_key_bytes),
+            );
+        }
         for (id, s) in self.vlog_stats.clone() {
             if s.pages == 0 || s.retired() {
                 continue;

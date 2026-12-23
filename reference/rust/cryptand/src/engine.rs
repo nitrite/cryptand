@@ -384,6 +384,9 @@ pub struct Engine {
     pub maintenance_stopped: Option<String>,
     /// `live_key_bytes` of entries only in the memtable (as [`VlogStats::unflushed`]).
     pub(crate) unflushed_key_bytes: i64,
+    /// `live_key_bytes` as the last commit wrote it: a nonce raise republishes
+    /// that commit's roots, so its counters too (F-299).
+    pub(crate) written_key_bytes: u64,
 
     /// Value-log segments: the open one per stream, and every one's stats.
     pub vlog_open: Option<u64>,
@@ -443,6 +446,10 @@ pub struct Engine {
     /// `(min seq, min commit_id)` over tree 8, cached; see
     /// [`Engine::refresh_checkpoint_floors`].
     checkpoint_floor: (Option<u64>, Option<u64>),
+    /// The earliest `expires` in tree 8, cached with the floors (F-296).
+    checkpoint_expiry: Option<i64>,
+    /// A restore put older roots back: the next `verify` sets `live_key_bytes`.
+    pub(crate) recount_key_bytes: bool,
     /// Tree 1's root and the list it records, as last written or loaded.
     persisted_free: (u64, Vec<FreeExtent>),
     /// `11-conformance.md` §5 — trees whose `params.change_feed` is true.
@@ -607,6 +614,7 @@ impl Engine {
             quarantined: IdMap::default(),
             maintenance_stopped: None,
             unflushed_key_bytes: 0,
+            written_key_bytes: sb.live_key_bytes,
             vlog_open: None,
             vlog_survivor_open: None,
             vlog_stats: BTreeMap::new(),
@@ -633,6 +641,8 @@ impl Engine {
             conv_phase: 0,
             conv_pending: false,
             checkpoint_floor: (None, None),
+            checkpoint_expiry: None,
+            recount_key_bytes: false,
             persisted_free: (0, Vec::new()),
             changefeed_trees: HashSet::new(),
             credit: 0,
@@ -836,6 +846,7 @@ impl Engine {
             quarantined: IdMap::default(),
             maintenance_stopped: None,
             unflushed_key_bytes: 0,
+            written_key_bytes: sb.live_key_bytes,
             vlog_open: None,
             vlog_survivor_open: None,
             vlog_stats: BTreeMap::new(),
@@ -862,6 +873,8 @@ impl Engine {
             conv_phase: 0,
             conv_pending: false,
             checkpoint_floor: (None, None),
+            checkpoint_expiry: None,
+            recount_key_bytes: false,
             persisted_free: (0, Vec::new()),
             changefeed_trees: HashSet::new(),
             credit: 0,
@@ -1090,7 +1103,9 @@ impl Engine {
         }
         let kept = self.pager.free_list().into_iter().filter(|e| e.commit_id < commit).collect::<Vec<_>>();
         self.pager.set_free_list(kept);
+        self.recount_key_bytes = true;
         let r = self.verify()?;
+        self.recount_key_bytes = false;
         // Damage hides pages from the walk: leave them leaked, never free them.
         if r.of(Class::Corruption).is_empty() && r.of(Class::Tampering).is_empty() {
             for (start, end) in r.leaks {
@@ -2560,6 +2575,20 @@ impl Engine {
     }
 
     /// The value-log pointers of unflushed entries: user key, seq, pointer.
+    /// Every memtable entry's (user key, seq, `live_key_bytes` share).
+    pub(crate) fn memtable_key_shares(&self) -> Result<Vec<(Vec<u8>, u64, u64)>> {
+        let mut out = Vec::new();
+        for (ik, e) in self.memtable.iter().flatten() {
+            let p = parse_internal_key(ik)?;
+            if p.op == op::PUT {
+                let inline = if e.value_kind == value_kind::INLINE { e.value.len() } else { 0 };
+                let uk = user_part(ik);
+                out.push((uk.to_vec(), p.seq, (uk.len() - 4 + inline) as u64));
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn memtable_pointers(&self) -> Result<Vec<(Vec<u8>, u64, VlogPointer)>> {
         let mut out = Vec::new();
         for (ik, e) in self.memtable.iter().flatten().filter(|(_, e)| e.value_kind == value_kind::VLOG) {
@@ -3771,12 +3800,16 @@ impl Engine {
         let tree = CowTree::new(tree_id::CHECKPOINTS, self.checkpoints.root, self.checkpoints.root_nonce);
         let rows = tree.scan(&mut self.pager, None, None)?;
         let (mut seq, mut commit) = (None, None);
+        self.checkpoint_expiry = None;
         for (_, v) in rows {
             let Ok(d) = cve::decode_all(&v, &|_| None) else { continue };
             let u = |f: &str| match d.field(f) {
                 Some(Value::Int { mag, .. }) => Some(*mag as u64),
                 _ => None,
             };
+            if let Some(&Value::Timestamp(x)) = d.field("expires") {
+                self.checkpoint_expiry = Some(self.checkpoint_expiry.map_or(x, |m| m.min(x)));
+            }
             if let Some(s) = u("seq") {
                 seq = Some(seq.map_or(s, |m: u64| m.min(s)));
             }
@@ -3808,6 +3841,11 @@ impl Engine {
     // ---------------------------------------------------------------
 
     pub fn commit(&mut self, durability: Durability) -> Result<u64> {
+        // 13 §1 (F-296): first, so what the checkpoint pinned can make room.
+        if !self.in_maint && self.checkpoint_expiry.is_some_and(|x| x <= self.now() as i64) {
+            use crate::checkpoint::Checkpoints;
+            self.drop_expired_checkpoints(self.now() as i64)?;
+        }
         self.wait_for_space()?; // 04 §6.7: before the batch is written
         // 10 §2: sync and full force step D; none and os never do.
         // ponytail: not for the loop's own publishes (asked the parent).
@@ -4035,7 +4073,16 @@ impl Engine {
 
     pub fn write_superblock(&mut self, durability: Durability) -> Result<()> {
         let page_count = self.pager.page_count;
-        self.write_superblock_at(durability, page_count)
+        // F-291: the superblock's counters are tree 7's and the segments', as written.
+        let was = (self.sb.live_value_bytes, self.written_key_bytes);
+        self.sb.live_value_bytes = self.vlog_stats.values().filter(|s| !s.retired())
+            .map(|s| s.live_raw.saturating_add_signed(-s.unflushed.1)).sum();
+        self.written_key_bytes = self.sb.live_key_bytes.saturating_add_signed(-self.unflushed_key_bytes);
+        let r = self.write_superblock_at(durability, page_count);
+        if r.is_err() {
+            (self.sb.live_value_bytes, self.written_key_bytes) = was;
+        }
+        r
     }
 
     fn write_superblock_at(&mut self, durability: Durability, page_count: u64) -> Result<()> {
@@ -4070,11 +4117,7 @@ impl Engine {
         // 01 §1: the field says whether *this* superblock is synced — open
         // reads it to find S.
         self.sb.durability_achieved = achieved as u8;
-        // F-291: the superblock's counters are tree 7's and the segments', as written.
-        self.sb.live_value_bytes = self.vlog_stats.values().filter(|s| !s.retired())
-            .map(|s| s.live_raw.saturating_add_signed(-s.unflushed.1)).sum();
-        let live_key_bytes = self.sb.live_key_bytes;
-        self.sb.live_key_bytes = live_key_bytes.saturating_add_signed(-self.unflushed_key_bytes);
+        let live_key_bytes = std::mem::replace(&mut self.sb.live_key_bytes, self.written_key_bytes);
         let mut image = self.sb.encode();
         self.sb.live_key_bytes = live_key_bytes;
         if let Some(ring) = &self.keys {

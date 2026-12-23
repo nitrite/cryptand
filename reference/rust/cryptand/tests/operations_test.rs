@@ -146,6 +146,16 @@ fn an_expired_checkpoint_is_dropped_automatically() {
     e.create_checkpoint("later", Some(9999)).unwrap();
     assert_eq!(e.drop_expired_checkpoints(2000).unwrap(), vec!["soon".to_string()]);
     assert!(e.checkpoint("later").unwrap().is_some());
+    // F-296: a commit past `expires` drops it unasked and releases its pin.
+    e.now_ms = Some(9998);
+    e.put(T, &Value::NitriteId(1), b"x").unwrap();
+    e.commit(Durability::Sync).unwrap();
+    assert!(e.checkpoint("later").unwrap().is_some());
+    let pinned = e.min_retained_commit();
+    e.now_ms = Some(9999);
+    e.commit(Durability::Sync).unwrap();
+    assert!(e.checkpoint("later").unwrap().is_none());
+    assert!(e.min_retained_commit() > pinned);
 }
 
 #[test]
@@ -646,9 +656,10 @@ fn f283_a_damaged_segment_does_not_stop_commits_outside_it() {
     let ps = e.sb.page_size() as u64;
     e.close(true).unwrap();
     drop(e);
-    use std::os::unix::fs::FileExt;
-    let f = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
-    f.write_all_at(&[0xff; 64], (r.start_page + 2) * ps + 1000).unwrap();
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+    f.seek(SeekFrom::Start((r.start_page + 2) * ps + 1000)).unwrap();
+    f.write_all(&[0xff; 64]).unwrap();
     drop(f);
     let mut e = Engine::open(&t.path, None).unwrap();
     let mut failed = Vec::new();

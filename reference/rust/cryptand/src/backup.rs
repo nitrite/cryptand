@@ -76,6 +76,7 @@ impl Backup for Engine {
         // 3. write a fresh superblock into the destination.
         let mut out = crate::pager::Pager::open(dest, self.pager.page_size, self.pager.page_count)?;
         let mut sb = self.sb.clone();
+        sb.live_key_bytes = self.written_key_bytes; // the roots copied are the last commit's
         match &mode {
             BackupMode::CiphertextCopy => {
                 // The one exception to the new-uuid rule, and the reason the
@@ -159,6 +160,7 @@ impl Backup for Engine {
             r.bytes_copied += page.len() as u64;
         }
         let mut sb = self.sb.clone();
+        sb.live_key_bytes = self.written_key_bytes; // the roots copied are the last commit's
         sb.writer_id = format!("cryptand-rust-backup/{}", env!("CARGO_PKG_VERSION"));
         let image = sb.encode();
         out.write_at(0, &image)?;

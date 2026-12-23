@@ -24,6 +24,7 @@ import 'dart:typed_data';
 
 import 'engine.dart';
 import 'errors.dart';
+import 'segment.dart';
 import 'verify.dart';
 
 /// §2.1's two modes for an encrypted source, plus the plain case.
@@ -153,6 +154,8 @@ final class Backup {
       warnings.add('the backup is UNENCRYPTED while the source is encrypted');
     }
 
+    _refuseIncomplete(source);
+
     // §2.1's uuid rule, and its one exception.
     if (mode == BackupMode.ciphertextCopy) {
       destination.databaseUuid = Uint8List.fromList(source.databaseUuid);
@@ -235,7 +238,9 @@ final class Backup {
     }
 
     // §2.3: verify before reporting success.
-    final report = destination.verifyStructure(deep: false);
+    destination.recountKeyBytes = true; // its segments are the source's now
+    final report = destination.verifyStructure();
+    destination.recountKeyBytes = false;
     if (!report.isSound) {
       warnings.add('verification found ${report.findings.length} problems');
     }
@@ -250,6 +255,29 @@ final class Backup {
       warnings: warnings,
       verified: report.isSound,
     );
+  }
+
+  /// F-300: only segments are copied, so a source that keeps anything else is
+  /// refused rather than backed up without it.
+  /// ponytail: goes away when the backup copies the file's pages instead.
+  static void _refuseIncomplete(Engine source) {
+    Never no(String what) => throw InvalidArgumentException(
+        'this backup would lose $what; copy the closed database file instead');
+    if (source.memtableEntriesNow.isNotEmpty) no('rows not yet flushed');
+    for (final MapEntry(key: name, value: tree) in source.outerTrees.entries) {
+      if (name != 'tree 7' && tree.root != 0) no(name);
+    }
+    for (var l = 0; l <= source.lastLevel; l++) {
+      for (final ref in source.refsAt(l)) {
+        for (final c = source.segment(ref).cursor()..seekFirst();
+            c.isValid;
+            c.next()) {
+          if (ValueKind.isPointer(c.record().valueKind)) {
+            no('values stored outside the index');
+          }
+        }
+      }
+    }
   }
 
   static bool _sameBytes(Uint8List a, Uint8List b) {

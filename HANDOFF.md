@@ -18,7 +18,7 @@
 - N5: corpus, vectors and the 11 fuzz-regress files are CFF 2.0; every test skipped "until N5" runs again. `verify` now recounts
   tree 7's live counters exactly (04 §11 invariant 10), so each torture, fault and op-log run tests GC liveness. That check found
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
-- FINDINGS F-252..F-298 have a status; F-296 is open.
+- FINDINGS F-252..F-300 all have a status; F-300 (S0, backup loses data in all three) is open.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -39,6 +39,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Decisions in force (human)
 
+- `tombstone_count` counts DELETE only (04 §2); after corruption, background maintenance stays stopped until reopen, fine for 1.0
+  (F-283, 13 §4) (human 12-23).
 - 11 §6 aged-scan thresholds (1.5x, 0.3) stay "under review" until N6 measures CFF 2.0 (human 12-08).
 
 - Scope = three engine packages; Dart ships 1.0.0 (go 10-27). Freeze/tag dates
@@ -53,14 +55,13 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
   (14 §8.3; 49665d3).
 - 04 §5.4 "not available as a target" can be read two ways (F-282). R, J and D now all stop picking there; the text could say so.
 
-- `tombstone_count` (04 §2): with or without range deletes? All three now count DELETE only (F-286).
-- After corruption, maintenance stops wholly until reopen (F-283); the safe choice, but the file grows. Fine for 1.0?
-
 ## Next action
 
 1. N5: read the remote runs (`~/n5/*-kill-2.log`, `*-fault.log`: 1000 kills and 3000 fault seeds per language, 0 failures needed),
    then run `tools/gate.sh full` and mark N5 done.
-2. F-296: drop expired checkpoints automatically (13 §1 MUST), all three.
+2. F-300: rewrite backup in R, J and D as a copy of the last commit's pages plus a new superblock (13 §2.1); an encrypted copy keeps
+   its uuid and is resealed. Until then: J's backups lose the catalog, R's encrypted and incremental copies are unusable, D refuses.
+3. N6.
 
 Carried to later milestones:
 - N6: `design/` and `adoption/rollout.md` still describe 1.x promotion and `locality_debt`; rewrite them with N6's numbers.

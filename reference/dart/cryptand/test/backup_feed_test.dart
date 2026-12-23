@@ -180,6 +180,16 @@ void main() {
       expect(r.verified, isTrue);
       expect(dst.verifyStructure().isSound, isTrue);
     });
+
+    test('a source it cannot copy whole is refused (F-300)', () async {
+      for (final (size, flush) in [(5000, true), (10, false)]) {
+        final src = Engine(memtableEntries: 100, inlineMax: 1024);
+        await src.put(tree, const CNitriteId(1), Uint8List(size));
+        if (flush) await src.flush();
+        expect(() => Backup.full(src, Engine(), newUuid: uuid(2)),
+            throwsA(isA<InvalidArgumentException>()));
+      }
+    });
   });
 
   group('the change feed, section 7', () {

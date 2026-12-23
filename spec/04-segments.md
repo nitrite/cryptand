@@ -92,7 +92,7 @@ After the 40-byte page header:
 | 20 | 4 | `tree_count` |
 | 24 | 8 | `root_page` — relative to the extent start |
 | 32 | 8 | `entry_count` |
-| 40 | 8 | `tombstone_count` |
+| 40 | 8 | `tombstone_count` — `DELETE` entries; a `RANGE_DELETE` is not counted (flags bit0 says whether any exist) |
 | 48 | 8 | `min_seq` |
 | 56 | 8 | `max_seq` |
 | 64 | 8 | `filter_page` — relative to the extent start, 0 if none |

@@ -714,6 +714,8 @@ public final class Engine implements AutoCloseable {
             // Outside a publish, sb is whole (encrypt() sets its cipher fields
             // and then raises): use it as it stands.
             Superblock r = (building ? lastWritten : sb).copy();
+            // F-299: step D has counted what it flushed; r's roots do not hold it yet.
+            r.liveKeyBytes = lastWritten.liveKeyBytes;
             r.nextNonce = floor;
             r.commitId = sb.commitId + 1;
             // 01 §1: never the slot holding S; 14 §4.1: a raise is synced in every mode.
@@ -1123,14 +1125,38 @@ public final class Engine implements AutoCloseable {
 
     /** 04 §6.7 {@code L}: Σ live_raw over tree 7 + live_key_bytes. */
     public long liveLogicalBytes() {
-        long k;
+        return vlog.liveRawCurrent() + liveKeyBytes();
+    }
+
+    /** {@code live_key_bytes} with the memtable's changes. */
+    public long liveKeyBytes() {
         synchronized (keyDeltas) {
-            k = sb.liveKeyBytes;
+            long k = sb.liveKeyBytes;
             for (long[] d : keyDeltas) {
                 k += d[1];
             }
+            return k;
         }
-        return vlog.liveRawCurrent() + k;
+    }
+
+    /** For {@code Verify}: the last seq taken, or -1 while a write is under way. */
+    public long quietSeq() {
+        long last = nextSeq.get() - 1;
+        seqLock.lock();
+        try {
+            return completedThrough == last ? last : -1;
+        } finally {
+            seqLock.unlock();
+        }
+    }
+
+    /** For {@code Verify}: every memtable entry. */
+    public Iterable<BtreePage.Leaf> memtableEntries() {
+        List<BtreePage.Leaf> out = new ArrayList<>();
+        for (var shard : shards) {
+            out.addAll(shard.values());
+        }
+        return out;
     }
 
     /** Step 3 of {@link #commitBatch}: every value to its final location. */
@@ -1562,6 +1588,9 @@ public final class Engine implements AutoCloseable {
     public void commitNow(boolean forceFlush) {
         structure.lock();
         try {
+            if (checkpointExpiry <= options.clock.getAsLong()) {
+                dropExpiredCheckpoints(options.clock.getAsLong()); // 13 §1 (F-296)
+            }
             commit0(forceFlush);
             // 10 §6.1: the batches' logical bytes buy credit after step G; then the loop.
             credit += (long) Math.max(0, sb.maintPace) * batchLogical.getAndSet(0);
@@ -3586,12 +3615,18 @@ public final class Engine implements AutoCloseable {
 
     /** 13 §1: each checkpoint's entry in {@link #liveSnapshots}, in this session and after a reopen. */
     private final List<long[]> checkpointPins = new ArrayList<>();
+    /** The earliest {@code expires} in tree 8 (F-296). */
+    private long checkpointExpiry = Long.MAX_VALUE;
 
     private void refreshCheckpointPins() {
         List<long[]> old = new ArrayList<>(checkpointPins);
         checkpointPins.clear();
+        checkpointExpiry = Long.MAX_VALUE;
         for (Checkpoint c : Checkpoint.all(checkpointTree)) {
             checkpointPins.add(new long[]{c.seq(), c.commitId(), c.createdUtcMs()});
+            if (c.expiresUtcMs() != null) {
+                checkpointExpiry = Math.min(checkpointExpiry, c.expiresUtcMs());
+            }
         }
         liveSnapshots.addAll(checkpointPins);
         old.forEach(liveSnapshots::remove); // identity, as F-262
@@ -3685,9 +3720,12 @@ public final class Engine implements AutoCloseable {
             sb.rootNonces[1] = freeNonce;
             reloadTrees();
             vlog.inherit(abandoned, sb.commitId);
+            completeAll(c.seq()); // the verify below compares counters only while no write runs
+            synchronized (keyDeltas) {
+                keyDeltas.clear(); // of the abandoned memtable
+            }
             rebuildFreeList(free, c.commitId());
             visibleSeq = c.seq();
-            completeAll(c.seq());
             publishSuperblock(c.seq(), true);
         } finally {
             structure.unlock();
@@ -3705,7 +3743,7 @@ public final class Engine implements AutoCloseable {
         List<Pager.FreeExtent> kept = new ArrayList<>(free);
         kept.removeIf(x -> x.commitId() >= commit);
         pager.resetFreeList(kept);
-        Verify.Report r = Verify.runLocked(this);
+        Verify.Report r = Verify.runRestored(this, n -> sb.liveKeyBytes = n);
         // Damage hides pages from the walk: leave them leaked, never free them.
         if (r.of(Verify.Kind.CORRUPTION).isEmpty() && r.of(Verify.Kind.TAMPERING).isEmpty()
                 && r.of(Verify.Kind.DOUBLE_ALLOCATION).isEmpty()) {

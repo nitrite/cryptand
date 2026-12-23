@@ -273,7 +273,53 @@ public final class Verify {
         return new Verify(engine).go();
     }
 
+    /** As {@link #runLocked}, after a restore: gives {@code live_key_bytes} instead of checking it. */
+    public static Report runRestored(Engine engine, java.util.function.LongConsumer liveKeyBytes) {
+        Verify v = new Verify(engine);
+        v.recounted = liveKeyBytes;
+        return v.go();
+    }
+
+    /** 04 §6.7: Σ over current entries of key plus inline value bytes. */
+    private long keyBytes;
+    private java.util.function.LongConsumer recounted;
+    /** {@link Engine#quietSeq} at the start: a write during the walk changes what the counters count. */
+    private long quiet;
+
+    private void tallyKey(BtreePage.Leaf cell) {
+        byte[] ik = cell.key();
+        if (Ikey.opOf(ik) != BtreePage.Op.PUT) {
+            return;
+        }
+        byte[] cke = Ikey.ckeOf(ik);
+        BtreePage.Leaf now = engine.newestVersion(Ikey.treeIdOf(ik), cke, Long.MAX_VALUE);
+        if (now != null && Ikey.seqOf(now.key()) == Ikey.seqOf(ik)) {
+            keyBytes += cke.length + (cell.kind() == BtreePage.Kind.INLINE ? cell.value().length : 0);
+        }
+    }
+
+    private boolean quiet() {
+        return quiet >= 0 && engine.quietSeq() == quiet;
+    }
+
+    private void checkKeyBytes() {
+        for (BtreePage.Leaf cell : engine.memtableEntries()) {
+            tallyKey(cell);
+        }
+        long have = engine.liveKeyBytes();
+        if (!quiet() || findings.stream().anyMatch(f -> f.kind() != Kind.LEAK && f.kind() != Kind.WARNING)) {
+            return; // damage hides entries
+        }
+        if (recounted != null) {
+            recounted.accept(keyBytes);
+        } else if (have != keyBytes) {
+            findings.add(new Finding(Kind.CORRUPTION,
+                    "live_key_bytes is " + have + ", the index holds " + keyBytes));
+        }
+    }
+
     private Report go() {
+        quiet = engine.quietSeq();
         Superblock sb = engine.superblock();
         claim(0, 1, "superblock slot A");
         claim(1, 1, "superblock slot B");
@@ -285,6 +331,7 @@ public final class Verify {
         verifyDisjointness(segments);
         verifyInternalTrees(sb);
         verifyValueLog();
+        checkKeyBytes();
         verifyFreeSpace(sb);
         if (engine.overSpaceBound()) { // 04 §11 invariant 11
             findings.add(new Finding(Kind.WARNING, "used > space_bound while an eligible victim exists"
@@ -371,6 +418,7 @@ public final class Verify {
                     break;
                 }
                 verifyValuePointer(m, cell);
+                tallyKey(cell);
                 if (!c.next()) {
                     break;
                 }
@@ -670,7 +718,7 @@ public final class Verify {
                 offset += total;
             }
             // Invariant 10 (04 §6.7, CFF 2.0): exact. A walk cut short proves nothing.
-            if (walked && (now.liveBytes != trueLive || now.liveRaw != trueRaw || now.liveRecords != trueRecords)) {
+            if (walked && quiet() && (now.liveBytes != trueLive || now.liveRaw != trueRaw || now.liveRecords != trueRecords)) {
                 findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId + ": tree 7 counts live "
                         + now.liveBytes + "/" + now.liveRaw + "/" + now.liveRecords + " (bytes/raw/records), the index holds "
                         + trueLive + "/" + trueRaw + "/" + trueRecords));
