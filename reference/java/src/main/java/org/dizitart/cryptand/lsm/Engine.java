@@ -6016,9 +6016,8 @@ public final class Engine implements AutoCloseable {
         e.stopBackground();
         e.structure.lock();
         try {
-            // A quiet, durable state: every value-log segment sealed.
-            e.vlog.sealAll();
-            e.publishSuperblock(e.visibleSeq);
+            // 13 §5 (5c5515e): after the sync commit above, the steps of a close.
+            e.closeSteps();
             for (SegmentMeta m : e.manifest.all()) {
                 for (long p = m.startPage; p < m.startPage + m.pages; p++) {
                     pages.add(p);
@@ -6286,17 +6285,7 @@ public final class Engine implements AutoCloseable {
             if (!file.readOnly()) {
                 structure.lock();
                 try {
-                    long target = Math.max(visibleSeq, completedThrough());
-                    abandonRunning(); // 10 §10: abandon running jobs, seal (and trim), flush
-                    vlog.sealAll();
-                    flushShards(target);
-                    publishSynced(target); // 01 §2.2: a clean close is synced
-                    cutTail(); // 01 §6: other free extents at the tail
-                    // 10 §10 step 4 (bd033b0): release the tail the other slot still names.
-                    if (slotPageCounts[1 - sSlot] > slotPageCounts[sSlot]) {
-                        publishSynced(target);
-                    }
-                    pager.truncateFile(); // the file follows page_count (01 §6 SHOULD)
+                    closeSteps();
                 } finally {
                     structure.unlock();
                 }
@@ -6311,6 +6300,21 @@ public final class Engine implements AutoCloseable {
             detachSidecar();
             file.close();
         }
+    }
+
+    /** 10 §10 steps 1–4, under the structure lock; close and rotate_master_key (13 §5) run them. */
+    private void closeSteps() {
+        long target = Math.max(visibleSeq, completedThrough());
+        abandonRunning(); // 10 §10: abandon running jobs, seal (and trim), flush
+        vlog.sealAll();
+        flushShards(target);
+        publishSynced(target); // 01 §2.2: a clean close is synced
+        cutTail(); // 01 §6: other free extents at the tail
+        // 10 §10 step 4 (bd033b0): release the tail the other slot still names.
+        if (slotPageCounts[1 - sSlot] > slotPageCounts[sSlot]) {
+            publishSynced(target);
+        }
+        pager.truncateFile(); // the file follows page_count (01 §6 SHOULD)
     }
 
     private static void join(Thread t) {
