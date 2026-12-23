@@ -135,7 +135,7 @@ impl Checkpoints for Engine {
         // 10 §2: a checkpoint forces step D.
         if self.memtable_cell_bytes() > 0 {
             self.flush()?;
-            self.commit(self.durability_achieved)?;
+            self.commit(self.loop_durability)?;
         }
         let s = self.snapshot()?;
         self.release(&s);

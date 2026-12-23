@@ -530,3 +530,84 @@ fn frees_of_the_pending_commit_stay_blocked_after_a_nonce_raise() {
     let again = e.pager.alloc_extent(4).unwrap();
     assert_ne!(again, start, "an extent the raise's superblock still names was handed out again");
 }
+
+/// 10 §7: commits the maintenance loop makes take the mode the outer commit
+/// asked for. Under `os`, a window sync must not make the collection commits
+/// after it synced too: every synced superblock needs a window of writes.
+#[test]
+fn loop_commits_after_a_window_sync_stay_os() {
+    let t = TempDb::new("pc-window-loop");
+    let _ = std::fs::remove_file(&t.path);
+    let mut e = Engine::create(&t.path, Profile::Mobile).unwrap();
+    let window = e.sb.vlog_segment_bytes as u64;
+    let mut s = 1u64;
+    for _ in 0..60 {
+        for _ in 0..600 {
+            let k = (splitmix(&mut s) % 3000) as i64;
+            let v: Vec<u8> = (0..2000).map(|_| splitmix(&mut s) as u8).collect();
+            e.put(T, &Value::NitriteId(k), &v).unwrap();
+        }
+        e.commit(Durability::Os).unwrap();
+    }
+    assert!(e.counters.write_amp_gc > 0, "no collection ran");
+    let bound = e.pager.bytes_written_device / window + 1;
+    assert!(e.pager.synced_superblocks <= bound, "{} synced superblocks for {} windows", e.pager.synced_superblocks, bound);
+}
+
+/// 10 §7: `w` is read just before the superblock, after the commit's own
+/// tree pages, so no unsynced superblock follows more than a window of writes.
+#[test]
+fn a_commit_whose_tree_pages_cross_the_window_syncs() {
+    let t = TempDb::new("pc-window-tree");
+    let (mut e, _) = base(&t.path, false);
+    let window = e.sb.vlog_segment_bytes as u64;
+    let mut x = 0x5eedu64;
+    for i in 0..300i64 {
+        let left = window.saturating_sub(e.pager.written_since_s);
+        // Stop a little short of the window, so only the commit's own pages cross it.
+        let n = if left > (600 << 10) { 512 << 10 } else { left.saturating_sub(64 + (i as u64 % 7) * 512).max(8 << 10) as usize };
+        let v: Vec<u8> = (0..n).map(|_| splitmix(&mut x) as u8).collect();
+        e.put(T, &Value::NitriteId(1000 + i), &v).unwrap();
+        e.commit(Durability::Os).unwrap();
+        if !e.pager.slot_synced[e.pager.last_slot] {
+            assert!(e.pager.written_since_s < window, "commit {i}: unsynced superblock after {} bytes", e.pager.written_since_s);
+        }
+    }
+}
+
+/// 04 §6.8 (fbca8e5): under `os`, the superblock that carries a collection's
+/// free is synced; the move commit after it is not; and the next value-log
+/// segment takes the freed extent.
+#[test]
+fn a_collection_free_is_published_synced_and_reused() {
+    let t = TempDb::new("pc-gc-free");
+    let _ = std::fs::remove_file(&t.path);
+    let mut e = Engine::create(&t.path, Profile::Mobile).unwrap();
+    e.pager.events = Some(Vec::new());
+    let mut s = 1u64;
+    for _ in 0..60 {
+        for _ in 0..600 {
+            let k = (splitmix(&mut s) % 3000) as i64;
+            let v: Vec<u8> = (0..2000).map(|_| splitmix(&mut s) as u8).collect();
+            e.put(T, &Value::NitriteId(k), &v).unwrap();
+        }
+        e.commit(Durability::Os).unwrap();
+    }
+    let ev = e.pager.events.take().unwrap();
+    let frees: Vec<usize> = (0..ev.len()).filter(|&i| ev[i].0 == b'f').collect();
+    assert!(frees.len() >= 3, "only {} collections", frees.len());
+    let (mut unsynced_after, mut reused) = (0, 0);
+    for &i in &frees {
+        let (c, start) = (ev[i].1, ev[i].2);
+        let sbs: Vec<&(u8, u64, u64)> = ev[i..].iter().filter(|x| x.0 == b's').collect();
+        assert_eq!((sbs[0].1, sbs[0].2), (c, 1), "the free's superblock {c} is not synced");
+        if sbs.get(1).is_some_and(|x| x.2 == 0) {
+            unsynced_after += 1;
+        }
+        if ev[i..].iter().find(|x| x.0 == b'a' && x.2 >= 1024).is_some_and(|x| x.1 == start) {
+            reused += 1;
+        }
+    }
+    assert!(unsynced_after > 0, "every superblock after a free was synced too");
+    assert!(reused > 0, "no next segment took a freed extent");
+}

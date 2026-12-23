@@ -313,24 +313,21 @@ const TRACED: [&str; 6] = ["commit", "checkpoint", "compact", "gc", "shrink", "r
 
 /// One trace line (`conformance/trace/README.md`): the manifest in tree-6 order, then the
 /// value-log segments not yet retired, by id.
-/// `"layout":1` adds `:START:PAGES` to each item and ` file PAGE_COUNT`.
+/// `"layout":1` adds `:PAGES` to each item (extent size; positions are not normative).
 fn layout(e: &mut Engine, line: usize, placed: bool) -> Result<String, String> {
     let mut s = format!("@{line} lsm");
     for r in e.manifest.all(&mut e.pager).map_err(|x| format!("manifest: {x}"))? {
         s += &format!(" {}:{}.{}:{}-{}:{}", r.segment_id, r.level, r.group, hexs(&r.min_key), hexs(&r.max_key), r.entries);
         if placed {
-            s += &format!(":{}:{}", r.start_page, r.pages);
+            s += &format!(":{}", r.pages);
         }
     }
     s += " vlog";
     for (id, v) in e.vlog_stats.iter().filter(|(_, v)| !v.retired()) {
         s += &format!(" {id}:{}:{}", v.bytes, v.live_bytes);
         if placed {
-            s += &format!(":{}:{}", v.start_page, v.pages);
+            s += &format!(":{}", v.pages);
         }
-    }
-    if placed {
-        s += &format!(" file {}", e.pager.page_count);
     }
     Ok(s)
 }

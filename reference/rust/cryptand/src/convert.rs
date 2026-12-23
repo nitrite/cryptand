@@ -425,7 +425,7 @@ impl Engine {
         let r = (|| -> Result<()> {
             self.seal_unsealed_vlog_segments()?; // (a)
             self.flush()?; // (b): an empty memtable writes no segment
-            self.commit(self.durability_achieved)?;
+            self.commit(self.loop_durability)?;
             let ids: Vec<u64> =
                 self.vlog_stats.values().filter(|s| !s.retired() && s.bytes > 0).map(|s| s.segment_id).collect();
             let mut victims = Vec::new();
@@ -444,7 +444,7 @@ impl Engine {
             for &id in &victims {
                 self.free_vlog(id)?;
             }
-            self.commit(self.durability_achieved)?;
+            self.commit(self.loop_durability)?;
             Ok(())
         })();
         self.in_maint = was;
@@ -473,7 +473,7 @@ impl Engine {
                 self.finish_compaction(j)?;
             }
             self.relocate_trees()?;
-            self.commit(self.durability_achieved)?;
+            self.commit(self.loop_durability)?;
             Ok(())
         })();
         self.in_maint = was;

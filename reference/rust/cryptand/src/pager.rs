@@ -148,6 +148,11 @@ pub struct Pager {
     pub last_slot: usize,
     /// 10 §7: bytes written to the file since `S`, superblocks excluded.
     pub written_since_s: u64,
+    /// Superblocks written synced (tests: 10 §7's window).
+    pub synced_superblocks: u64,
+    /// Tests: `(b'f', carrying commit, start)` per value-log free,
+    /// `(b's', commit_id, synced)` per superblock, `(b'a', start, pages)` per allocation.
+    pub events: Option<Vec<(u8, u64, u64)>>,
     /// 09 §6: a vector region was written since the last superblock; region
     /// bytes have no checksum, so the commit that publishes them is synced.
     pub region_written: bool,
@@ -294,6 +299,8 @@ impl Pager {
             slot_synced: [false; 2],
             last_slot: 1,
             written_since_s: 0,
+            synced_superblocks: 0,
+            events: None,
             region_written: false,
             page_reads: 0,
             read_calls: 0,
@@ -396,6 +403,9 @@ impl Pager {
         self.unpublished.insert(start, pages);
         if let Some(t) = self.alloc_trace.as_mut() {
             t.push((start, pages));
+        }
+        if let Some(t) = self.events.as_mut() {
+            t.push((b'a', start, pages as u64));
         }
         if let Some(log) = self.alloc_log.as_mut() {
             log.push((start, pages));

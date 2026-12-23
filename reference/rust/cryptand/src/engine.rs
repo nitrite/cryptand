@@ -427,6 +427,9 @@ pub struct Engine {
     committing: bool,
     pub events: Vec<StoreEvent>,
     pub durability_achieved: Durability,
+    /// 10 §7: the mode the last outer commit asked for. Commits the loop
+    /// makes (publishes, collection batches, moves) use it.
+    pub(crate) loop_durability: Durability,
     pub counters: Counters,
     pub keys: Option<KeyRing>,
     /// The rings decrypts dropped, kept while a snapshot may still read a
@@ -454,7 +457,7 @@ pub struct Engine {
     /// `space_bound` as last computed: the writer's O(1) gate (maint.rs).
     pub(crate) space_bound_cache: u64,
     /// 01 §6: the next superblock first names an extent written across S.
-    next_sb_synced: bool,
+    pub(crate) next_sb_synced: bool,
     /// 01 §6: `page_count` was lowered; truncate once a superblock names it.
     tail_cut: bool,
     /// 04 §6.8: `job.entries`, reused across collection jobs (G3).
@@ -623,6 +626,7 @@ impl Engine {
             committing: false,
             events: Vec::new(),
             durability_achieved: Durability::None,
+            loop_durability: Durability::None,
             counters: Counters::default(),
             extent_buf: Vec::new(),
             keys: None,
@@ -852,6 +856,7 @@ impl Engine {
             committing: false,
             events: Vec::new(),
             durability_achieved: Durability::from_code(sb.durability_achieved),
+            loop_durability: Durability::from_code(sb.durability_achieved),
             counters: Counters::default(),
             extent_buf: Vec::new(),
             keys,
@@ -1250,11 +1255,9 @@ impl Engine {
         self.ensure_nonces(self.nonce_headroom)
     }
 
-    pub fn close(&mut self, flush_memtable: bool) -> Result<()> {
-        if self.closed {
-            return Ok(());
-        }
-        self.events.push(StoreEvent::Closing);
+    /// 10 §10's durable steps of a close, also run by `rotate_master_key`
+    /// (13 §5, 5c5515e) before it re-encrypts.
+    pub(crate) fn close_steps(&mut self, flush_memtable: bool) -> Result<()> {
         // 10 §9 step 1: running jobs are abandoned; their outputs are debris.
         self.running.clear();
         self.seal_unsealed_vlog_segments()?;
@@ -1268,6 +1271,15 @@ impl Engine {
         if self.pager.slot_pages.iter().any(|&p| p > self.pager.page_count) {
             self.commit(Durability::Sync)?;
         }
+        Ok(())
+    }
+
+    pub fn close(&mut self, flush_memtable: bool) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.events.push(StoreEvent::Closing);
+        self.close_steps(flush_memtable)?;
         // `Pager::grow` preallocates in chunks (`01-container.md` §6 MAY), and
         // that tail is past `page_count`, so it is debris to every reader. Left
         // on a closed file it is up to `grow_chunk_pages - 1` pages of nothing
@@ -1707,7 +1719,8 @@ impl Engine {
                 self.pager.cut_at(start);
             }
         }
-        self.write_vlog_stats(id)?;
+        // Tree 7 is written once, by the commit that publishes the seal.
+        self.vlog_dirty.insert(id);
         if self.vlog_cold_open == Some(id) {
             self.vlog_cold_open = None;
         }
@@ -3389,7 +3402,7 @@ impl Engine {
         self.commit(Durability::Sync)?;
         self.drain_running()?;
         // Step 3: moves and the cut are maintenance publishes, synced (they
-        // inherit `durability_achieved` from the commit above): no step D,
+        // take `loop_durability`, Sync from the commit above): no step D,
         // no credit, no maintain(), so their number cannot reach the trace.
         let was = std::mem::replace(&mut self.in_maint, true);
         let r = (|| -> Result<()> {
@@ -3434,7 +3447,7 @@ impl Engine {
         for _ in 0..2 {
             self.pager.coalesce_reclaimable();
             self.relocate_down(hop)?;
-            self.commit(self.durability_achieved)?;
+            self.commit(self.loop_durability)?;
             hop = false;
         }
         self.relocate_trees()
@@ -3456,7 +3469,7 @@ impl Engine {
             t.commit_id = commit_id;
             t.relocate(&mut self.pager)?;
         }
-        self.commit(self.durability_achieved).map(|_| ())
+        self.commit(self.loop_durability).map(|_| ())
     }
 
     /// Highest extent first, each into the lowest free extent below it that
@@ -3718,18 +3731,9 @@ impl Engine {
         if !self.in_maint && matches!(durability, Durability::Sync | Durability::Full) {
             self.flush()?;
         }
-        // 10 §7 sync window (f0c4f7d), 01 §6's spanning extents and 09 §6's
-        // vector regions: a none or os commit publishes as sync — barriers
-        // only, no step D.
-        let durability = if durability < Durability::Sync
-            && (self.next_sb_synced
-                || self.pager.region_written
-                || self.pager.written_since_s >= self.sb.vlog_segment_bytes as u64)
-        {
-            Durability::Sync
-        } else {
-            durability
-        };
+        if !self.in_maint {
+            self.loop_durability = durability;
+        }
         self.committing = true;
         let r = self.commit_inner(durability);
         self.committing = false;
@@ -3743,8 +3747,10 @@ impl Engine {
         // durable. Until then the older slot, which a torn write falls back
         // to, may still name pages past the cut, so they stay in the file.
         if self.tail_cut && matches!(self.durability_achieved, Durability::Sync | Durability::Full) {
-            self.tail_cut = false;
             self.pager.truncate_to_page_count()?;
+            // The other slot may still name the old length, which bounds the
+            // cut: it stays pending until a later synced superblock lifts that.
+            self.tail_cut = self.pager.slot_pages.iter().any(|&p| p > self.pager.page_count);
         }
         // 10 §6.1–§6.2: after step G the batch earns credit and the committer
         // runs the maintenance loop. A commit the loop itself makes (a flush,
@@ -3974,6 +3980,18 @@ impl Engine {
     }
 
     fn write_superblock_at_untagged(&mut self, durability: Durability, page_count: u64) -> Result<()> {
+        // 10 §7 sync window (w read here, after the commit's own tree pages),
+        // 01 §6's spanning extents and 09 §6's vector regions: a none or os
+        // superblock is written as sync — barriers only, no step D.
+        let durability = if durability < Durability::Sync
+            && (self.next_sb_synced
+                || self.pager.region_written
+                || self.pager.written_since_s >= self.sb.vlog_segment_bytes as u64)
+        {
+            Durability::Sync
+        } else {
+            durability
+        };
         self.sb.page_count = page_count;
         self.sb.durability_achieved = self.durability_achieved as u8;
         // §2's alternate-slot rule: a crash during a superblock write leaves
@@ -4011,7 +4029,12 @@ impl Engine {
         self.durability_achieved = achieved.min(achieved2);
         // A failed flush makes no new S (01 §1): `?` above leaves it unsynced.
         self.pager.slot_synced[slot] = self.durability_achieved >= Durability::Sync;
+        let synced = self.pager.slot_synced[slot] as u64;
+        if let Some(t) = self.pager.events.as_mut() {
+            t.push((b's', self.sb.commit_id, synced));
+        }
         if self.pager.slot_synced[slot] {
+            self.pager.synced_superblocks += 1;
             self.pager.written_since_s = 0;
             self.pager.region_written = false;
             self.next_sb_synced = false;

@@ -44,17 +44,11 @@ pub fn rotate_master_key(
     if !e.checkpoint_commits().is_empty() {
         return invalid("rotate_master_key() refuses while checkpoints exist; drop them first");
     }
-    // A quiet, durable state: nothing in flight, nothing in the memtable,
-    // every value-log segment sealed.
-    e.drain_compaction()?;
-    e.flush()?;
-    e.seal_unsealed_vlog_segments()?;
-    // No maintenance after it: a loop publish would stay in memory only
-    // (10 §5), and the copy below reads the file.
-    let was = std::mem::replace(&mut e.in_maint, true);
-    let r = e.commit(Durability::Sync);
-    e.in_maint = was;
-    r?;
+    // 13 §5 (5c5515e): one ordinary sync commit (step D, credit and the
+    // maintenance loop as for any commit), then the durable steps of a close
+    // (10 §10), whose final superblock carries the loop's publishes.
+    e.commit(Durability::Sync)?;
+    e.close_steps(true)?;
 
     // What to re-seal, read from the engine before the copy.
     let ps = e.pager.page_size as u64;

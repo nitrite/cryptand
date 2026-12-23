@@ -29,6 +29,11 @@ fn have_dart() -> bool {
 }
 
 fn rust_interop() -> PathBuf {
+    // Set by cargo when the binary is built with this test (cargo ≥ 1.100
+    // no longer keeps test executables two levels under target/<profile>).
+    if let Some(p) = option_env!("CARGO_BIN_EXE_interop") {
+        return PathBuf::from(p);
+    }
     // The test binary lives in target/<profile>/deps; the interop binary is two
     // directories up.
     let mut p = std::env::current_exe().unwrap();

@@ -384,7 +384,7 @@ impl Engine {
 
     /// A commit for compact()/collect(): each job ends with one (10 §6.2).
     fn publish(&mut self) -> Result<()> {
-        let d = self.durability_achieved;
+        let d = self.loop_durability;
         self.commit(d)?;
         Ok(())
     }
@@ -587,7 +587,7 @@ impl Engine {
             self.gc_buf = buf;
         }
         // The batch commits through the ordinary path: no credit, no loop.
-        let d = self.durability_achieved;
+        let d = self.loop_durability;
         self.commit(d)?;
         Ok(n)
     }
@@ -612,6 +612,13 @@ impl Engine {
         s.last_gc_seq = next_seq.max(1);
         let (start, pages) = (s.start_page, s.pages);
         self.pager.free_extent(start, pages, commit_id);
+        if let Some(t) = self.pager.events.as_mut() {
+            t.push((b'f', commit_id + 1, start));
+        }
+        // 04 §6.8 (fbca8e5): the superblock that carries a collection's free
+        // is synced in every mode (barriers only), so the extent is reusable
+        // at once instead of after the next sync.
+        self.next_sb_synced = true;
         self.vlog_dirty.insert(id);
         self.events.push(StoreEvent::Collected { segment_id: id });
         Ok(())
