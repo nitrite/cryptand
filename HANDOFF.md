@@ -3,7 +3,7 @@
 ## State (2026-12-22)
 
 - N3 under way in three worktree sessions (branches `claude/n3-rust-4d596d`,
-  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 5c5515e.
+  `claude/n3-java-97caf4`, `claude/n3-dart-bdb0dd`); nothing merged yet. Spec for all: 49665d3.
   F-261 (tail truncation) fixed in R b4a220f, J 0364d96, D 5861f03; all must keep both slots' page_count.
   Vectors at D 29863cb: R (2d43b84, also its own 3) and D (8bb5892) replayed here, all pass; J reports all 8 pass (11de2ed).
 - NEW in N3 (human 12-22): `os`/`none` must survive a power cut (01 §1, §2.2, §6; 10 §7; 04 §6.2 `crc_seed`): last synced
@@ -64,6 +64,13 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-23 08:20 (recommended option, human away): 14 §8.3 how encrypt()/decrypt() start: one ordinary `sync` commit, finish running jobs, seal,
+  switch. R used the 1.x drain_compaction(), which breaks 04 §5.4's id reservation; J and D do not finish the running jobs yet.
+  With it, a scratch R passes all 12 vectors with n3-mobile-s1..s3 re-recorded, and D f6cf5ce gives the same traces.
+  P2 4 GB `os`, whole-disk WA (G1's measure): D 57e7371 random 2.266, JSON 0.880: G1 and G2 pass. J fe5cbc0 random **2.319: misses G1 (2.3)**,
+  JSON 0.861, peaks 6,185,828,352 / 6,164,938,752: G2 passes. J's 2.231 reported before was the engine's own count, not the disk's.
+  J's disk count rose 0.68 GB between its 15:24 and 21:03 runs on 12-22 with the engine's counts unchanged. R's final P2 not run yet.
+  D f6cf5ce checked here: 785 passed, 46 skipped, analyze clean, 8 vectors.
 - 12-23 01:10 (recommended option, human away): two spec gaps found by running R's n3-mobile vectors in J and D. Key rotation starts with an
   ordinary `sync` commit, then closes (R skipped maintain()); a backup seals nothing in the source (J did). 13 §2.1, §5.
   R re-records n3-mobile-s1..s3 after its fix; the eight shared vectors and half-layout-os must not change.
