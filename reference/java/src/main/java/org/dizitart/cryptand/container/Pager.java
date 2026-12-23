@@ -374,11 +374,17 @@ public final class Pager {
         return commitId;
     }
 
+    /** 01 §3: a page's commit_id is the commit that writes it, the one being built. */
+    public long writeCommitId() {
+        return commitId + 1;
+    }
+
     public void setCommitId(long id) {
         this.commitId = id;
     }
 
     public void setMinRetainedCommit(long c) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         this.minRetainedCommit = c;
     }
 
@@ -427,6 +433,22 @@ public final class Pager {
         this.readCeiling = commitId;
     }
 
+    /**
+     * F-220: a reader whose pages lie past the file's end saw the writer cut
+     * them (01 §6 tail truncation, a seal trim): reclaimed, as a reused page.
+     */
+    private void readRaw(long pos, byte[] b, int off, int len) {
+        try {
+            file.readFully(pos, b, off, len);
+        } catch (CorruptionException x) {
+            if (readCeiling != Long.MAX_VALUE && String.valueOf(x.getMessage()).startsWith("short read")) {
+                throw new CorruptionException("offset " + pos + " is past the file's end: reclaimed under"
+                        + " this reader (13 §8): reopen", pos / Math.max(1, pageSize), null);
+            }
+            throw x;
+        }
+    }
+
     /** F-220: every page a snapshot reaches was written at or before it. */
     public void checkCeiling(long pageId, PageHeader h) {
         if (Long.compareUnsigned(h.commitId, readCeiling) > 0) {
@@ -458,6 +480,7 @@ public final class Pager {
 
     /** Replaces the free list — used once, when the free tree is loaded at open. */
     public synchronized void loadFreeList(List<FreeExtent> extents) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         free.clear();
         free.addAll(extents);
     }
@@ -478,12 +501,18 @@ public final class Pager {
      * reallocated only once no live reader holds a snapshot at or below
      * {@code N}. Failing that, the file grows at {@code page_count}.
      */
+    /** Tools: every extent allocation, {start, pages}, when set. */
+    public java.util.List<long[]> allocTrace;
+
     public synchronized long allocate(int pages) {
         if (pages < 1) {
             throw new InvalidArgumentException("an extent is at least one page, asked for " + pages);
         }
         long at = allocateUntracked(pages);
         unpublished.put(at, pages);
+        if (allocTrace != null) {
+            allocTrace.add(new long[] {at, pages});
+        }
         return at;
     }
 
@@ -494,16 +523,7 @@ public final class Pager {
                 return low;
             }
         }
-        int best = -1;
-        for (int i = 0; i < free.size(); i++) {
-            FreeExtent e = free.get(i);
-            if (e.commitId() > minRetainedCommit || e.pages() < pages) {
-                continue;
-            }
-            if (best < 0 || e.pages() < free.get(best).pages()) {
-                best = i;
-            }
-        }
+        int best = bestFit(free, pages, minRetainedCommit);
         if (best >= 0) {
             FreeExtent e = free.remove(best);
             if (e.pages() > pages) {
@@ -511,9 +531,124 @@ public final class Pager {
             }
             return e.startPage();
         }
+        if (DIAG && pages >= 256) {
+            diagGrow(pages);
+        }
         long start = pageCount;
         pageCount += pages;
+        extendFile();
         return start;
+    }
+
+    /**
+     * 01 §6 MAY: the file grows ahead of {@code page_count}, rounded up to
+     * {@link #GROW_CHUNK_PAGES}, before anything is written in the new extent
+     * or past it (as Rust's {@code set_len}). Writing pages past a value-log
+     * extent still being filled, with the file not yet covering it, cost APFS
+     * about 8 MB of device writes per fsync (SyncCost "sparse": 1.129 against
+     * 1.004 here; P2 load WA 1.280 against Rust's 1.110).
+     */
+    private void extendFile() {
+        long want = (pageCount + GROW_CHUNK_PAGES - 1) / GROW_CHUNK_PAGES * GROW_CHUNK_PAGES * pageSize;
+        if (want <= fileLength || NO_EXTEND) {
+            return;
+        }
+        if (file.readOnly()) {
+            return;
+        }
+        long now = file.size();
+        if (now < want) {
+            file.write(want - 1, new byte[1]);
+            now = want;
+        }
+        fileLength = now;
+    }
+
+    static final int GROW_CHUNK_PAGES = 64;
+    /** Diagnostics only (G1): CRYPTAND_DIAG_NO_EXTEND turns the growth ahead off, to measure it. */
+    private static final boolean NO_EXTEND = System.getenv("CRYPTAND_DIAG_NO_EXTEND") != null;
+    /** The file's length as last seen or extended; 0 until the first growth looks. */
+    private long fileLength;
+
+    static final boolean DIAG = System.getenv("CRYPTAND_ALLOC_DIAG") != null;
+    /** Diagnostics only: S's commit id and the retention floor before the S cap, set by the engine. */
+    public volatile long diagS;
+    public volatile long diagMrc;
+    public static volatile java.util.function.Supplier<String> diagContext;
+
+    /** G2 diagnosis: why a request of {@code pages} did not fit in the free space. */
+    private void diagGrow(int pages) {
+        java.util.TreeMap<Integer, Integer> bySize = new java.util.TreeMap<>();
+        long reusable = 0, afterS = 0, aboveMrc = 0;
+        List<FreeExtent> runs = new ArrayList<>();
+        for (FreeExtent e : free) {
+            if (e.commitId() <= minRetainedCommit) {
+                reusable += e.pages();
+                bySize.merge(e.pages(), 1, Integer::sum);
+                runs.add(e);
+            } else if (e.commitId() <= diagMrc) {
+                afterS += e.pages(); // reusable but for 01 §6's S rule
+            } else {
+                aboveMrc += e.pages();
+            }
+        }
+        long pending = 0;
+        for (FreeExtent e : pendingFree) {
+            pending += e.pages();
+        }
+        runs.sort(Comparator.comparingLong(FreeExtent::startPage));
+        long best = 0, run = 0, end = -1;
+        for (FreeExtent e : runs) {
+            run = e.startPage() == end ? run + e.pages() : e.pages();
+            end = e.startPage() + e.pages();
+            best = Math.max(best, run);
+        }
+        long allBest = 0;
+        List<FreeExtent> all = new ArrayList<>(free);
+        all.sort(Comparator.comparingLong(FreeExtent::startPage));
+        run = 0;
+        end = -1;
+        for (FreeExtent e : all) {
+            run = e.startPage() == end ? run + e.pages() : e.pages();
+            end = e.startPage() + e.pages();
+            allBest = Math.max(allBest, run);
+        }
+        java.util.function.Supplier<String> ctx = diagContext;
+        System.err.printf("allocdiag grow=%d pc=%d reusable=%d afterS=%d aboveMrc=%d pendingFree=%d"
+                        + " largestMergedReusable=%d largestMergedAny=%d S=%d mrc=%d %s sizes=%s%n",
+                pages, pageCount, reusable, afterS, aboveMrc, pending, best, allBest, diagS, diagMrc,
+                ctx == null ? "" : ctx.get(), bySize);
+    }
+
+    /**
+     * 01 §6 (normative in CFF 2.0): the smallest reclaimable extent that fits;
+     * ties go to the first in tree-1 key order, lowest commit_id then lowest
+     * start_page. {@code -1} when none fits.
+     */
+    static int bestFit(List<FreeExtent> free, int pages, long minRetainedCommit) {
+        int best = -1;
+        for (int i = 0; i < free.size(); i++) {
+            FreeExtent e = free.get(i);
+            if (e.commitId() > minRetainedCommit || e.pages() < pages) {
+                continue;
+            }
+            if (best < 0) {
+                best = i;
+                continue;
+            }
+            FreeExtent b = free.get(best);
+            int c = Integer.compare(e.pages(), b.pages());
+            if (c == 0) {
+                c = Long.compare(e.commitId(), b.commitId());
+            }
+            if (c == 0) {
+                c = Long.compare(e.startPage(), b.startPage());
+            }
+            if (c < 0) {
+                best = i;
+            }
+        }
+        return best;
     }
 
     /**
@@ -580,8 +715,16 @@ public final class Pager {
 
     /** Undoes {@link #takeForFreeTree}. */
     public synchronized void giveBack(FreeExtent taken, int pages) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         free.removeIf(e -> e.startPage() == taken.startPage() + pages && e.commitId() == taken.commitId());
         free.add(taken);
+    }
+
+    private volatile long freeVersion;
+
+    /** Bumped by every change that can add a reclaimable extent; lets a commit skip the tail check. */
+    public long freeVersion() {
+        return freeVersion;
     }
 
     /** Whether a reclaimable extent ends exactly at {@code page}. */
@@ -600,6 +743,7 @@ public final class Pager {
      * merged run keeps the newest {@code commit_id}, still reclaimable.
      */
     public synchronized void coalesceReclaimable() {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         List<FreeExtent> runs = new ArrayList<>();
         free.removeIf(e -> e.commitId() <= minRetainedCommit && runs.add(e));
         runs.sort(Comparator.comparingLong(FreeExtent::startPage));
@@ -627,6 +771,7 @@ public final class Pager {
      * durable.
      */
     public synchronized void cutAt(long end) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         List<FreeExtent> clipped = new ArrayList<>();
         free.removeIf(e -> {
             if (e.commitId() > minRetainedCommit || e.startPage() + e.pages() <= end) {
@@ -657,7 +802,11 @@ public final class Pager {
         }
         long start = pageCount;
         pageCount += pages;
+        extendFile();
         unpublished.put(start, pages);
+        if (allocTrace != null) {
+            allocTrace.add(new long[] {start, pages});
+        }
         return start;
     }
 
@@ -669,6 +818,7 @@ public final class Pager {
      * on a full device allocated past the end again and grew the file.
      */
     public synchronized void abandonExtent(long startPage, int pages) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         if (pages < 1 || startPage >= pageCount) {
             return;
         }
@@ -682,6 +832,9 @@ public final class Pager {
         }
     }
 
+    /** Tools: every free, {start, pages, the commit id that carries it}, when set. */
+    public java.util.List<long[]> freeTrace;
+
     /**
      * Returns an extent to the free tree at the committing {@code commit_id}.
      *
@@ -689,6 +842,10 @@ public final class Pager {
      * reaches that id, which is what protects a long-running reader's pages.
      */
     public synchronized void freeExtent(long startPage, int pages) {
+        if (freeTrace != null) {
+            freeTrace.add(new long[] {startPage, pages, writeCommitId()});
+        }
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         // Past `page_count` is not the file's any more: `shrink()` lets the
         // old tree 1 go after moving the end below it.
         if (pages < 1 || startPage >= pageCount) {
@@ -714,8 +871,30 @@ public final class Pager {
         }
     }
 
+    /**
+     * 01 §6's exception (CFF 2.0): pages a value-log seal trims are reclaimable
+     * in the same commit, since no snapshot reads past a segment's {@code bytes}.
+     * A trim that ends the file lowers {@code page_count} (tail truncation).
+     */
+    // ponytail: does not coalesce with a free extent ending at the new tail; the close-time cutTail does.
+    public synchronized void freeTrimmed(long startPage, int pages) {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
+        if (pages < 1 || startPage >= pageCount) {
+            return;
+        }
+        if (startPage + pages == pageCount) {
+            pageCount = startPage;
+        } else {
+            free.add(new FreeExtent(0, startPage, pages));
+        }
+        for (long p = startPage; p < startPage + pages; p++) {
+            invalidate(p);
+        }
+    }
+
     /** Called by the committer once the superblock naming this commit is durable. */
     public synchronized void publishFrees() {
+        freeVersion++; // a free tail may have appeared (01 §6 tail check)
         free.addAll(pendingFree);
         pendingFree.clear();
         unpublished.clear();
@@ -780,7 +959,7 @@ public final class Pager {
         pageReads.incrementAndGet();
         byte[] page = new byte[pageSize];
         checkInFile(pageId);
-        file.readFully(offsetOf(pageId), page, 0, pageSize);
+        readRaw(offsetOf(pageId), page, 0, pageSize);
         PageHeader h = PageHeader.verify(page, pageId);
         checkCeiling(pageId, h);
         byte[] payload = decodePayload(page, h, pageId);
@@ -807,7 +986,7 @@ public final class Pager {
             pageReads.incrementAndGet();
             byte[] page = new byte[pageSize];
             checkInFile(pageId);
-            file.readFully(offsetOf(pageId), page, 0, pageSize);
+            readRaw(offsetOf(pageId), page, 0, pageSize);
             PageHeader h = PageHeader.verify(page, pageId);
             checkCommit(pageId, h, headCommit);
             hit = decodePayload(page, h, pageId);
@@ -889,7 +1068,7 @@ public final class Pager {
         pageReads.incrementAndGet();
         byte[] page = new byte[pageSize];
         checkInFile(pageId);
-        file.readFully(offsetOf(pageId), page, 0, pageSize);
+        readRaw(offsetOf(pageId), page, 0, pageSize);
         PageHeader h = PageHeader.verify(page, pageId);
         checkCommit(pageId, h, headCommit);
         byte[] payload = decodePayload(page, h, pageId);
@@ -986,12 +1165,12 @@ public final class Pager {
                 // newest record can be short. Read exactly what was asked for
                 // and cache nothing: the page is still being filled.
                 pageReads.incrementAndGet();
-                file.readFully(abs, dst, dstOff + copied, n);
+                readRaw(abs, dst, dstOff + copied, n);
             } else {
                 cacheMisses.incrementAndGet();
                 pageReads.incrementAndGet();
                 page = new byte[pageSize];
-                file.readFully(pageId * (long) pageSize, page, 0, pageSize);
+                readRaw(pageId * (long) pageSize, page, 0, pageSize);
                 admit(pageId, page);
                 System.arraycopy(page, within, dst, dstOff + copied, n);
             }
@@ -1019,7 +1198,7 @@ public final class Pager {
         pageReads.incrementAndGet();
         byte[] page = new byte[pageSize];
         checkInFile(pageId);
-        file.readFully(offsetOf(pageId), page, 0, pageSize);
+        readRaw(offsetOf(pageId), page, 0, pageSize);
         admit(pageId, page);
         return page;
     }
@@ -1111,8 +1290,23 @@ public final class Pager {
      * "subtree_entries sum to 11, its header declares 8" — a verifier finding
      * on a database that was written correctly and read stale.
      */
+    private long pageBytesWritten;
+
+    /** Bytes written one page at a time: copy-on-write tree pages. */
+    public synchronized long pageBytesWritten() {
+        return pageBytesWritten;
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong bytesWritten = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Every byte written through the pager: 10 §7's sync window counts these. */
+    public long bytesWritten() {
+        return bytesWritten.get();
+    }
+
     public void writeAt(long offset, byte[] bytes) {
         file.write(offset, bytes);
+        bytesWritten.addAndGet(bytes.length);
         long first = offset / pageSize;
         long last = (offset + Math.max(1, bytes.length) - 1) / pageSize;
         synchronized (cache) {
@@ -1213,6 +1407,8 @@ public final class Pager {
     public synchronized void writePage(long pageId, PageHeader h, byte[] payload) {
         byte[] page = buildPage(pageId, h, payload);
         file.write(offsetOf(pageId), page);
+        pageBytesWritten += page.length;
+        bytesWritten.addAndGet(page.length);
         invalidate(pageId);
         if (pageId >= pageCount) {
             pageCount = pageId + 1;
@@ -1232,7 +1428,7 @@ public final class Pager {
      * <em>other</em> language, several steps later.
      */
     public byte[] buildExtentPage(long pageId, PageHeader h, byte[] payload) {
-        return buildExtentPage(pageId, h, payload, commitId);
+        return buildExtentPage(pageId, h, payload, writeCommitId());
     }
 
     /**
@@ -1291,7 +1487,7 @@ public final class Pager {
 
     /** Settles every header field and returns the bytes to store after it. */
     private byte[] prepareBody(long pageId, PageHeader h, byte[] payload) {
-        return prepareBody(pageId, h, payload, commitId);
+        return prepareBody(pageId, h, payload, writeCommitId());
     }
 
     private byte[] prepareBody(long pageId, PageHeader h, byte[] payload, long commit) {
@@ -1355,5 +1551,6 @@ public final class Pager {
     /** Returns the space past {@code page_count} to the filesystem. */
     public synchronized void truncateFile() {
         file.truncate(pageCount * (long) pageSize);
+        fileLength = 0; // looked up again at the next growth
     }
 }

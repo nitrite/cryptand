@@ -51,7 +51,9 @@ public final class Verify {
         /** One page claimed twice. Not repairable; report precisely what is affected. */
         DOUBLE_ALLOCATION,
         /** A bound the format states as a MUST that this file is outside. */
-        POLICY
+        POLICY,
+        /** Possibly within the rules; the file cannot say (04 §11 invariant 11). Never corruption. */
+        WARNING
     }
 
     public static final class Finding {
@@ -145,7 +147,7 @@ public final class Verify {
         }
 
         public boolean clean() {
-            return findings.isEmpty();
+            return findings.stream().allMatch(f -> f.kind() == Kind.WARNING);
         }
 
         public List<Finding> of(Kind kind) {
@@ -186,6 +188,68 @@ public final class Verify {
         this.pager = engine.pager();
     }
 
+    /** 01 §2.2: set when checking an unsynced superblock against {@code S}; -1 otherwise. */
+    private long sCommit = -1;
+    private long sPageCount;
+    private List<long[]> sFree = List.of();
+
+    /**
+     * 01 §2.2's check of an unsynced newest superblock {@code U} (the engine's)
+     * against the last synced one {@code S}: everything §9 checks, plus the
+     * commit id of every new page and the seq of every VLOG pointer.
+     * ponytail: walks the whole database, not only what is new since S; bound
+     * it by sync_window if open after a power cut is ever too slow.
+     */
+    public static boolean unsyncedClean(Engine engine, long sCommit, long sPageCount, List<long[]> sFree) {
+        Verify v = new Verify(engine);
+        v.sCommit = sCommit;
+        v.sPageCount = sPageCount;
+        v.sFree = sFree;
+        Report r;
+        try {
+            r = v.go();
+            v.checkNewPages();
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return r.clean() && v.findings.stream().allMatch(f -> f.kind() == Kind.WARNING);
+    }
+
+    private boolean isNew(long p) {
+        if (p >= sPageCount) {
+            return true;
+        }
+        for (long[] e : sFree) {
+            if (p >= e[0] && p < e[0] + e[1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void checkNewPages() {
+        long uCommit = engine.superblock().commitId;
+        for (Run r : owned) {
+            if (r.what == null || r.what.startsWith("superblock") || r.what.equals("blob")) {
+                continue; // a blob's pointer crc32c covers it (rule 3)
+            }
+            // A value-log segment and a vector region carry one header, on their first page.
+            boolean headOnly = r.what.contains("value-log segment") || r.what.startsWith("vector region");
+            long end = headOnly ? r.start + 1 : r.end;
+            for (long p = r.start; p < end; p++) {
+                if (!isNew(p)) {
+                    continue;
+                }
+                long c = PageHeader.parse(pager.readRaw(p), 0).commitId; // the walk above checked contents
+                if (Long.compareUnsigned(c, sCommit) <= 0 || Long.compareUnsigned(c, uCommit) > 0) {
+                    findings.add(new Finding(Kind.CORRUPTION, "new page " + p + " of " + r.what
+                            + " carries commit_id " + Long.toUnsignedString(c) + ", outside ("
+                            + sCommit + ", " + uCommit + "] (01 §2.2)"));
+                }
+            }
+        }
+    }
+
     /**
      * Runs the pass against a consistent view.
      *
@@ -222,7 +286,10 @@ public final class Verify {
         verifyInternalTrees(sb);
         verifyValueLog();
         verifyFreeSpace(sb);
-        verifyLocalityDebt(sb);
+        if (engine.overSpaceBound()) { // 04 §11 invariant 11
+            findings.add(new Finding(Kind.WARNING, "used > space_bound while an eligible victim exists"
+                    + " (04 §6.7; the last commit alone may have carried it over)"));
+        }
 
         long free = 0;
         for (Pager.FreeExtent e : pager.freeList()) {
@@ -470,6 +537,10 @@ public final class Verify {
                     // A dead cell may point into a collected segment whose
                     // extent has since been reused (F-037 keeps it readable
                     // for old snapshots); no reader resolves it.
+                    if (sCommit >= 0 && rec.seq() != Ikey.seqOf(cell.key()) && !isDead(cell)) {
+                        findings.add(new Finding(Kind.CORRUPTION, "a VLOG pointer in segment "
+                                + m.segmentId + " resolves to a record with a different seq (01 §2.2)"));
+                    }
                     if (BtreePage.memcmp(rec.key(), cke) != 0 && !isDead(cell)) {
                         findings.add(new Finding(Kind.CORRUPTION, "a VLOG pointer in segment "
                                 + m.segmentId + " resolves to a record with a different key"));
@@ -519,10 +590,17 @@ public final class Verify {
                 report(e, "value-log segment " + s.segmentId);
                 continue;
             }
+            // 01 §2.2 rule 2: a new head's crc_seed lies in (S, U].
+            long uCommit = engine.superblock().commitId;
+            if (sCommit >= 0 && isNew(s.startPage) && (Long.compareUnsigned(head.crcSeed, sCommit) <= 0
+                    || Long.compareUnsigned(head.crcSeed, uCommit) > 0)) {
+                findings.add(new Finding(Kind.CORRUPTION, "new value-log segment " + s.segmentId + " has crc_seed "
+                        + Long.toUnsignedString(head.crcSeed) + ", outside (" + sCommit + ", " + uCommit + "] (01 §2.2)"));
+            }
             // Invariant 8b: a head page and a tree-7 entry that disagree on
             // identity is corruption, not a discrepancy to reconcile.
-            if (head.segmentId != s.segmentId || head.tier != s.tier || head.heatClass != s.heat
-                    || head.createdSeq != s.createdSeq) {
+            // CFF 2.0: tree 7 carries `stream` (head byte 36), not heat or created_seq.
+            if (head.segmentId != s.segmentId || head.tier != s.tier) {
                 findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId
                         + "'s head page and tree-7 entry disagree on immutable identity: head("
                         + head.segmentId + ", tier " + head.tier + ", heat " + head.heatClass
@@ -735,20 +813,6 @@ public final class Verify {
         }
     }
 
-    /**
-     * §6.9's bound, as a finding rather than an error: an implementation MUST
-     * keep {@code locality_debt} at or below {@code locality_debt_pct} whenever
-     * the database is not under active write pressure.
-     */
-    private void verifyLocalityDebt(Superblock sb) {
-        double debt = engine.localityDebt();
-        if (debt * 100 > sb.localityDebtPct) {
-            findings.add(new Finding(Kind.POLICY, String.format(
-                    "locality_debt is %.1f%%, above the profile's ceiling of %d%%; "
-                            + "a scan over separated values will decay",
-                    debt * 100, sb.localityDebtPct)));
-        }
-    }
 
     private void claim(long start, int pages, String what) {
         // `start` and `pages` come out of the file and are untrusted:

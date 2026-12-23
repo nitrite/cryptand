@@ -360,4 +360,86 @@ class VectorTest {
             searchAll(db.collection("docs").vectorIndexes().get(0), ids, "reopened");
         }
     }
+
+    /**
+     * 09 §6 (CFF 2.0, F-265): a changed vector takes a new slot. Killed after
+     * the update's slot write and before any superblock names it, the file
+     * must pair each document with its own vector, never the old document
+     * with the new vector.
+     */
+    @Test
+    @DisplayName("a killed vector update never pairs the old document with the new vector")
+    void aKilledUpdateKeepsTheOldVector(@TempDir Path dir) {
+        Path f = dir.resolve("k.cryptand");
+        long a;
+        try (Database db = Database.create(f, options())) {
+            Collection c = db.collection("docs");
+            c.createVectorIndex("embedding", 2, VectorIndex.METRIC_L2, 8);
+            a = c.insert(doc("a", vec(1, 0)));
+            c.insert(doc("b", vec(50, 50)));
+        }
+        Database db = Database.open(f, options());
+        db.engine().stopCommitterForTest(); // no publish may carry the update
+        db.collection("docs").update(a, doc("a", vec(9, 9)));
+        db.engine().abandon();
+        try (Database back = Database.open(f, options())) {
+            Collection c = back.collection("docs");
+            Value.Vector v = (Value.Vector) c.get(a).field("embedding");
+            float[] q = {java.nio.ByteBuffer.wrap(v.payload()).order(java.nio.ByteOrder.LITTLE_ENDIAN).getFloat(0),
+                    java.nio.ByteBuffer.wrap(v.payload()).order(java.nio.ByteOrder.LITTLE_ENDIAN).getFloat(4)};
+            VectorIndex.Hit h = c.vectorIndexes().get(0).search(q, 1).get(0);
+            assertEquals(a, h.nitriteId());
+            assertEquals(0.0, h.distance(), 1e-6, "document a's slot holds another vector than a's");
+        }
+    }
+
+    /** 09 §6 (CFF 2.0): a commit that writes vector region bytes is synced under os; one that does not is not. */
+    @Test
+    @DisplayName("a commit that writes a vector is synced in every mode")
+    void aVectorWriteMakesItsCommitSynced(@TempDir Path dir) {
+        Path f = dir.resolve("s.cryptand");
+        try (Database db = Database.create(f, options())) {
+            Collection c = db.collection("docs");
+            c.createVectorIndex("embedding", 2, VectorIndex.METRIC_L2, 8);
+            c.insert(doc("warm", vec(3, 3)));
+            db.engine().commitNow(true);
+            org.dizitart.cryptand.container.Faults.arm(f, new org.dizitart.cryptand.container.Faults.Plan());
+            try {
+                Map<String, Value> plain = new LinkedHashMap<>();
+                plain.put("name", new Value.Str("no vector"));
+                c.insert(Value.Doc.of(plain));
+                db.engine().commitNow(false);
+                assertEquals(0, org.dizitart.cryptand.container.Faults.counts(f)[1], "a commit without vector bytes synced");
+                c.insert(doc("v", vec(1, 2)));
+                db.engine().commitNow(false);
+                assertTrue(org.dizitart.cryptand.container.Faults.counts(f)[1] >= 2,
+                        "a commit that wrote vector bytes was not synced (barrier + superblock)");
+            } finally {
+                org.dizitart.cryptand.container.Faults.disarm(f);
+            }
+        }
+    }
+
+    /** F-269 (09 §6): after a reopen, the highest slot unmapped by a changed vector is not handed out again. */
+    @Test
+    @DisplayName("a reopen never reissues an unmapped slot still in the graph")
+    void aReopenNeverReissuesTheTopSlot(@TempDir Path dir) {
+        Path f = dir.resolve("r.cryptand");
+        long a;
+        try (Database db = Database.create(f, options())) {
+            Collection c = db.collection("docs");
+            c.createVectorIndex("embedding", 2, VectorIndex.METRIC_L2, 8);
+            c.insert(doc("x", vec(5, 5)));
+            a = c.insert(doc("a", vec(1, 0)));
+            c.update(a, doc("a", vec(2, 0))); // slot 2 unmapped, a now at slot 3
+            c.update(a, doc("a", vec(3, 0))); // slot 3 unmapped, a at slot 4
+            c.remove(a);                      // slot 4 unmapped: top slot mapped by nobody
+        }
+        try (Database db = Database.open(f, options())) {
+            Collection c = db.collection("docs");
+            long b = c.insert(doc("b", vec(7, 7)));
+            long slot = c.vectorIndexes().get(0).slotOf(b);
+            assertTrue(slot > 4, "slot " + slot + " was handed out again");
+        }
+    }
 }

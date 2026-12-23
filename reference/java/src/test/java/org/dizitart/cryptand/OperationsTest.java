@@ -373,4 +373,39 @@ class OperationsTest {
             assertTrue(s.slots().stream().allMatch(LockSidecar.Slot::isFree), "and is reclaimed");
         }
     }
+
+    /** 13 §2.1 (5c5515e): a backup seals no value-log segment, and its copy is valid while the source writes. */
+    @Test
+    void backupSealsNothingWhileTheSourceWrites(@TempDir Path dir) throws Exception {
+        Path src = dir.resolve("s.cff");
+        Path dst = dir.resolve("s.bak");
+        try (Engine e = Engine.create(src, options())) {
+            byte[] big = new byte[3000];
+            for (int i = 0; i < 50; i++) {
+                e.batch().put(TREE, key(i), big).commit();
+            }
+            e.commitNow();
+            List<Long> open = new java.util.ArrayList<>();
+            e.vlog().openSegments().forEach(v -> open.add(v.segmentId));
+            assertFalse(open.isEmpty(), "no open value-log segment to back up");
+            Backup.full(e, dst, Backup.Mode.PLAINTEXT, false);
+            List<Long> still = new java.util.ArrayList<>();
+            e.vlog().openSegments().forEach(v -> still.add(v.segmentId));
+            assertEquals(open, still, "the backup sealed an open value-log segment");
+            Thread w = new Thread(() -> {
+                for (int i = 50; i < 400; i++) {
+                    e.batch().put(TREE, key(i), big).commit();
+                }
+            });
+            w.start();
+            Backup.full(e, dst, Backup.Mode.PLAINTEXT, false);
+            w.join();
+        }
+        try (Engine back = Engine.open(dst, options())) {
+            assertTrue(Verify.run(back).clean(), Verify.run(back).toString());
+            for (int i = 0; i < 50; i++) {
+                assertNotNull(back.get(TREE, key(i)), "key " + i);
+            }
+        }
+    }
 }

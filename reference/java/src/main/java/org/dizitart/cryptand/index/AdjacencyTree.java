@@ -128,6 +128,22 @@ final class AdjacencyTree {
         return null;
     }
 
+    /** The greatest key, or null for an empty tree. */
+    byte[] lastKey() {
+        Node node = root != null ? root : rootPage == 0 ? null : read(rootPage, rootNonce);
+        for (int depth = 0; node != null && node.n() > 0; depth++) {
+            if (depth > 64) {
+                throw new CorruptionException("adjacency tree " + treeId + " is deeper than 64 levels", rootPage, null);
+            }
+            int i = node.n() - 1;
+            if (node.leaf) {
+                return node.key.get(i);
+            }
+            node = node.kid.get(i) != null ? node.kid.get(i) : read(node.child.get(i), node.nonce.get(i));
+        }
+        return null;
+    }
+
     /** Leaf: the last key <= k (-1 if none). Internal: the child to descend, the first one for a key below all. */
     private static int find(Node node, byte[] k) {
         int lo = 0;

@@ -157,7 +157,7 @@ public final class VectorRegion {
         h.pageType = PageHeader.Type.VECTOR_REGION;
         h.flags = PageHeader.Flags.EXTENT_HEAD;
         h.extentPages = pages;
-        h.commitId = pager.commitId();
+        h.commitId = pager.writeCommitId();
         byte[] header = v.encodeHeader();
         h.payloadLen = header.length;
         // F-075: an ordinary page, sealed when the file seals (14 §5.1 exempts

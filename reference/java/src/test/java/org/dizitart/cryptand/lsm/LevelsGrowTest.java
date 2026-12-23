@@ -27,7 +27,7 @@ class LevelsGrowTest {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
         o.backgroundCompaction = false;
-        byte[] v = new byte[100];
+        byte[] v = new byte[64]; // inline (12: inline_max 64), so the tree carries the bytes
         Arrays.fill(v, (byte) 7);
         int grown;
         Engine e = Engine.create(path, o);
@@ -36,12 +36,13 @@ class LevelsGrowTest {
             for (int i = 0; i < 60000; i++) {
                 e.batch().put(16, key(i), v).commit();
             }
+            e.commitNow(true); // 2.0: compact() flushes nothing first (10 §6.2)
             e.compact();
             e.commitNow();
             grown = e.superblock().levelCount;
             assertTrue(grown > 4, "level_count stayed " + grown);
             for (Verify.Kind k : Verify.Kind.values()) {
-                if (k != Verify.Kind.POLICY) {
+                if (k != Verify.Kind.POLICY && k != Verify.Kind.WARNING) {
                     assertTrue(Verify.run(e).of(k).isEmpty(), k + " findings");
                 }
             }

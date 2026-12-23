@@ -27,6 +27,18 @@ public final class Crc32c {
         return of(data, 0, data.length);
     }
 
+    /** 04 §6.2: a value-log record's crc32c covers its segment's {@code crc_seed} (u64 LE) first. */
+    public static int seeded(long seed, byte[] data, int offset, int length) {
+        CRC32C crc = new CRC32C();
+        byte[] s = new byte[8];
+        for (int i = 0; i < 8; i++) {
+            s[i] = (byte) (seed >>> (8 * i));
+        }
+        crc.update(s, 0, 8);
+        crc.update(data, offset, length);
+        return (int) crc.getValue();
+    }
+
     public static int of(byte[] data, int offset, int length) {
         CRC32C crc = new CRC32C();
         crc.update(data, offset, length);

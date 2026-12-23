@@ -160,7 +160,20 @@ public final class PageFile implements AutoCloseable {
         }
     }
 
+    /** Tools: bytes, calls and unaligned calls written, syncs and truncates, over every file. */
+    public static final java.util.concurrent.atomic.LongAdder IO_BYTES = new java.util.concurrent.atomic.LongAdder(),
+            IO_WRITES = new java.util.concurrent.atomic.LongAdder(), IO_UNALIGNED = new java.util.concurrent.atomic.LongAdder(),
+            IO_SYNCS = new java.util.concurrent.atomic.LongAdder(), IO_TRUNCATES = new java.util.concurrent.atomic.LongAdder();
+
+    /** Diagnostics only (G1): CRYPTAND_DIAG_NO_FORCE skips the sync barrier's force, to measure what syncs cost. */
+    private static final boolean NO_FORCE = System.getenv("CRYPTAND_DIAG_NO_FORCE") != null;
+
     public void write(long offset, byte[] src, int srcOff, int len) {
+        IO_BYTES.add(len);
+        IO_WRITES.increment();
+        if ((offset & 4095) != 0 || (len & 4095) != 0) {
+            IO_UNALIGNED.increment();
+        }
         ByteBuffer b = ByteBuffer.wrap(src, srcOff, len);
         long pos = offset;
         try {
@@ -190,12 +203,23 @@ public final class PageFile implements AutoCloseable {
         if (achievedDurability < Superblock.Durability.SYNC) {
             return;
         }
+        forceSync();
+    }
+
+    /**
+     * 01 §1 (CFF 2.0): a synced superblock under {@code none}/{@code os} (the
+     * first, the sync window's, the commit_id jump) flushes whatever the mode.
+     */
+    public void forceSync() {
         try {
             Hook h = hook;
             if (h != null) {
                 h.beforeSync(this);
             }
-            channel.force(false);
+            IO_SYNCS.increment();
+            if (!NO_FORCE) {
+                channel.force(false);
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -214,6 +238,8 @@ public final class PageFile implements AutoCloseable {
                     h.beforeSync(this);
                     h.beforeTruncate(this);
                 }
+                IO_SYNCS.increment();
+                IO_TRUNCATES.increment();
                 channel.force(false);
                 channel.truncate(bytes);
             }

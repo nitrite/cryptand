@@ -1,6 +1,7 @@
 package org.dizitart.cryptand.lsm;
 
 import org.dizitart.cryptand.container.Superblock;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -11,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 /** F-162: a compactor killed by an Error must fail the next write, not stall it forever. */
 class DeadCompactorTest {
+    @Disabled("1.x machinery: CFF 2.0 has no background compactor thread (10 §6.2: maintenance runs inside commits)")
     @Test
     void writerSeesDeadCompactor(@TempDir Path dir) throws Exception {
         Engine.Options o = new Engine.Options();

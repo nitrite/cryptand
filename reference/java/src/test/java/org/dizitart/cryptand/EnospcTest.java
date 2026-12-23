@@ -64,7 +64,7 @@ class EnospcTest {
         Verify.Report r = Verify.run(e);
         List<Verify.Finding> bad = new ArrayList<>();
         for (Verify.Kind k : Verify.Kind.values()) {
-            if (k != Verify.Kind.POLICY) { // advisory, as Rust's warnings
+            if (k != Verify.Kind.POLICY && k != Verify.Kind.WARNING) { // advisory, as Rust's warnings
                 bad.addAll(r.of(k));
             }
         }

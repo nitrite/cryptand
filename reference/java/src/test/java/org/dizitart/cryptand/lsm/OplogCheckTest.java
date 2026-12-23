@@ -94,6 +94,23 @@ class OplogCheckTest {
         }
     }
 
+    /** trace/README header options: {@code "half":1} compressible values, {@code "layout":1} extent positions. */
+    static boolean half;
+    static boolean layoutPositions;
+
+    /** A value as the log names it, with {@code half} applied: odd 32-byte blocks repeat the one before. */
+    static byte[] value(int n, long seed) {
+        byte[] v = valueBytes(n, seed);
+        if (half) {
+            for (int i = 0; i < v.length; i++) {
+                if ((i / 32) % 2 == 1) {
+                    v[i] = v[i - 32];
+                }
+            }
+        }
+        return v;
+    }
+
     static byte[] valueBytes(int n, long seed) {
         ByteBuffer b = ByteBuffer.allocate(n + 8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         long state = seed;
@@ -152,6 +169,7 @@ class OplogCheckTest {
         /** Last seq → first seq of each user batch. */
         final TreeMap<Long, Long> batchFirst = new TreeMap<>();
         final Map<Long, Snapshot> snaps = new HashMap<>();
+        long committedSeq = 0;
         final Map<Long, Model> snapModels = new HashMap<>();
         long clock;
         /** Run the background compactor's round after every op, at a deterministic point. */
@@ -238,7 +256,7 @@ class OplogCheckTest {
         /** §9's integrity pass: damage diverges; a LEAK (repairable) and POLICY (maintenance not run in idle replays) do not. */
         void verify() {
             for (var f : org.dizitart.cryptand.ops.Verify.run(e).findings()) {
-                if (f.kind() != org.dizitart.cryptand.ops.Verify.Kind.LEAK && f.kind() != org.dizitart.cryptand.ops.Verify.Kind.POLICY) {
+                if (f.kind() != org.dizitart.cryptand.ops.Verify.Kind.LEAK && f.kind() != org.dizitart.cryptand.ops.Verify.Kind.POLICY && f.kind() != org.dizitart.cryptand.ops.Verify.Kind.WARNING) {
                     throw new Diverged("verify: " + f.kind() + " " + f.message());
                 }
             }
@@ -264,7 +282,7 @@ class OplogCheckTest {
             byte[] k = unhex(w.get("k").asText());
             switch (w.get("op").asText()) {
                 case "put": {
-                    byte[] v = valueBytes(w.get("v").get("n").asInt(), w.get("v").get("s").asLong());
+                    byte[] v = value(w.get("v").get("n").asInt(), w.get("v").get("s").asLong());
                     long x = w.has("x") ? w.get("x").asLong() : 0;
                     model.tree(t).put(k, new Cell(v, x));
                     if (x != 0) {
@@ -344,7 +362,7 @@ class OplogCheckTest {
                     if (snaps.containsKey(id)) {
                         throw new IllegalArgumentException("invalid log");
                     }
-                    Snapshot s = e.pin();
+                    Snapshot s = e.pin(committedSeq);
                     // A snapshot sees the published superblock's visible_seq: some earlier step's tip.
                     Map.Entry<Long, Long> inside = batchFirst.ceilingEntry(s.seq());
                     if (inside != null && inside.getValue() <= s.seq() && s.seq() < inside.getKey()) {
@@ -365,12 +383,14 @@ class OplogCheckTest {
                     e.unpin(s);
                 }
                     break;
-                case "commit": case "checkpoint": e.commitNow(true); break;
-                case "compact": {
-                    e.compact();
-                    e.collectIfNeeded(); // Rust's compact runs GC while over debt
+                // trace/README: commit forces step D only for sync/full; checkpoint is flush + full.
+                case "commit": {
+                    String d = j.get("d").asText();
+                    e.commitNow(d.equals("sync") || d.equals("full"));
                 }
                     break;
+                case "checkpoint": e.commitNow(true); break;
+                case "compact": e.compact(); break;
                 case "shrink": e.shrink(); break;
                 case "ttl_advance": clock += j.get("ms").asLong(); break;
                 // M2.2's maintenance ops: no model effect; skipped where they do
@@ -378,6 +398,7 @@ class OplogCheckTest {
                 case "gc":
                     if (snaps.isEmpty()) { // collect() refuses under a live snapshot
                         e.collect();
+                        committedSeq = e.visibleSeq();
                     }
                     break;
                 case "encrypt":
@@ -387,6 +408,7 @@ class OplogCheckTest {
                             // until nothing plaintext remains
                         }
                         encrypted = true;
+                        committedSeq = e.visibleSeq(); // conversion commits
                     }
                     break;
                 case "decrypt":
@@ -396,17 +418,20 @@ class OplogCheckTest {
                             // until nothing encrypted remains
                         }
                         encrypted = false;
+                        committedSeq = e.visibleSeq();
                     }
                     break;
                 case "rotate":
                     if (encrypted && snaps.isEmpty()) {
                         e = Engine.rotateMasterKey(e, null, KEY.clone());
+                        committedSeq = e.visibleSeq();
                     }
                     break;
                 case "backup": {
                     Path dest = path.resolveSibling(path.getFileName() + ".bak");
                     Files.deleteIfExists(dest);
-                    org.dizitart.cryptand.ops.Backup.full(e, dest, encrypted
+                    // The file's cipher, not the log's: a decrypt waits for pinned segments (14 §8.3).
+                    org.dizitart.cryptand.ops.Backup.full(e, dest, e.superblock().cipher != 0
                             ? org.dizitart.cryptand.ops.Backup.Mode.CIPHERTEXT_COPY
                             : org.dizitart.cryptand.ops.Backup.Mode.PLAINTEXT, false);
                 }
@@ -422,6 +447,7 @@ class OplogCheckTest {
                         throw new IllegalArgumentException("invalid log");
                     }
                     e.commitNow(true);
+                    layout(e, -1); // the wait counter does not survive the reopen
                     e.close();
                     e = Engine.open(path, options());
                     history.clear();
@@ -433,11 +459,19 @@ class OplogCheckTest {
                     break;
                 default: throw new Diverged("unknown op " + j.get("op"));
             }
-            if (maintain) {
-                e.maintain();
+            // oplog README: a snapshot sees only what a commit-like op committed.
+            switch (j.get("op").asText()) {
+                case "commit": case "checkpoint": case "compact": case "shrink": case "reopen":
+                    committedSeq = e.visibleSeq();
+                    break;
+                default:
+                    break;
             }
-            // Nothing below the published visible_seq can be snapshotted again.
-            Long floor = history.floorKey(Snapshot.of(e.superblock()).seq());
+            if (maintain) {
+                // CFF 2.0: the loop runs inside commits (10 §6.2); nothing to add between ops.
+            }
+            // Nothing below the last committed seq can be snapshotted again.
+            Long floor = history.floorKey(committedSeq);
             if (floor != null) {
                 history.headMap(floor).clear();
                 batchFirst.headMap(floor).clear();
@@ -452,17 +486,26 @@ class OplogCheckTest {
 
     /** The manifest in tree-6 order, then the value-log segments not yet retired, by id. */
     static String layout(Engine e, int line) {
+        if (e.spaceWaits() > 0) { // 10 §6.1: a conformance vector MUST NOT reach the hard space bound
+            throw new AssertionError("line " + line + ": a writer waited at the hard space bound");
+        }
         StringBuilder s = new StringBuilder("@" + line + " lsm");
         for (SegmentMeta m : e.manifest().all()) {
             s.append(' ').append(m.segmentId).append(':').append(m.level).append('.').append(m.group).append(':')
                     .append(hex(m.minKey)).append('-').append(hex(m.maxKey)).append(':').append(m.entryCount);
+            if (layoutPositions) {
+                s.append(':').append(m.pages); // d713b83: page counts only
+            }
         }
         s.append(" vlog");
-        List<VlogStats> v = new ArrayList<>(e.vlog().allStats());
+        List<VlogStats> v = new ArrayList<>(e.vlog().currentStats());
         v.sort(java.util.Comparator.comparingLong(x -> x.segmentId));
         for (VlogStats x : v) {
             if (x.lastGcSeq == 0) {
                 s.append(' ').append(x.segmentId).append(':').append(x.bytes).append(':').append(x.liveBytes);
+                if (layoutPositions) {
+                    s.append(':').append(x.pages);
+                }
             }
         }
         return s.toString();
@@ -474,6 +517,8 @@ class OplogCheckTest {
 
     static String replay(List<String> lines, Path dir, boolean maintain) throws Exception {
         JsonNode h = JSON.readTree(lines.get(0));
+        half = h.path("half").asInt(0) == 1;
+        layoutPositions = h.path("layout").asInt(0) == 1;
         if (h.path("oplog").asInt() != 1) {
             throw new Diverged("line 1: not an oplog v1");
         }
@@ -534,7 +579,7 @@ class OplogCheckTest {
     static long modelApply(Model m, long clock, JsonNode j) {
         switch (j.get("op").asText()) {
             case "put": m.tree(j.get("t").asInt()).put(unhex(j.get("k").asText()),
-                    new Cell(valueBytes(j.get("v").get("n").asInt(), j.get("v").get("s").asLong()),
+                    new Cell(value(j.get("v").get("n").asInt(), j.get("v").get("s").asLong()),
                             j.has("x") ? j.get("x").asLong() : 0)); break;
             case "del": m.tree(j.get("t").asInt()).remove(unhex(j.get("k").asText())); break;
             case "range_del": m.tree(j.get("t").asInt())
@@ -562,6 +607,8 @@ class OplogCheckTest {
      */
     static String hop(List<String> lines, Path db, int from, int to) throws Exception {
         JsonNode h = JSON.readTree(lines.get(0));
+        half = h.path("half").asInt(0) == 1;
+        layoutPositions = h.path("layout").asInt(0) == 1;
         Profile profile;
         switch (h.path("profile").asText("desktop")) {
             case "mobile": profile = Profile.MOBILE; break;
@@ -599,6 +646,8 @@ class OplogCheckTest {
 
     static Run torturedRun(List<String> lines, Path db) throws Exception {
         JsonNode h = JSON.readTree(lines.get(0));
+        half = h.path("half").asInt(0) == 1;
+        layoutPositions = h.path("layout").asInt(0) == 1;
         Profile profile;
         switch (h.path("profile").asText("desktop")) {
             case "mobile": profile = Profile.MOBILE; break;
@@ -671,7 +720,7 @@ class OplogCheckTest {
         }
         try {
             for (var f : org.dizitart.cryptand.ops.Verify.run(r.e).findings()) {
-                if (f.kind() != org.dizitart.cryptand.ops.Verify.Kind.POLICY) {
+                if (f.kind() != org.dizitart.cryptand.ops.Verify.Kind.POLICY && f.kind() != org.dizitart.cryptand.ops.Verify.Kind.WARNING) {
                     throw new Diverged("verify: " + f.kind() + " " + f.message());
                 }
             }

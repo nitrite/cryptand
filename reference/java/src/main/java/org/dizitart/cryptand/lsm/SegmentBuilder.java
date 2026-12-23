@@ -46,6 +46,27 @@ public final class SegmentBuilder {
     private final List<byte[]> treePages = new ArrayList<>();
     private final List<BtreePage.Leaf> batch = new ArrayList<>();
     private final List<BtreePage.Internal> leafSeparators = new ArrayList<>();
+    /** The real least / greatest internal key under each entry of {@link #leafSeparators}. */
+    private final List<byte[]> leafMins = new ArrayList<>();
+    private final List<byte[]> leafMaxes = new ArrayList<>();
+    private byte[] prevLeafMax;
+
+    /**
+     * 04 §2.3: the shortest prefix of {@code next} greater than {@code prev};
+     * empty for a level's first child (no left neighbour).
+     */
+    static byte[] shortestSeparator(byte[] prev, byte[] next) {
+        if (prev == null || next.length == 0) {
+            return new byte[0];
+        }
+        int n = Math.min(prev.length, next.length);
+        for (int i = 0; i < n; i++) {
+            if (prev[i] != next[i]) {
+                return Arrays.copyOf(next, i + 1);
+            }
+        }
+        return prev.length >= next.length ? next : Arrays.copyOf(next, prev.length + 1);
+    }
     /**
      * {@code Cfh64} of each distinct user key, for the filter — not the keys
      * themselves. See {@link BlockedBloom#buildFromHashes}.
@@ -236,7 +257,14 @@ public final class SegmentBuilder {
         }
         long index = 1 + treePages.size();
         treePages.add(payload);
-        leafSeparators.add(new BtreePage.Internal(batch.get(0).key(), index, batch.size()));
+        byte[] min = batch.get(0).key();
+        byte[] max = batch.get(batch.size() - 1).key();
+        // 04 §2.3 (CFF 2.0): the shortest separator against the previous
+        // leaf's greatest key; the first leaf's is empty.
+        leafSeparators.add(new BtreePage.Internal(shortestSeparator(prevLeafMax, min), index, batch.size()));
+        leafMins.add(min);
+        leafMaxes.add(max);
+        prevLeafMax = max;
         batch.clear();
         batchPrefix = 0;
         batchBytes = 0;
@@ -264,9 +292,15 @@ public final class SegmentBuilder {
 
         // Internal pages, from the separators, as the level below completes.
         List<BtreePage.Internal> level = leafSeparators;
+        List<byte[]> mins = leafMins;
+        List<byte[]> maxes = leafMaxes;
         while (level.size() > 1) {
             List<BtreePage.Internal> next = new ArrayList<>();
+            List<byte[]> nextMins = new ArrayList<>();
+            List<byte[]> nextMaxes = new ArrayList<>();
             List<BtreePage.Internal> group = new ArrayList<>();
+            int groupFirst = 0;
+            int idx = 0;
             // The fit test is arithmetic, not a trial encode. This asked
             // `encodeInternals(group, ...)` whether the group still fitted
             // after **every** cell added to it, and that call re-encodes every
@@ -296,7 +330,8 @@ public final class SegmentBuilder {
                 }
                 int cost = BtreePage.internalCellBytes(c, newPrefix);
                 if (!group.isEmpty() && BtreePage.HEADER + newPrefix + bytes + cost > payloadSize) {
-                    next.add(emitInternal(group));
+                    emitInternalPage(group, mins.get(groupFirst), maxes.get(idx - 1), next, nextMins, nextMaxes);
+                    groupFirst = idx;
                     group = new ArrayList<>();
                     prefix = groupPrefixLen(group, c.separator());
                     bytes = 0;
@@ -304,11 +339,14 @@ public final class SegmentBuilder {
                 }
                 group.add(c);
                 bytes += cost;
+                idx++;
             }
             if (!group.isEmpty()) {
-                next.add(emitInternal(group));
+                emitInternalPage(group, mins.get(groupFirst), maxes.get(idx - 1), next, nextMins, nextMaxes);
             }
             level = next;
+            mins = nextMins;
+            maxes = nextMaxes;
         }
         meta.rootPage = level.get(0).childPage();
         meta.entryCount = entryCount;
@@ -355,7 +393,7 @@ public final class SegmentBuilder {
         head.pageType = PageHeader.Type.SEGMENT_HEADER;
         head.flags = PageHeader.Flags.EXTENT_HEAD;
         head.extentPages = pages;
-        long commit = pager.commitId(); // one for the whole extent (F-128)
+        long commit = pager.writeCommitId(); // one for the whole extent (F-128)
         byte[] headPage = pager.buildExtentPage(start, head, meta.encodeHeadPayload(), commit);
         meta.nonce = head.nonce; // F-128: what the manifest entry records
         System.arraycopy(headPage, 0, chunk, 0, headPage.length);
@@ -430,6 +468,16 @@ public final class SegmentBuilder {
         int max = Math.min(first.length, newKey.length);
         int i = java.util.Arrays.mismatch(first, 0, max, newKey, 0, max);
         return Math.min(i < 0 ? max : i, 0xFFFF);
+    }
+
+    /** Emits one internal page; its parent cell's separator is shortest against the previous page's max. */
+    private void emitInternalPage(List<BtreePage.Internal> cells, byte[] min, byte[] max,
+                                  List<BtreePage.Internal> next, List<byte[]> nextMins, List<byte[]> nextMaxes) {
+        BtreePage.Internal page = emitInternal(cells);
+        byte[] prev = nextMaxes.isEmpty() ? null : nextMaxes.get(nextMaxes.size() - 1);
+        next.add(new BtreePage.Internal(shortestSeparator(prev, min), page.childPage(), page.childSubtreeEntries()));
+        nextMins.add(min);
+        nextMaxes.add(max);
     }
 
     private BtreePage.Internal emitInternal(List<BtreePage.Internal> cells) {

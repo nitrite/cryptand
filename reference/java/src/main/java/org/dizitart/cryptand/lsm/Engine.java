@@ -372,6 +372,8 @@ public final class Engine implements AutoCloseable {
         }
         this.nextSeq = new AtomicLong(sb.nextSeq);
         this.visibleSeq = sb.visibleSeq;
+        this.diskVisible = sb.visibleSeq;
+        this.lastWritten = sb.copy();
         // A reopened database has already published everything up to
         // `visible_seq`. Starting the contiguous-prefix tracker at zero would
         // make the first commit of the new session publish `visible_seq = 0`
@@ -436,13 +438,20 @@ public final class Engine implements AutoCloseable {
         // absent here, and this pager read through to the file on every page.
         pager.pageCacheBytes(options.profile.pageCacheBytes());
         Engine e = new Engine(file, pager, sb, options);
+        e.sSlot = slotIndexOf(sb.commitId);
+        e.sCommit = sb.commitId;
         if (options.encrypt) {
             e.enableEncryption();
         }
         e.loadTrees();
         e.attachWriter();
         e.startCommitter();
-        e.commitNow();
+        e.forceSynced = true; // 01 §1: a new file's first superblock MUST be synced
+        try {
+            e.commitNow();
+        } finally {
+            e.forceSynced = false;
+        }
         if (e.cipher != null) {
             // §4.1 rule 1: on open, before allocating anything, publish a
             // superblock whose next_nonce is persisted + 2^20. The create path
@@ -472,6 +481,7 @@ public final class Engine implements AutoCloseable {
             }
             sb.keyslots = Keyslot.encodeAll(slots);
             sb.cipher = Superblock.Cipher.XCHACHA20_POLY1305;
+            sb.valueCodec = Superblock.Codec.NONE;
             sb.featuresRequired |= Feature.bit(Feature.CIPHER);
             sb.nextNonce = 0;
             installCipher(FileCipher.of(master, sb.databaseUuid, 0));
@@ -515,14 +525,35 @@ public final class Engine implements AutoCloseable {
 
     private static Engine openLocked(PageFile file, Options options) {
         byte[][] image = new byte[1][];
-        Superblock sb = chooseSuperblock(file, image);
+        Slots slots = new Slots();
+        Superblock sb = chooseSuperblock(file, image, slots);
         // 13 §8: a reader pins its superblock before it reads a page of it.
         ReaderAttach mp = options.readOnly ? attachReader(file, image, sb) : null;
         if (mp != null) {
-            sb = mp.sb;
+            sb = mp.sb; // 01 §2.2: a reader joining a live writer skips the check
+        } else if (sb.durabilityAchieved < Superblock.Durability.SYNC) {
+            // 01 §2.1 step 3 / §2.2: an unsynced U is checked against S, else S is used.
+            Superblock s = slots.other;
+            boolean sOk = s != null && s.durabilityAchieved >= Superblock.Durability.SYNC;
+            Engine e = null;
+            try {
+                e = openPinned(file, options, image, sb, null, slots, s);
+            } catch (RuntimeException x) {
+                if (!sOk) {
+                    throw x instanceof CorruptionException ? x
+                            : new CorruptionException("the unsynced superblock fails 01 §2.2 and no synced one remains: " + x);
+                }
+            }
+            if (e != null) {
+                return e;
+            }
+            slots.chosenSlot = 1 - slots.chosenSlot;
+            slots.other = sb;
+            image[0] = slots.otherImage;
+            return openPinned(file, options, image, s, null, slots, null);
         }
         try {
-            return openPinned(file, options, image, sb, mp);
+            return openPinned(file, options, image, sb, mp, slots, null);
         } catch (RuntimeException x) {
             if (mp != null) {
                 mp.close();
@@ -531,8 +562,21 @@ public final class Engine implements AutoCloseable {
         }
     }
 
+    /** Both slots as §2.1 read them. */
+    private static final class Slots {
+        int chosenSlot; // 0 = A, 1 = B
+        Superblock other; // the other slot, when valid
+        byte[] otherImage;
+        long maxCommit; // greatest commit_id of either valid slot
+        long maxNonce; // greatest next_nonce of either valid slot (14 §4.1)
+    }
+
+    private static int slotIndexOf(long commitId) {
+        return (commitId & 1L) == 1L ? 0 : 1; // the 1.x parity, the first slot a new file uses
+    }
+
     private static Engine openPinned(PageFile file, Options options, byte[][] image, Superblock sb,
-                                     ReaderAttach mp) {
+                                     ReaderAttach mp, Slots slots, Superblock checkAgainst) {
         FileCipher cipher = null;
         if (sb.cipher != Superblock.Cipher.NONE) {
             if (sb.cipher != Superblock.Cipher.XCHACHA20_POLY1305) {
@@ -625,6 +669,26 @@ public final class Engine implements AutoCloseable {
                 e.installCipher(cipher);
             }
             e.loadTrees();
+            if (checkAgainst != null) {
+                e.checkUnsynced(checkAgainst);
+            }
+            // S: the chosen superblock if synced; after an accepted U, the other slot.
+            e.sSlot = checkAgainst == null ? slots.chosenSlot : 1 - slots.chosenSlot;
+            e.sCommit = checkAgainst == null ? sb.commitId : checkAgainst.commitId;
+            e.slotPageCounts[slots.chosenSlot] = sb.pageCount;
+            if (slots.other != null) {
+                e.slotPageCounts[1 - slots.chosenSlot] = slots.other.pageCount;
+            }
+            if (!options.readOnly) {
+                // 01 §2.2's session publish, in every mode, before anything else is
+                // written: synced, commit_id = greatest of either slot + 2^32, and on
+                // an encrypted file next_nonce = greatest of either slot + 2^20
+                // (14 §4.1 rule 1) in the same write.
+                if (e.cipher != null) {
+                    e.cipher.attachForSessionPublish(e::publishNonceFloor, slots.maxNonce);
+                }
+                e.publishJump(slots.maxCommit + (1L << 32));
+            }
             if (!options.readOnly) {
                 e.attachWriter();
                 // 10 §4: a value-log segment a previous session left open is sealed
@@ -634,9 +698,6 @@ public final class Engine implements AutoCloseable {
                 // implemented wrong.
                 e.vlog.sealOrphans();
                 e.startCommitter();
-                if (e.cipher != null) {
-                    e.cipher.attach(e::publishNonceFloor);
-                }
                 try {
                     e.commitNow();
                 } catch (java.io.UncheckedIOException full) {
@@ -660,26 +721,49 @@ public final class Engine implements AutoCloseable {
     private void publishNonceFloor(long floor) {
         structure.lock();
         try {
-            long durableNonce = sb.nextNonce;
+            // F-268: a raise can come while a commit has already put new roots
+            // into `sb`. It republishes the last published superblock, never
+            // that half-built one, under the next id with the raised nonce.
+            // Outside a publish, sb is whole (encrypt() sets its cipher fields
+            // and then raises): use it as it stands.
+            Superblock r = (building ? lastWritten : sb).copy();
+            r.nextNonce = floor;
+            r.commitId = sb.commitId + 1;
+            // 01 §1: never the slot holding S; 14 §4.1: a raise is synced in every mode.
+            r.durabilityAchieved = Math.max(file.achieved(), Superblock.Durability.SYNC);
+            int slot = 1 - sSlot;
+            file.forceSync();
+            file.write(slot == 0 ? 0 : sb.pageSize(), sealSuperblock(r));
+            file.forceSync();
+            slotPageCounts[slot] = r.pageCount;
+            sSlot = slot;
+            sCommit = r.commitId;
+            bytesAtS = pager.bytesWritten();
+            lastWritten = r;
             sb.nextNonce = floor;
-            sb.commitId += 1;
-            try {
-                long offset = Superblock.slotOffsetFor(sb.commitId, sb.pageSize());
-                file.write(offset, sealSuperblock());
-                pager.sync();
-            } catch (RuntimeException x) {
-                sb.commitId -= 1; // F-095, as in publishSuperblock
-                sb.nextNonce = durableNonce;
-                throw x;
-            }
+            sb.commitId = r.commitId;
             pager.setCommitId(sb.commitId);
+            // Pages the pending commit wrote before the raise carry an id at or
+            // below it, so 01 §2.2 would reject that commit unsynced; its frees
+            // stay blocked meanwhile, since r still names those extents.
+            requireSyncedCommit();
         } finally {
             structure.unlock();
         }
     }
 
+    /** The last superblock written to a slot: what a nonce raise republishes. */
+    private Superblock lastWritten;
+
+    /** A publish has started putting new roots into sb and not yet written it. */
+    private boolean building;
+
     /** The superblock image, MAC'd when the file is encrypted and plain when it is not. */
     private byte[] sealSuperblock() {
+        return sealSuperblock(sb);
+    }
+
+    private byte[] sealSuperblock(Superblock sb) {
         if (cipher == null) {
             return sb.encode();
         }
@@ -693,6 +777,10 @@ public final class Engine implements AutoCloseable {
 
     /** §2.1's steps 1–3: read both slots, discard the invalid, take the greater {@code commit_id}. */
     private static Superblock chooseSuperblock(PageFile file, byte[][] chosenImage) {
+        return chooseSuperblock(file, chosenImage, new Slots());
+    }
+
+    private static Superblock chooseSuperblock(PageFile file, byte[][] chosenImage, Slots slots) {
         byte[] a = new byte[Superblock.BYTES];
         file.readFully(0, a, 0, Superblock.BYTES);
         Superblock sbA = null;
@@ -736,14 +824,25 @@ public final class Engine implements AutoCloseable {
         }
         if (sbA == null) {
             chosenImage[0] = b;
+            slots.chosenSlot = 1;
+            slots.maxCommit = sbB.commitId;
+            slots.maxNonce = sbB.nextNonce;
             return sbB;
         }
         if (sbB == null) {
             chosenImage[0] = a;
+            slots.chosenSlot = 0;
+            slots.maxCommit = sbA.commitId;
+            slots.maxNonce = sbA.nextNonce;
             return sbA;
         }
         boolean takeA = Long.compareUnsigned(sbA.commitId, sbB.commitId) >= 0;
         chosenImage[0] = takeA ? a : b;
+        slots.chosenSlot = takeA ? 0 : 1;
+        slots.other = takeA ? sbB : sbA;
+        slots.otherImage = takeA ? b : a;
+        slots.maxCommit = takeA ? sbA.commitId : sbB.commitId;
+        slots.maxNonce = Long.compareUnsigned(sbA.nextNonce, sbB.nextNonce) >= 0 ? sbA.nextNonce : sbB.nextNonce;
         return takeA ? sbA : sbB;
     }
 
@@ -769,6 +868,8 @@ public final class Engine implements AutoCloseable {
         changefeedTree = PageTree.load(pager, TreeId.CHANGE_FEED, sb.changefeedRoot, n[6]);
         manifest = new Manifest(manifestTree);
         vlog = new Vlog(pager, vlogStatsTree, sb.vlogSegmentBytes, sb.nextVlogSegmentId);
+        vlog.nextSeq = nextSeq::get;
+        vlog.valueCodec = sb.cipher != 0 ? Superblock.Codec.NONE : sb.valueCodec;
         vlog.setCipher(cipher);
 
         List<Pager.FreeExtent> extents = new ArrayList<>();
@@ -860,6 +961,7 @@ public final class Engine implements AutoCloseable {
         final long expiryMs;
         final boolean hasExpiry;
         int kind;
+        int rawLen;
 
         Staged(int treeId, byte[] cke, byte[] value, int op, long expiryMs, boolean hasExpiry,
                 int kind) {
@@ -952,8 +1054,99 @@ public final class Engine implements AutoCloseable {
         return Cfh64.hash(cke, 0, cke.length) ^ (treeId * 0xC2B2AE3D27D4EB4FL);
     }
 
+    // ==================================================================
+    // 04 §6.7 — counters at write time
+    // ==================================================================
+
+    /**
+     * The write {@code e} is about to apply: the key's current entry leaves
+     * the counters and the new one joins {@code live_key_bytes}. Its value-log
+     * record, if any, joined its segment's counters at append.
+     */
+    private void account(Staged e, long seq) {
+        batchLogical.addAndGet(e.op == BtreePage.Op.RANGE_DELETE ? e.cke.length + e.value.length
+                : e.op == BtreePage.Op.DELETE ? e.cke.length : e.cke.length + e.rawLen);
+        if (e.op == BtreePage.Op.RANGE_DELETE) {
+            try (Cursor c = scan(e.treeId, e.cke, e.value, false, Long.MAX_VALUE, Long.MIN_VALUE + 1)) { // expired rows count too (Dart winnerAt expiry:false)
+                while (c.next()) {
+                    Row r = c.row();
+                    if (BtreePage.memcmp(r.key(), e.value) >= 0) {
+                        break; // the interval is [start, end)
+                    }
+                    dropLive(r.key().length, r.cell(), seq);
+                }
+            }
+            return;
+        }
+        BtreePage.Leaf old = resolve(e.treeId, e.cke, Long.MAX_VALUE, false, true);
+        if (old != null && Ikey.opOf(old.key()) == BtreePage.Op.PUT) {
+            dropLive(e.cke.length, old, seq);
+        }
+        if (e.op == BtreePage.Op.PUT) {
+            keyDelta(seq, e.cke.length + (e.kind == BtreePage.Kind.INLINE ? e.value.length : 0));
+        }
+    }
+
+    /** One live entry leaves {@code live_key_bytes} and, for a VLOG one, its segment. */
+    private void dropLive(int ckeLen, BtreePage.Leaf old) {
+        dropLive(ckeLen, old, 0); // compaction: durable in its own publish
+    }
+
+    /** Key-byte changes of writes still only in the memtable: {seq, delta}. */
+    private final List<long[]> keyDeltas = new ArrayList<>();
+
+    private void keyDelta(long seq, long d) {
+        synchronized (keyDeltas) { // writers (single writer) and the committer (structure)
+            if (seq > vlog.flushedSeq()) {
+                keyDeltas.add(new long[]{seq, d});
+            } else {
+                sb.liveKeyBytes += d;
+            }
+        }
+    }
+
+    /** Writes at or below {@code through} are in segments: their counts may be published. */
+    private void markFlushed(long through) {
+        synchronized (keyDeltas) {
+            vlog.markFlushed(through);
+            keyDeltas.removeIf(k -> {
+                if (k[0] > through) {
+                    return false;
+                }
+                sb.liveKeyBytes += k[1];
+                return true;
+            });
+        }
+    }
+
+    private void dropLive(int ckeLen, BtreePage.Leaf old, long seq) {
+        keyDelta(seq, -(ckeLen + (old.kind() == BtreePage.Kind.INLINE ? old.value().length : 0)));
+        if (old.kind() == BtreePage.Kind.VLOG) {
+            VlogPointer p = VlogPointer.decode(old.value());
+            if (!vlog.hasStats(p.segmentId()) && !vlog.isOpen(p.segmentId())) {
+                return; // segment already freed (Dart's markDead: s == null)
+            }
+            // ponytail: reads (and decompresses) the old record for its raw
+            // length; 04 §6.7 allows reading just the leading uvar raw_len.
+            VlogSegment.Record r = vlog.read(p);
+            vlog.countDead(p, r.key().length + r.value().length, 1, seq);
+        }
+    }
+
+    /** 04 §6.7 {@code L}: Σ live_raw over tree 7 + live_key_bytes. */
+    public long liveLogicalBytes() {
+        long k;
+        synchronized (keyDeltas) {
+            k = sb.liveKeyBytes;
+            for (long[] d : keyDeltas) {
+                k += d[1];
+            }
+        }
+        return vlog.liveRawCurrent() + k;
+    }
+
     /** Step 3 of {@link #commitBatch}: every value to its final location. */
-    private void resolveValues(List<Staged> staged) {
+    private void resolveValues(List<Staged> staged, long base) {
         // Step 3: values. Every record is written to its final location before
         // any sequence number is taken, so a batch that dies here leaves debris
         // that nothing points at - never a dangling pointer.
@@ -962,23 +1155,28 @@ public final class Engine implements AutoCloseable {
         // list of fresh `Object[]`s, which for the common single-document batch
         // meant a list, a backing array and a six-element array to carry six
         // fields that were already sitting in the entry it was copying from.
+        long seq = base - 1;
         for (Staged e : staged) {
+            seq++;
             if (e.op == BtreePage.Op.RANGE_DELETE || e.op == BtreePage.Op.DELETE
                     || e.kind == BtreePage.Kind.EMPTY) {
                 continue;
             }
             byte[] value = e.value;
+            e.rawLen = value.length;
             bytesLogical.add(e.cke.length + value.length);
             liveBytes.add(e.cke.length + value.length);
             // F-103: no BLOB is written at put time, as in Rust. A blob extent
             // allocated here is counted in page_count with nothing durable
             // naming it until the flush, so a crash leaked it. Large values go
             // to the value log; existing blobs are still read and compacted.
-            if ((sb.vlogMin > 0 && value.length >= sb.vlogMin)
+            if ((sb.vlogMin > 0 && value.length > sb.vlogMin) // 04 §6.5: longer than inline_max
                     || (sb.blobThreshold > 0 && value.length >= sb.blobThreshold)) {
                 e.kind = BtreePage.Kind.VLOG;
-                e.value = vlog.append(e.treeId, e.cke, value, VlogSegment.HEAT_FIRST).encode();
-                bytesValue.add(VlogSegment.recordSize(e.cke, value));
+                VlogPointer p = vlog.append(new VlogSegment.Record(e.treeId, seq, e.cke, value),
+                        VlogSegment.HEAT_FIRST);
+                e.value = p.encode();
+                bytesValue.add(p.len());
             } else {
                 e.kind = BtreePage.Kind.INLINE;
             }
@@ -997,6 +1195,7 @@ public final class Engine implements AutoCloseable {
             return visibleSeq;
         }
         applyBackpressure();
+        waitForSpace();
         long end = publishBatch(staged);
         if (options.durability > Superblock.Durability.OS) {
             awaitVisible(end);
@@ -1009,11 +1208,25 @@ public final class Engine implements AutoCloseable {
         // F-093: held from the first value-log append to the memtable publish.
         // A collection walks under the exclusive side, so it never sees a
         // record whose entry is not in the memtable yet and calls it dead.
+        // 10 §2 (CFF 2.0): sequence before values, so each record carries its seq.
+        // 04 §6.7: the single writer is taken before the seq, so batches
+        // sequence, append and count in one order, and a GC move (whose seq
+        // is taken under it too) can never shadow a newer write.
+        if (SINGLE_WRITER) {
+            singleWriter.lock();
+        }
+        final long base = nextSeq.getAndAdd(staged.size());
         writeGate.readLock().lock();
         try {
-            resolveValues(staged);
+            resolveValues(staged, base);
         } catch (RuntimeException x) {
             writeGate.readLock().unlock();
+            // The seqs are taken; leave them as an empty completed range, or
+            // visible_seq would stop at the gap forever.
+            completeRange(base, base + staged.size() - 1);
+            if (SINGLE_WRITER) {
+                singleWriter.unlock();
+            }
             throw x;
         }
         Runnable hook = afterValuesHook;
@@ -1024,20 +1237,14 @@ public final class Engine implements AutoCloseable {
         // Single writer: steps 4-6 under one lock, so batches publish and
         // complete in seq order. Step 3 (value-log appends) and step 7 stay
         // concurrent: appends reserve disjoint ranges, fsyncs still group.
-        if (SINGLE_WRITER) {
-            singleWriter.lock();
-        }
-        long base;
         long end;
         boolean filled = false;
         boolean acknowledgeHere = options.durability <= Superblock.Durability.OS;
         try {
-            // Step 4: one fetch_add on next_seq.
-            base = nextSeq.getAndAdd(staged.size());
-
             // Step 5: publish into the memtable shards.
             long seq = base;
             for (Staged e : staged) {
+                account(e, seq);
                 byte[] ik = Ikey.of(e.treeId, e.cke, seq, e.op);
                 BtreePage.Leaf cell;
                 if (e.op == BtreePage.Op.RANGE_DELETE) {
@@ -1049,7 +1256,13 @@ public final class Engine implements AutoCloseable {
                             e.expiryMs, e.hasExpiry, e.value, 0);
                 }
                 int sh = shardIndex(e.treeId, e.cke);
-                if (shards[sh].put(ik, cell) == null) {
+                BtreePage.Leaf replaced = shards[sh].put(ik, cell);
+                Runnable mid = midPublishHook;
+                if (mid != null && seq == base) {
+                    mid.run(); // tests: one entry of the batch is in the memtable
+                }
+                memtableBytes.addAndGet(recordBytes(cell) - (replaced == null ? 0 : recordBytes(replaced)));
+                if (replaced == null) {
                     // The shard this write landed in is the only one whose
                     // occupancy this batch changed, so it is the only one worth
                     // testing. `flushDue()` scans every shard, and doing that per
@@ -1292,13 +1505,9 @@ public final class Engine implements AutoCloseable {
     }
 
     /** Whether any memtable shard has reached {@code memtable_entries} — §2's step D. */
+    /** 10 §6: the memtable's hard bound (2 × budget); the committer then commits unasked. */
     private boolean flushDue() {
-        for (java.util.concurrent.atomic.AtomicInteger c : shardEntries) {
-            if (c.get() >= options.memtableEntries) {
-                return true;
-            }
-        }
-        return false;
+        return memtableBytes.get() > 2 * memtableBudget();
     }
 
     private void signalVisible() {
@@ -1359,9 +1568,30 @@ public final class Engine implements AutoCloseable {
     public void commitNow(boolean forceFlush) {
         structure.lock();
         try {
+            commit0(forceFlush);
+            // 10 §6.1: the batches' logical bytes buy credit after step G; then the loop.
+            credit += (long) Math.max(0, sb.localityDebtPct) * batchLogical.getAndSet(0);
+            maintain2();
+            freeDeferred();
+            pruneRetired2();
+            finishConversionIfDue();
+        } finally {
+            structure.unlock();
+        }
+    }
+
+    /** Steps A–G of §2: an ordinary commit, without credit or maintenance. Requires {@link #structure}. */
+    private void commit0(boolean forceFlush) {
+        structure.lock();
+        try {
             // A: collect - every batch whose records are fully written, which
             // is the contiguous prefix and not simply `next_seq - 1`.
             long target = Math.max(visibleSeq, completedThrough());
+            if (!forceFlush && options.durability >= Superblock.Durability.SYNC) {
+                // sync/full acknowledge only through a forced step D (10 §2): a
+                // maintenance publish must not ack a batch still in the memtable.
+                target = visibleSeq;
+            }
 
             // B, C: a durability barrier over every byte appended since the
             // last commit. This precedes the segment write and the superblock,
@@ -1376,14 +1606,24 @@ public final class Engine implements AutoCloseable {
 
             // D: flush memtable shards into L0 segments and edit the manifest.
             boolean flushed = flushShards(target, forceFlush);
+            boolean empty = true;
+            for (ConcurrentSkipListMap<byte[], BtreePage.Leaf> sh : shards) {
+                empty &= sh.isEmpty();
+            }
+            if (empty) {
+                markFlushed(target); // nothing left only in memory
+            }
 
             // E.
             if (flushed) {
                 pager.sync();
             }
 
+            tailInCommit(); // 01 §6: carried by this commit's superblock
             // F, G.
             publishSuperblock(target);
+            truncateIfBothSlotsAgree();
+            publishSpaceState();
         } finally {
             structure.unlock();
         }
@@ -1431,11 +1671,21 @@ public final class Engine implements AutoCloseable {
     }
 
     private void publishSuperblock0(long visible, boolean allowRegression) {
+        building = true;
+        try {
+            publishSuperblock1(visible, allowRegression);
+        } finally {
+            building = false;
+        }
+    }
+
+    private void publishSuperblock1(long visible, boolean allowRegression) {
         long published = allowRegression ? visible : Math.max(visibleSeq, visible);
         for (Runnable hook : commitHooks) {
             hook.run();
         }
         vlog.publishStats();
+        sb.liveValueBytes = vlog.liveRawTotal(); // 01: Σ live_raw over tree 7
         Runnable afterStats = afterStatsHook;
         if (afterStats != null) {
             afterStats.run();
@@ -1481,9 +1731,23 @@ public final class Engine implements AutoCloseable {
         OptionalLong pinned = claims == null ? OptionalLong.empty() : claims.pinned;
         long durableCommit = sb.commitId;
         long durableMinRetained = sb.minRetainedCommit;
+        // 01 §1 / 10 §7: synced when the mode is, when forced (a new file, a
+        // clean close, both-slot publishes, the jump), or once sync_window bytes
+        // were written since S.
+        long wanted = syncWanted.get();
+        boolean synced = file.achieved() >= Superblock.Durability.SYNC || forceSynced || jumpTo != 0
+                || wanted > syncCovered
+                || pager.bytesWritten() - bytesAtS >= Integer.toUnsignedLong(sb.vlogSegmentBytes);
+        int slot = 1 - sSlot;
         try {
-            sb.commitId += 1;
-            sb.visibleSeq = published;
+            sb.commitId = jumpTo != 0 ? jumpTo : sb.commitId + 1;
+            sb.durabilityAchieved = synced ? Superblock.Durability.SYNC : file.achieved();
+            // 10 §1: on disk, the last flush its roots reach; never above in-process.
+            // ponytail: a partial step D keeps the previous value (a lower bound).
+            if (allowRegression) {
+                diskVisible = published;
+            }
+            sb.visibleSeq = Math.min(diskVisible, published);
             sb.nextSeq = nextSeq.get();
             sb.nextVlogSegmentId = vlog.nextSegmentId();
             sb.pageCount = pager.pageCount();
@@ -1493,17 +1757,21 @@ public final class Engine implements AutoCloseable {
             // that watermark has to keep moving or retention is unbounded -
             // compaction could never satisfy §5's condition 2 and the key index
             // would grow without bound while the value side looked healthy.
-            sb.minRetainedSeq = oldestLiveSnapshot(published);
+            sb.minRetainedSeq = Math.min(oldestLiveSnapshot(published), sb.visibleSeq);
             // 13 §8 rule 2: other processes' live slots pin like our snapshots.
             sb.minRetainedCommit = pinned.isPresent()
                     ? Math.min(minRetainedCommit(), Math.max(0, pinned.getAsLong() - 1))
                     : minRetainedCommit();
             lastLocalityDebt = vlog.localityDebt();
             pager.setCommitId(sb.commitId);
-            pager.setMinRetainedCommit(sb.minRetainedCommit);
+            // 01 §6: nothing S references is reused until a later synced superblock.
+            pager.setMinRetainedCommit(synced ? sb.minRetainedCommit
+                    : Math.min(sb.minRetainedCommit, sCommit - 1));
+            pager.diagMrc = sb.minRetainedCommit;
+            pager.diagS = synced ? sb.commitId : sCommit;
 
             sb.nextNonce = cipher == null ? 0 : cipher.nextNonceWatermark();
-            long offset = Superblock.slotOffsetFor(sb.commitId, sb.pageSize());
+            long offset = slot == 0 ? 0 : sb.pageSize();
             // F-080: 01 §2 lets the file be longer than `page_count`, never
             // shorter. A free tail that was allocated and never written left it
             // short once tree 1 stopped being written last at the end, and the
@@ -1515,14 +1783,26 @@ public final class Engine implements AutoCloseable {
             // F-071: a barrier over the tree pages written just above, before the
             // superblock that names them. Without it a power cut before the sync
             // below could land the superblock and not its pages.
-            pager.sync();
-            file.write(offset, sealSuperblock());
-            pager.sync();
+            if (synced) {
+                file.forceSync();
+                file.write(offset, sealSuperblock());
+                file.forceSync();
+                sSlot = slot;
+                sCommit = sb.commitId;
+                bytesAtS = pager.bytesWritten();
+                syncCovered = Math.max(syncCovered, wanted);
+            } else {
+                pager.sync();
+                file.write(offset, sealSuperblock());
+                pager.sync();
+            }
+            slotPageCounts[slot] = sb.pageCount;
+            this.lastWritten = sb.copy();
         } catch (RuntimeException x) {
             sb.commitId = durableCommit;
             sb.minRetainedCommit = durableMinRetained;
             pager.setCommitId(durableCommit);
-            pager.setMinRetainedCommit(durableMinRetained);
+            pager.setMinRetainedCommit(synced ? durableMinRetained : Math.min(durableMinRetained, sCommit - 1));
             throw x;
         } finally {
             if (claims != null) {
@@ -1530,6 +1810,7 @@ public final class Engine implements AutoCloseable {
             }
         }
         pager.publishFrees();
+        pendingCarry = false;
         // F-178: `published` was read at the start; under `os` the writer may
         // have moved the watermark past it since. Storing it put that back.
         if (allowRegression) {
@@ -1775,19 +2056,38 @@ public final class Engine implements AutoCloseable {
 
     /** Pins a snapshot against version collapsing and page reuse. It MUST be released. */
     public Snapshot pin() {
-        Snapshot s = Snapshot.of(sb);
-        liveSnapshots.add(new long[]{s.seq(), s.commitId()});
+        return pin(visibleSeq);
+    }
+
+    /**
+     * Op-log runners: a snapshot at an earlier {@code seq <= visibleSeq}, where
+     * the log's last {@code commit} left it (oplog README: a snapshot sees only
+     * committed writes, and every put here is already acked).
+     */
+    public Snapshot pin(long seq) {
+        // 10 §1: an in-process snapshot sees the in-process visible_seq.
+        Snapshot s = new Snapshot(Math.min(seq, visibleSeq), sb.commitId, sb.catalogRoot, sb.freelistRoot, sb.attributesRoot,
+                sb.manifestRoot, sb.vlogStatsRoot, sb.checkpointRoot, sb.changefeedRoot, sb.rootNonces);
+        long[] e = {s.seq(), s.commitId(), options.clock.getAsLong()};
+        synchronized (pinEntries) {
+            pinEntries.put(s, e);
+        }
+        liveSnapshots.add(e);
         return s;
     }
 
     public void unpin(Snapshot s) {
-        for (long[] e : liveSnapshots) {
-            if (e[0] == s.seq() && e[1] == s.commitId()) {
-                liveSnapshots.remove(e);
-                return;
-            }
+        long[] e;
+        synchronized (pinEntries) {
+            e = pinEntries.remove(s);
+        }
+        if (e != null) {
+            liveSnapshots.remove(e); // F-262: the exact entry (long[] equals is identity), never one alike
         }
     }
+
+    /** F-262: each pin's own retention entry. */
+    private final java.util.IdentityHashMap<Snapshot, long[]> pinEntries = new java.util.IdentityHashMap<>();
 
     /**
      * Commits a tree whose root lives in its catalog descriptor, creating,
@@ -1887,6 +2187,18 @@ public final class Engine implements AutoCloseable {
     }
 
     private boolean flushShards(long target, boolean force) {
+        boolean r = flushShards0(target, force);
+        boolean empty = true;
+        for (ConcurrentSkipListMap<byte[], BtreePage.Leaf> sh : shards) {
+            empty &= sh.isEmpty();
+        }
+        if (empty) {
+            diskVisible = Math.max(diskVisible, target); // 10 §1: every record <= target is in a root
+        }
+        return r;
+    }
+
+    private boolean flushShards0(long target, boolean force) {
         // **One L0 segment per flush, not one per shard.** The shards partition
         // the key space by hash, so their contents are disjoint and each is
         // already in internal-key order: merging them costs a bounded heap and
@@ -1907,8 +2219,8 @@ public final class Engine implements AutoCloseable {
             if (shard.isEmpty()) {
                 continue;
             }
-            if (!force && shardEntries[si].get() < options.memtableEntries) {
-                continue;
+            if (!force && !memtableOver()) {
+                continue; // 10 §2.1.1: step D only over the total budget, or forced
             }
             // Taken in the shard's own order, into a plain list. Copying them
             // into a sorted map first re-sorted keys that a skip list already
@@ -1947,6 +2259,7 @@ public final class Engine implements AutoCloseable {
         }
         built.add(b.finish());
         for (SegmentMeta m : built) {
+            bytesFlush.addAndGet((long) m.pages * sb.pageSize());
             bytesKeyIndex.addAndGet((long) m.pages * sb.pageSize());
             bytesDevice.addAndGet((long) m.pages * sb.pageSize());
             manifest.add(m);
@@ -1976,8 +2289,10 @@ public final class Engine implements AutoCloseable {
             int si = taken.get(i)[0];
             int removed = 0;
             for (byte[] k : keys.get(i)) {
-                if (shards[si].remove(k) != null) {
+                BtreePage.Leaf gone = shards[si].remove(k);
+                if (gone != null) {
                     removed++;
+                    memtableBytes.addAndGet(-recordBytes(gone));
                 }
             }
             shardEntries[si].addAndGet(-removed);
@@ -1985,6 +2300,7 @@ public final class Engine implements AutoCloseable {
         }
         pendingRangeDeletes.removeIf(rd -> rd.seq() <= target);
         flushes.incrementAndGet();
+        markFlushed(target); // every entry at or below target is in this segment
         return true;
     }
 
@@ -2421,6 +2737,7 @@ public final class Engine implements AutoCloseable {
         private Row current;
         private boolean closed;
         private final long pinnedCommit;
+        private final long[] snapEntry;
 
         Cursor(int treeId, byte[] lowCke, byte[] highCke, boolean reverse, long snapshotSeq, long nowMs) {
             checkReader();
@@ -2434,7 +2751,8 @@ public final class Engine implements AutoCloseable {
             if (liveSnapshots.isEmpty()) {
                 oldestSnapshotOpenedAtMs = nowMs;
             }
-            liveSnapshots.add(new long[]{snapshotSeq, pinnedCommit});
+            snapEntry = new long[]{snapshotSeq, pinnedCommit, nowMs};
+            liveSnapshots.add(snapEntry);
             readPins.acquire(pinnedCommit);
 
             byte[] from = Ikey.seekFloor(lowUk);
@@ -2581,12 +2899,7 @@ public final class Engine implements AutoCloseable {
             if (!closed) {
                 closed = true;
                 readPins.release();
-                for (long[] e : liveSnapshots) {
-                    if (e[0] == snapshotSeq && e[1] == pinnedCommit) {
-                        liveSnapshots.remove(e);
-                        break;
-                    }
-                }
+                liveSnapshots.remove(snapEntry); // F-262: its own entry, not a pin's with the same seq
             }
         }
     }
@@ -2662,6 +2975,9 @@ public final class Engine implements AutoCloseable {
     // ==================================================================
 
     private void compactorLoop() {
+        if (CFF2_MAINT) {
+            return; // 10 §6.2: maintenance runs in the committer, after step G
+        }
         while (!closing) {
             try {
                 Runnable hook = compactorHook;
@@ -2696,8 +3012,15 @@ public final class Engine implements AutoCloseable {
         }
     }
 
-    /** One round of compaction and value-log maintenance. Safe to call from a test. */
+    private static final boolean CFF2_MAINT = true;
+
+    /** 10 §6.2: a commit, which runs the maintenance loop. Safe to call from a test. */
     public void maintain() {
+        commitNow(false);
+    }
+
+    /** CFF 1.x's round (dormant until N4). */
+    void maintain1x() {
         while (compactOnce()) {
             if (closing) {
                 return;
@@ -2995,8 +3318,10 @@ public final class Engine implements AutoCloseable {
                         drop = true;
                     }
                 }
+                boolean expiredNewest = false;
                 if (!drop && bottommost && cell.hasExpiry() && cell.expiryMs() <= nowMs && seq <= floor) {
                     drop = true;
+                    expiredNewest = newUserKey && op == BtreePage.Op.PUT;
                 }
                 if (!drop && bottommost && seq <= floor && op == BtreePage.Op.DELETE) {
                     // A tombstone may be dropped only when its own seq is at or
@@ -3020,11 +3345,10 @@ public final class Engine implements AutoCloseable {
                 }
                 if (drop) {
                     liveBytes.add(-(Ikey.ckeOf(ik).length + cell.value().length));
-                    // F-240: §6.7, as Rust's `release_if_vlog`: a dropped record
-                    // is dead now, so liveness needs no whole-log recount.
-                    if (cell.kind() == BtreePage.Kind.VLOG) {
-                        VlogPointer dead = VlogPointer.decode(cell.value());
-                        vlog.recordDead(dead.segmentId(), dead.len(), 1);
+                    // 04 §6.7: compaction never moves the counters, except for
+                    // an expired entry that no write superseded.
+                    if (expiredNewest) {
+                        dropLive(Ikey.ckeOf(ik).length, cell);
                     }
                     if (cell.kind() == BtreePage.Kind.BLOB) {
                         deadBlobs.add(Blob.decode(cell.value()));
@@ -3068,7 +3392,7 @@ public final class Engine implements AutoCloseable {
                     VlogSegment src = vlog.exists(p.segmentId()) ? vlog.segment(p.segmentId()) : null;
                     if (src != null && src.tier == VlogSegment.TIER_HOT) {
                         VlogSegment.Record rec = vlog.read(p);
-                        VlogPointer moved = vlog.appendCold(rec.treeId(), rec.key(), rec.value());
+                        VlogPointer moved = vlog.appendCold(rec);
                         bytesValue.add(p.len());
                         bytesDevice.addAndGet(p.len());
                         out = new BtreePage.Leaf(ik, BtreePage.Kind.VLOG, cell.expiryMs(),
@@ -3238,7 +3562,9 @@ public final class Engine implements AutoCloseable {
     public void collectIfNeeded() {
         structure.lock();
         try {
-            collectIfNeeded0();
+            if (spaceTrigger()) {
+                collect2();
+            }
         } finally {
             structure.unlock();
         }
@@ -3282,6 +3608,9 @@ public final class Engine implements AutoCloseable {
 
     /** One whole pass: finishes any pass in progress, then runs one if due. */
     public void clusterIfNeeded() {
+        if (CFF2_MAINT) {
+            return; // CFF 2.0 has no clustering (§6.9 is gone); its 1.x moves bypass 04 §6.7's counters
+        }
         clusterStep(Long.MAX_VALUE);
     }
 
@@ -3406,6 +3735,9 @@ public final class Engine implements AutoCloseable {
      * implementation's side of the line, and this is that.
      */
     private void refreshLivenessIfDue() {
+        if (true) {
+            return; // 04 §6.7 (CFF 2.0): counters are exact at write time; no recount
+        }
         // F-240: compaction now decrements live_bytes as it drops records, so
         // only compact() (F-212) asks for an exact recount. Gated on growth, a
         // whole-log walk under writeGate every quarter segment was O(n^2) and
@@ -3515,6 +3847,8 @@ public final class Engine implements AutoCloseable {
     static volatile long rewriteDelayNanos;
     /** Test seam (F-093): runs between a batch's value-log appends and its memtable publish. */
     static volatile Runnable afterValuesHook;
+    /** Tests: runs once a batch's first entry is in the memtable and the rest are not. */
+    public volatile Runnable midPublishHook;
     /** Test seam (F-102): runs between a batch's memtable publish and its completion. */
     static volatile Runnable afterEntriesHook;
     /** Test seam (F-101): runs between tree 7's publish and the superblock. */
@@ -3768,13 +4102,6 @@ public final class Engine implements AutoCloseable {
                         .thenComparing(s -> s.record().key(), BtreePage::memcmp));
                 vlog.sealCold();
             }
-            if (j.cluster) {
-                long need = 0;
-                for (Survivor sv : survivors) {
-                    need += VlogSegment.encryptedRecordSize(sv.record().key(), sv.record().value()); // the larger framing
-                }
-                vlog.sizeNextCold(need); // F-094
-            }
             if (budget != Long.MAX_VALUE) {
                 return false;
             }
@@ -3794,8 +4121,8 @@ public final class Engine implements AutoCloseable {
             VlogSegment.Record rec = s.record();
             BtreePage.Leaf old = s.entry();
             VlogPointer moved = promote || j.runs.get(0).tier == VlogSegment.TIER_COLD
-                    ? vlog.appendCold(rec.treeId(), rec.key(), rec.value())
-                    : vlog.append(rec.treeId(), rec.key(), rec.value(), j.runs.get(0).heat);
+                    ? vlog.appendCold(rec)
+                    : vlog.append(rec, j.runs.get(0).heat);
             bytesGc.addAndGet(moved.len());
             bytesDevice.addAndGet(moved.len());
             spent += moved.len();
@@ -3872,6 +4199,7 @@ public final class Engine implements AutoCloseable {
         for (VlogStats stats : pendingVlogRemoval) {
             pager.freeExtent(stats.startPage, stats.pages);
             vlog.retire(stats, sb.commitId);
+            requireSyncedCommit(); // 04 §6.8 (fbca8e5): the superblock carrying the free is synced
         }
         pendingVlogRemoval.clear();
         // F-037: a snapshot, cursor or get pinned before this commit may still
@@ -3898,8 +4226,8 @@ public final class Engine implements AutoCloseable {
      * a throughput problem into a hang, and that is the failure users report.
      */
     private void applyBackpressure() {
-        if (compactor == null) {
-            return; // nothing would relieve the debt; the caller compacts explicitly
+        if (compactor == null && !CFF2_MAINT) {
+            return; // 1.x: nothing would relieve the debt; the caller compacts explicitly
         }
         double worst = 0;
         String cause = "";
@@ -3924,17 +4252,26 @@ public final class Engine implements AutoCloseable {
         // memtable, up to `memtable_entries * shards` node traversals, to
         // decide whether to stall for zero milliseconds. It was the write
         // path's largest single cost.
-        int resident = (int) Math.min(Integer.MAX_VALUE, residentEntries.get());
-        int budget = options.memtableEntries * shards.length;
-        x = overshoot(resident, budget, budget * 2);
+        // 10 §6.1: memtable bytes against the total budget.
+        int budget = (int) Math.min(Integer.MAX_VALUE / 2, memtableBudget() / 1024);
+        x = overshoot((int) Math.min(Integer.MAX_VALUE, memtableBytes.get() / 1024), budget, budget * 2);
         if (x > worst) {
             worst = x;
             cause = "memtable_bytes";
         }
+        // 10 §6 file-space row: from the collection trigger's level to space_bound.
+        long[] sp = spaceState; // soft and hard as of the last commit; used is live
+        long used = pagerUsed();
+        if (used > sp[1] && sp[2] > sp[1]) {
+            x = Math.min(1.0, (double) (used - sp[1]) / (sp[2] - sp[1]));
+            if (x > worst) {
+                worst = x;
+                cause = "space";
+            }
+        }
         // Locality debt cannot be paid while a snapshot is live (F-027), so
         // stalling the writer for it would only slow it down.
-        x = !liveSnapshots.isEmpty() ? 0 : overshoot((int) Math.round(lastLocalityDebt * 100), Math.max(1, sb.localityDebtPct),
-                Math.max(2, sb.localityDebtPct * 2));
+        x = 0; // CFF 2.0: no locality debt (maint_pace took its byte)
         if (x > worst) {
             worst = x;
             cause = "locality_debt";
@@ -3956,6 +4293,103 @@ public final class Engine implements AutoCloseable {
     }
 
     private static final long MAX_DELAY_MS = 100;
+
+    /** 04 §6.7: {used, soft (the collection trigger's level), space_bound}, in bytes. */
+    private long[] spaceRow() {
+        long used = pagerUsed();
+        long floor = 4L * sb.vlogSegmentBytes + 4L * sb.segmentTargetBytes;
+        long base = Math.max(liveLogicalBytes(), floor);
+        long pct = Math.max(0, sb.vlogSpaceTargetPct);
+        return new long[]{used, Math.max(0, pct - 10) * (base / 100), pct * (base / 100) + 3L * sb.vlogSegmentBytes};
+    }
+
+    /** {@code 13-operations.md} §6: {@code space_used}. */
+    public long spaceUsed() {
+        structure.lock();
+        try {
+            return spaceRow()[0];
+        } finally {
+            structure.unlock();
+        }
+    }
+
+    /** {@code 13-operations.md} §6: {@code space_bound}. */
+    public long spaceBound() {
+        structure.lock();
+        try {
+            return spaceRow()[2];
+        } finally {
+            structure.unlock();
+        }
+    }
+
+    /** 04 §11 invariant 11: over space_bound while an eligible victim exists. Caller holds structure. */
+    public boolean overSpaceBound() {
+        long[] sp = spaceRow();
+        return sp[0] > sp[2] && (pickVictim(false) != null || !deferredFree.isEmpty());
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong spaceWaits = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Times a writer waited at the hard space bound (04 §6.7); a trace vector MUST NOT reach it. */
+    public long spaceWaits() {
+        return spaceWaits.get();
+    }
+
+    /**
+     * 04 §6.7, 10 §6: at x = 1 a writer waits for collection rather than commit,
+     * unless no eligible victim exists. Each round is a commit: its loop takes
+     * collection steps and it carries pending publishes, so their frees become
+     * allocatable (10 §5 MUST 3). A round that frees nothing (a snapshot pins
+     * the freed extents) ends the wait: the bound yields rather than hang.
+     */
+    private void waitForSpace() {
+        if (!CFF2_MAINT || pagerUsed() <= spaceState[2]) {
+            return; // fast path: the pager's own lock only; the bound moves only at commits
+        }
+        boolean waited = false;
+        long last = Long.MAX_VALUE;
+        while (true) {
+            structure.lock();
+            try {
+                publishSpaceState();
+            } finally {
+                structure.unlock();
+            }
+            long[] sp = spaceState;
+            if (sp[3] == 0 || sp[0] >= last) {
+                return; // under the bound, no eligible victim, or a snapshot pins the frees: it yields
+            }
+            if (!waited) {
+                waited = true;
+                spaceWaits.incrementAndGet();
+            }
+            last = sp[0];
+            // A finished victim waiting on the flush that covers its killers frees at a forced step D.
+            commitNow(!deferredFree.isEmpty());
+        }
+    }
+
+    private long pagerUsed() {
+        long free = 0;
+        for (Pager.FreeExtent f : pager.freeList()) {
+            free += f.pages();
+        }
+        return (pager.pageCount() - free) * sb.pageSize();
+    }
+
+    /**
+     * {used, soft, space_bound, over-with-an-eligible-victim}, recomputed under
+     * {@code structure} at each superblock, so writers read it without the lock.
+     */
+    private volatile long[] spaceState = {0, 0, 0, 0};
+
+    private void publishSpaceState() {
+        long[] sp = spaceRow();
+        // 16841d6: a victim already being collected (running, or done and awaiting its flush) counts.
+        spaceState = new long[]{sp[0], sp[1], sp[2],
+                sp[0] > sp[2] && (pickVictim(false) != null || !deferredFree.isEmpty()) ? 1 : 0};
+    }
 
     private static double overshoot(int current, int soft, int hard) {
         if (current <= soft || hard <= soft) {
@@ -3991,6 +4425,24 @@ public final class Engine implements AutoCloseable {
 
     public Vlog vlog() {
         return vlog;
+    }
+
+    /** Diagnostics: pages a rebuild of each internal tree writes now (a dirty tree is rebuilt whole each commit). */
+    public synchronized java.util.Map<String, Integer> diagTreePages() {
+        java.util.Map<String, Integer> m = new java.util.LinkedHashMap<>();
+        structure.lock();
+        try {
+            m.put("catalog", catalogTree.pagesNeeded());
+            m.put("free", freeTree.pagesNeeded());
+            m.put("attributes", attributesTree.pagesNeeded());
+            m.put("manifest", manifestTree.pagesNeeded());
+            m.put("vlog_stats", vlogStatsTree.pagesNeeded());
+            m.put("checkpoint", checkpointTree.pagesNeeded());
+            m.put("changefeed", changefeedTree.pagesNeeded());
+        } finally {
+            structure.unlock();
+        }
+        return m;
     }
 
     public PageTree catalogTree() {
@@ -4043,6 +4495,19 @@ public final class Engine implements AutoCloseable {
 
     public long bytesWrittenKeyIndex() {
         return bytesKeyIndex.get();
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong bytesFlush = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong bytesCompaction = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Segment pages written by step-D flushes. */
+    public long bytesWrittenFlush() {
+        return bytesFlush.get();
+    }
+
+    /** Segment pages written by compaction jobs (10 §6.2). */
+    public long bytesWrittenCompaction() {
+        return bytesCompaction.get();
     }
 
     public long bytesWrittenGc() {
@@ -4230,6 +4695,11 @@ public final class Engine implements AutoCloseable {
     }
 
     /** Stops the committer and compactor; nothing but the caller writes after. */
+    /** Tests: stop the committer and compactor, so nothing publishes until {@link #abandon}. */
+    public void stopCommitterForTest() {
+        stopBackground();
+    }
+
     private void stopBackground() {
         closing = true;
         signalVisible();
@@ -4307,7 +4777,7 @@ public final class Engine implements AutoCloseable {
                     options.clock.getAsLong(), sb.catalogRoot, sb.freelistRoot, sb.attributesRoot,
                     sb.manifestRoot, sb.vlogStatsRoot, sb.changefeedRoot, expiresUtcMs, sb.rootNonces);
             checkpointTree.put(Checkpoint.key(name), Cve.encode(c.toValue()));
-            liveSnapshots.add(new long[]{c.seq(), c.commitId()});
+            liveSnapshots.add(new long[]{c.seq(), c.commitId(), options.clock.getAsLong()});
             publishSuperblock(visibleSeq);
             return c;
         } finally {
@@ -4427,7 +4897,18 @@ public final class Engine implements AutoCloseable {
      * 5 369-page file that the other two write in 3 366. The page cache held
      * the intermediate copies too.
      */
+    /** 10 §6.2 {@code compact()}: seal, one job into the last level, then {@code collect()}. */
     public void compact() {
+        structure.lock();
+        try {
+            compact2();
+        } finally {
+            structure.unlock();
+        }
+    }
+
+    /** CFF 1.x's compaction (dormant until N4; conversion still uses its pieces). */
+    void compact1x() {
         structure.lock();
         try {
             // F-099: flush first, as Rust's does. Otherwise the published
@@ -4487,7 +4968,7 @@ public final class Engine implements AutoCloseable {
     public void collect() {
         structure.lock();
         try {
-            collect0();
+            collect2();
         } finally {
             structure.unlock();
         }
@@ -4526,16 +5007,20 @@ public final class Engine implements AutoCloseable {
     public long shrink() {
         structure.lock();
         try {
+            // 01 §6 (CFF 2.0) step 1: finish the running jobs, then seal.
+            drainRunning();
+            vlog.sealAll();
             long before = pager.pageCount();
-            // What was freed since the last commit is reusable from the next.
-            publishSuperblock(visibleSeq);
+            // Step 2: one ordinary sync commit (step D, credit, maintain()), then
+            // finish whatever jobs it left running.
+            forceSynced = true;
+            commitNow(true);
+            drainRunning();
+            // Step 3: moves and the cut, each a synced maintenance publish: no
+            // step D, no credit, no maintain().
             pager.setLowFirst(true);
             try {
-                // The trees go first as well as last: one page of the manifest
-                // left between a hole and the extent above it hides the hole.
                 relocateTrees();
-                // A pinned commit keeps a hopped extent's old place from being
-                // reused, and the file would end one extent longer.
                 boolean hop = liveSnapshots.isEmpty();
                 for (int pass = 0; pass < 2; pass++) {
                     pager.coalesceReclaimable();
@@ -4544,12 +5029,16 @@ public final class Engine implements AutoCloseable {
                     hop = false;
                 }
                 relocateTrees();
+                // Tree 1 may still stand above free pages; a cut moves it down.
+                for (int i = 0; i < 4 && cutTail(); i++) {
+                    relocateTrees();
+                }
             } finally {
                 pager.setLowFirst(false);
             }
-            cutTail();
             return before - pager.pageCount();
         } finally {
+            forceSynced = false;
             structure.unlock();
         }
     }
@@ -4673,7 +5162,7 @@ public final class Engine implements AutoCloseable {
             return 0;
         }
         long head = 0;
-        long commit = pager.commitId(); // one for the whole extent (F-128)
+        long commit = pager.writeCommitId(); // one for the whole extent (F-128)
         for (int i = 0; i < pages; i++) {
             byte[] raw = pager.readRaw(from + i);
             PageHeader h = PageHeader.verify(raw, from + i);
@@ -4693,7 +5182,118 @@ public final class Engine implements AutoCloseable {
      * 1 at that page while the live superblock still names the old tree 1, so
      * the cut is skipped when the two could overlap.
      */
-    private void cutTail() {
+    private boolean cutTail() {
+        if (!lowerTail()) {
+            return false;
+        }
+        // Both slots must name the lower page_count before the file shrinks: a
+        // torn newest slot falls back to the other, which must not expect more.
+        publishSynced(visibleSeq); // 01 §6: only after synced superblocks, in both slots
+        publishSynced(visibleSeq);
+        pager.truncateFile();
+        truncPending = false;
+        return true;
+    }
+
+    /** 01 §6 in the commit path: lower page_count; the file shrinks two superblocks later. */
+    private void tailInCommit() {
+        long v = pager.freeVersion(), pc = pager.pageCount();
+        if (v == tailCheckedVersion && pc == tailCheckedCount) {
+            return; // nothing freed or reclaimable since the last look: no scan
+        }
+        tailCheckedVersion = v;
+        tailCheckedCount = pc;
+        if (pager.freeEndsAt(pc) && lowerTail()) {
+            truncPending = true;
+        }
+    }
+
+    private long tailCheckedVersion = -1, tailCheckedCount = -1;
+    private boolean truncPending;
+    /** page_count of the last two superblocks written, one per slot. */
+    private final long[] slotPageCounts = {Long.MAX_VALUE, Long.MAX_VALUE};
+
+    /** 01 §1: the slot holding S, the last synced superblock, and S's commit_id. */
+    private int sSlot;
+    private long sCommit;
+
+    /** Tools: the commit id of S, the last synced superblock. */
+    public long sCommitId() {
+        return sCommit;
+    }
+    /** {@link Pager#bytesWritten()} when S was published: 10 §7's sync window. */
+    private long bytesAtS;
+    /** Set around a publish that MUST be synced whatever the mode. */
+    private volatile boolean forceSynced;
+    /** 10 §1: the superblock's visible_seq, the last step-D flush carried. */
+    private long diskVisible;
+    /**
+     * Requests for a synced publish (01 §6 an extent written across S, 09 §6
+     * vector region bytes): a publish is synced while {@code syncWanted} is
+     * ahead of what a synced publish already covered. Raised after the write.
+     */
+    private final java.util.concurrent.atomic.AtomicLong syncWanted = new java.util.concurrent.atomic.AtomicLong();
+    private long syncCovered;
+
+    /** The next superblock is synced whatever the mode, without forcing step D (09 §6). */
+    public void requireSyncedCommit() {
+        syncWanted.incrementAndGet();
+    }
+    /** Non-zero for 01 §2.2's commit_id jump. */
+    private long jumpTo;
+
+    /** A publish that is synced whatever the mode (01 §1, §6). */
+    private void publishSynced(long visible) {
+        boolean was = forceSynced;
+        forceSynced = true;
+        try {
+            publishSuperblock(visible);
+        } finally {
+            forceSynced = was;
+        }
+    }
+
+    /** 01 §2.2's synced commit_id jump: no batch, no step D, no credit, no maintain(). */
+    private void publishJump(long target) {
+        structure.lock();
+        try {
+            jumpTo = target;
+            pager.setCommitId(target - 1); // what it writes is stamped with its own id
+            publishSuperblock(visibleSeq);
+        } finally {
+            jumpTo = 0;
+            structure.unlock();
+        }
+    }
+
+    /** 01 §2.2: throws unless this engine's (unsynced) superblock checks clean against {@code s}. */
+    private void checkUnsynced(Superblock s) {
+        List<long[]> free = new ArrayList<>();
+        PageTree t = PageTree.load(pager, TreeId.FREE_SPACE, s.freelistRoot, s.rootNonces[1]);
+        for (Map.Entry<byte[], byte[]> en : t.map().entrySet()) {
+            Value.Array k = (Value.Array) Cke.decode(en.getKey());
+            long start = SegmentMeta.longOf(k.items().get(1));
+            free.add(new long[] {start, SegmentMeta.longOf(Cve.decodeDoc(en.getValue()).field("pages"))});
+        }
+        if (!org.dizitart.cryptand.ops.Verify.unsyncedClean(this, s.commitId, s.pageCount, free)) {
+            throw new CorruptionException("the unsynced superblock " + Long.toUnsignedString(sb.commitId)
+                    + " fails 01 §2.2 against " + Long.toUnsignedString(s.commitId));
+        }
+    }
+
+    private void truncateIfBothSlotsAgree() {
+        if (!truncPending) {
+            return;
+        }
+        long keep = Math.max(Math.max(slotPageCounts[0], slotPageCounts[1]), pager.pageCount());
+        if (keep == pager.pageCount()) {
+            pager.truncateFile();
+            truncPending = false;
+        }
+    }
+
+    /** Lowers page_count past the reclaimable tail; no superblock, no truncation. */
+    private boolean lowerTail() {
         List<Long> tree1 = freeTree.pages();
         // Keyed by end page, so the walk costs O(extents), not O(pages) (F-167).
         Map<Long, Long> startByEnd = new HashMap<>();
@@ -4701,7 +5301,7 @@ public final class Engine implements AutoCloseable {
             startByEnd.put(p + 1, p);
         }
         for (Pager.FreeExtent e : pager.freeList()) {
-            if (e.commitId() <= sb.minRetainedCommit) {
+            if (e.commitId() <= pager.minRetainedCommit()) { // the effective floor, 01 §6's S rule in it
                 startByEnd.put(e.startPage() + e.pages(), e.startPage());
             }
         }
@@ -4709,19 +5309,18 @@ public final class Engine implements AutoCloseable {
         for (Long start; end > 2 && (start = startByEnd.get(end)) != null; ) {
             end = Math.max(start, 2);
         }
+        // Tree-1 pages are live until the next publish rewrites them, and that
+        // rewrite frees them: a cut below one would free a page past page_count.
+        // The cut stays above every one, so tree 1's rewrite lands past them too.
+        for (long p : tree1) {
+            end = Math.max(end, p + 1);
+        }
         long room = tree1.size() + 8L;
         if (end + room >= pager.pageCount()) {
-            return;
-        }
-        for (long p : tree1) {
-            if (p >= end && p < end + room) {
-                return;
-            }
+            return false;
         }
         pager.cutAt(end);
-        publishSuperblock(visibleSeq);
-        // Only now: until that superblock, the old one named pages past it.
-        pager.truncateFile();
+        return true;
     }
 
     /** §5: add a keyslot. One superblock write; the master key is unchanged. */
@@ -4759,7 +5358,7 @@ public final class Engine implements AutoCloseable {
                 java.util.Arrays.fill(master, (byte) 0);
             }
             sb.keyslots = Keyslot.encodeAll(slots);
-            publishSuperblock(visibleSeq);
+            publishSynced(visibleSeq); // a keyslot change must not come back after a power cut
         } finally {
             structure.unlock();
         }
@@ -4786,7 +5385,7 @@ public final class Engine implements AutoCloseable {
             }
             slots[slotIndex] = new Keyslot();
             sb.keyslots = Keyslot.encodeAll(slots);
-            publishSuperblock(visibleSeq);
+            publishSynced(visibleSeq); // a keyslot change must not come back after a power cut
         } finally {
             structure.unlock();
         }
@@ -4804,8 +5403,8 @@ public final class Engine implements AutoCloseable {
         try {
             sb.keyslots = new byte[Keyslot.COUNT * Keyslot.BYTES];
             // Both slots, since either may hold an intact keyslot copy.
-            publishSuperblock(visibleSeq);
-            publishSuperblock(visibleSeq);
+            publishSynced(visibleSeq);
+            publishSynced(visibleSeq);
         } finally {
             structure.unlock();
         }
@@ -4863,18 +5462,36 @@ public final class Engine implements AutoCloseable {
         }
         structure.lock();
         try {
+            if (convertFinish && pager.crypto() != null && !pager.seals()) {
+                // 14 §8.3: a decrypt still waiting for pinned encrypted segments
+                // has its keys; encrypting again converts back under them.
+                convertFinish = false;
+                convPhase = 0;
+                pager.setWriteClear(false);
+                refreshStrict();
+                vlog.switchMode(cipher, false);
+                commitNow(true);
+                return;
+            }
             if (sb.cipher != Superblock.Cipher.NONE) {
                 throw new InvalidArgumentException("the file is already encrypted");
             }
+            // A quiet state, the open segments sealed so none mixes framings;
+            // sync commits, each running the loop (as Dart's).
+            convertFinish = false;
+            commitNow(true);
+            drainRunning(); // 14 §8.3 (49665d3): finish the running jobs, then seal
+            vlog.sealAll();
+            commitNow(true);
             options.password = password;
             options.rawKey = rawKey;
             sb.featuresOptional |= Feature.bit(Feature.CONVERTING);
             enableEncryption();
-            // enableEncryption installed the cipher on the pager; the value
-            // log switches with its open segments sealed, so none mixes framings.
             vlog.switchMode(cipher, false);
             cipher.attach(this::publishNonceFloor);
-            publishSuperblock(visibleSeq);
+            convPhase = 0; // 14 §8.3 starts at (a)
+            convertFinish = false;
+            commitNow(true);
         } finally {
             structure.unlock();
         }
@@ -4895,11 +5512,17 @@ public final class Engine implements AutoCloseable {
         requireEncrypted();
         structure.lock();
         try {
+            convertFinish = false;
+            commitNow(true);
+            drainRunning(); // 14 §8.3 (49665d3): finish the running jobs, then seal
+            vlog.sealAll();
             pager.setWriteClear(true);
             sb.featuresOptional |= Feature.bit(Feature.CONVERTING);
             refreshStrict();
             vlog.switchMode(cipher, true);
-            publishSuperblock(visibleSeq);
+            convPhase = 0; // 14 §8.3 starts at (a)
+            convertFinish = false;
+            commitNow(true);
         } finally {
             structure.unlock();
         }
@@ -4917,14 +5540,24 @@ public final class Engine implements AutoCloseable {
         requireEncrypted();
         structure.lock();
         try {
-            // F-098: the census reads segments only; a blob still held by the
-            // memtable would be missed and the cipher dropped with it sealed.
-            long visible = Math.max(visibleSeq, completedThrough());
-            if (flushShards(visible)) {
-                makeVisible(visible);
+            // 14 §8.3 (CFF 2.0): (a)-(d) the value log, then (e) every segment
+            // to the last level, then the census; again while anything old remains.
+            if (convPhase == 0) {
+                convertValueLog();
+                convPhase = 1;
+                return true;
+            }
+            if (convPhase == 1) {
+                convertSegments();
+                convPhase = 2;
+                return true;
             }
             Census c = census();
-            if (!c.plainSegments.isEmpty() || c.plainBlobs > 0) {
+            if (!c.plainSegments.isEmpty() || c.plainTreePages > 0 || !c.plainVlog.isEmpty()) {
+                convPhase = 0; // written in the old mode since: go round again
+                return true;
+            }
+            if (c.plainBlobs > 0) {
                 int last = lastLevel();
                 compactLevels(0, last - 1, true);
             } else if (!c.plainRegions.isEmpty() || !c.plainIndexTrees.isEmpty()) {
@@ -4961,38 +5594,21 @@ public final class Engine implements AutoCloseable {
                 // into one. Without this §6.9's bound waited on the compactor.
                 clusterIfNeeded();
             } else if (pager.crypto() != null && !pager.seals()) {
-                // Nothing encrypted remains: one superblock drops the cipher
-                // and the keyslots together, so no file ever says cipher = 0
-                // while carrying keyslots (14 §6.1). Twice, so neither slot
-                // keeps them; with cipher = 0 sb_mac is written as zero (§6.2).
-                sb.keyslots = new byte[Keyslot.COUNT * Keyslot.BYTES];
-                sb.cipher = Superblock.Cipher.NONE;
-                sb.featuresRequired &= ~Feature.bit(Feature.CIPHER);
-                sb.featuresOptional &= ~(Feature.bit(Feature.CIPHER) | Feature.bit(Feature.CONVERTING));
-                sb.sbMac = new byte[32];
-                FileCipher was = cipher;
-                cipher = null;
-                pager.setCrypto(null);
-                pager.setWriteClear(false);
-                refreshStrict();
-                vlog.switchMode(null, false);
-                options.password = null;
-                options.rawKey = null;
-                publishSuperblock(visibleSeq);
-                publishSuperblock(visibleSeq);
-                if (liveSnapshots.isEmpty()) {
-                    was.close();
-                } else {
-                    vlog.readOnlyCiphers.add(was); // a snapshot may read a retired encrypted segment
+                // 14 §8.3: the keys stay until no pinned retired segment is encrypted.
+                if (pinnedRetiredIn(true)) {
+                    convertFinish = true;
+                    return false;
                 }
+                finishDecrypt();
                 return false;
             } else {
-                // F-127: nothing plaintext remains; the MAC'd superblock now
-                // says so, and from here a plaintext object is tampering.
                 if (Feature.isSet(sb.featuresOptional, Feature.CONVERTING)) {
-                    sb.featuresOptional &= ~Feature.bit(Feature.CONVERTING);
-                    refreshStrict();
-                    publishSuperblock(visibleSeq);
+                    // 14 §8.3: CONVERTING waits for pinned plaintext segments.
+                    if (pinnedRetiredIn(false)) {
+                        convertFinish = true;
+                        return false;
+                    }
+                    finishEncrypt();
                 }
                 return false;
             }
@@ -5001,6 +5617,123 @@ public final class Engine implements AutoCloseable {
         } finally {
             structure.unlock();
         }
+    }
+
+    /** 14 §8.3: pinned old-mode segments keep the conversion open until released. */
+    private boolean convertFinish;
+
+    private void finishDecrypt() {
+        // Nothing encrypted remains: one superblock drops the cipher
+        // and the keyslots together, so no file ever says cipher = 0
+        // while carrying keyslots (14 §6.1). Twice, so neither slot
+        // keeps them; with cipher = 0 sb_mac is written as zero (§6.2).
+        sb.keyslots = new byte[Keyslot.COUNT * Keyslot.BYTES];
+        sb.cipher = Superblock.Cipher.NONE;
+        sb.featuresRequired &= ~Feature.bit(Feature.CIPHER);
+        sb.featuresOptional &= ~(Feature.bit(Feature.CIPHER) | Feature.bit(Feature.CONVERTING));
+        sb.sbMac = new byte[32];
+        FileCipher was = cipher;
+        cipher = null;
+        pager.setCrypto(null);
+        pager.setWriteClear(false);
+        refreshStrict();
+        vlog.setMode(null, false); // F-273: no seal at the finish (14 §8.3)
+        options.password = null;
+        options.rawKey = null;
+        syncCommit(); // twice, as Dart's
+        syncCommit();
+        if (liveSnapshots.isEmpty()) {
+            was.close();
+        } else {
+            vlog.readOnlyCiphers.add(was); // a snapshot may read a retired encrypted segment
+        }
+    }
+
+    private void finishEncrypt() {
+        // F-127: nothing plaintext remains; the MAC'd superblock now
+        // says so, and from here a plaintext object is tampering.
+        if (Feature.isSet(sb.featuresOptional, Feature.CONVERTING)) {
+            sb.featuresOptional &= ~Feature.bit(Feature.CONVERTING);
+            refreshStrict();
+            syncCommit();
+        }
+    }
+
+    /** A sync commit with the loop, as Dart's {@code commitSync}. Requires {@link #structure}. */
+    private void syncCommit() {
+        commit0(true);
+        credit += (long) Math.max(0, sb.localityDebtPct) * batchLogical.getAndSet(0);
+        maintain2();
+    }
+
+    /** After each commit: a conversion waiting for pinned old-mode segments finishes once none is left. */
+    private void finishConversionIfDue() {
+        if (!convertFinish || convPhase != 2) {
+            return; // only between conversions' census and finish
+        }
+        boolean decrypting = pager.crypto() != null && !pager.seals();
+        if (pinnedRetiredIn(decrypting)) {
+            return;
+        }
+        convertFinish = false;
+        if (decrypting) {
+            finishDecrypt();
+        } else if (Feature.isSet(sb.featuresOptional, Feature.CONVERTING)) {
+            finishEncrypt();
+        }
+    }
+
+    /** 14 §8.3 conversion phase: 0 value log, 1 segments, 2 census. */
+    private int convPhase;
+
+    /** 14 §8.3 (a)-(d): seal, one forced flush, move old-mode records as collection does, flush, free. */
+    private void convertValueLog() {
+        vlog.sealAll(); // (a)
+        flushShards(Math.max(visibleSeq, completedThrough()), true); // (b): empty writes nothing
+        commit0(false);
+        boolean want = pager.seals();
+        List<VlogStats> victims = new ArrayList<>();
+        for (VlogStats st : vlog.allStats()) {
+            if (st.bytes > 0 && (vlog.segment(st.segmentId).encrypted != 0) != want) {
+                victims.add(st);
+            }
+        }
+        victims.sort(Comparator.comparingLong(st -> st.segmentId));
+        if (victims.isEmpty()) {
+            return;
+        }
+        boolean was = inMaint;
+        inMaint = true;
+        try {
+            for (VlogStats v : victims) {
+                CollectionJob j = new CollectionJob(v); // (c): move commits never force step D
+                while (!j.done) {
+                    j.step(Long.MAX_VALUE);
+                }
+            }
+            flushShards(Math.max(visibleSeq, completedThrough()), true); // (d)
+            for (VlogStats v : victims) {
+                freeVlog(v); // a snapshot's pinned versions keep reading it, retired
+            }
+            commit0(false);
+        } finally {
+            inMaint = was;
+        }
+    }
+
+    /** 14 §8.3 (e): one job of every segment into the last level, then every tree page rewritten. */
+    private void convertSegments() {
+        List<SegmentMeta> all = new ArrayList<>(manifest.all());
+        if (!all.isEmpty()) {
+            CompactionJob j = new CompactionJob(all, last2());
+            j.reserveIds();
+            while (!j.done) {
+                j.step(Long.MAX_VALUE);
+            }
+            j.publish();
+        }
+        relocateTrees();
+        commit0(false);
     }
 
     /** What is converted and what is not, read from the objects themselves. */
@@ -5276,6 +6009,7 @@ public final class Engine implements AutoCloseable {
         List<long[]> regions = new ArrayList<>();
         List<VlogStats> vlogs = new ArrayList<>();
         Set<Long> sealedVlogs = new HashSet<>();
+        java.util.Map<Long, Long> seedOf = new java.util.HashMap<>(); // 04 §6.2 crc_seed per segment
         byte[] oldMaster;
         e.commitNow(true);
         // A background publish between the page census and the copy below
@@ -5284,9 +6018,8 @@ public final class Engine implements AutoCloseable {
         e.stopBackground();
         e.structure.lock();
         try {
-            // A quiet, durable state: every value-log segment sealed.
-            e.vlog.sealAll();
-            e.publishSuperblock(e.visibleSeq);
+            // 13 §5 (5c5515e): after the sync commit above, the steps of a close.
+            e.closeSteps();
             for (SegmentMeta m : e.manifest.all()) {
                 for (long p = m.startPage; p < m.startPage + m.pages; p++) {
                     pages.add(p);
@@ -5323,6 +6056,7 @@ public final class Engine implements AutoCloseable {
             for (VlogStats st : e.vlog.allStats()) {
                 if (st.pages > 0 && st.bytes > 0) {
                     vlogs.add(st);
+                    seedOf.put(st.segmentId, e.vlog.segment(st.segmentId).crcSeed);
                     if (e.vlog.segment(st.segmentId).encrypted != 0) {
                         sealedVlogs.add(st.segmentId);
                     }
@@ -5386,16 +6120,16 @@ public final class Engine implements AutoCloseable {
                         try {
                             // A clear record (a converting file) stays as it is;
                             // a byte-0 head may still be sealed (Dart, F-076).
-                            VlogSegment.decodeRecord(raw, 0, raw.length);
+                            VlogSegment.decodeRecordKeyOnly(raw, 0, raw.length, seedOf.get(st.segmentId));
                             off += raw.length;
                             continue;
                         } catch (RuntimeException sealed) {
                             // falls through
                         }
                     }
-                    rec = VlogSegment.decodeEncryptedRecord(raw, 0, raw.length, st.segmentId, off, old);
+                    rec = VlogSegment.decodeEncryptedRecord(raw, 0, raw.length, st.segmentId, off, old, seedOf.get(st.segmentId));
                     long counter = new ByteReader(raw, r.position(), 8).u64();
-                    byte[] out = VlogSegment.encodeEncrypted(rec, st.segmentId, off, neu, counter);
+                    byte[] out = VlogSegment.encodeEncrypted(rec, st.segmentId, off, neu, counter, seedOf.get(st.segmentId));
                     if (out.length != raw.length) {
                         throw new CorruptionException("value-log record at " + st.segmentId + "+" + off
                                 + " re-sealed to a different length");
@@ -5553,10 +6287,7 @@ public final class Engine implements AutoCloseable {
             if (!file.readOnly()) {
                 structure.lock();
                 try {
-                    long target = Math.max(visibleSeq, completedThrough());
-                    flushShards(target);
-                    vlog.sealAll();
-                    publishSuperblock(target);
+                    closeSteps();
                 } finally {
                     structure.unlock();
                 }
@@ -5573,6 +6304,21 @@ public final class Engine implements AutoCloseable {
         }
     }
 
+    /** 10 §10 steps 1–4, under the structure lock; close and rotate_master_key (13 §5) run them. */
+    private void closeSteps() {
+        long target = Math.max(visibleSeq, completedThrough());
+        abandonRunning(); // 10 §10: abandon running jobs, seal (and trim), flush
+        vlog.sealAll();
+        flushShards(target);
+        publishSynced(target); // 01 §2.2: a clean close is synced
+        cutTail(); // 01 §6: other free extents at the tail
+        // 10 §10 step 4 (bd033b0): release the tail the other slot still names.
+        if (slotPageCounts[1 - sSlot] > slotPageCounts[sSlot]) {
+            publishSynced(target);
+        }
+        pager.truncateFile(); // the file follows page_count (01 §6 SHOULD)
+    }
+
     private static void join(Thread t) {
         if (t == null) {
             return;
@@ -5582,5 +6328,954 @@ public final class Engine implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    // ==================================================================
+    // CFF 2.0 maintenance — 04 §5.4, §6.8; 10 §6.1–§6.2. Nothing below
+    // reads a clock or a thread count: the same ops give the same layout.
+    // ==================================================================
+
+    /** 10 §6.1: credit, not persisted; logical bytes of batches since the last commit. */
+    private long credit;
+    private final java.util.concurrent.atomic.AtomicLong batchLogical = new java.util.concurrent.atomic.AtomicLong();
+    /** 10 §6.1 memtable bytes: Σ len(ik) + len(cell) over every resident entry. */
+    private final java.util.concurrent.atomic.AtomicLong memtableBytes = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.ArrayDeque<Object> running = new java.util.ArrayDeque<>();
+
+    /** Diagnostics: the commit id and the kinds of maintenance job in progress. */
+    public String diagState() {
+        StringBuilder b = new StringBuilder("commit=" + sb.commitId + " jobs=");
+        try {
+            for (Object j : running.toArray()) {
+                b.append(j.getClass().getSimpleName()).append(',');
+            }
+        } catch (RuntimeException racing) {
+            b.append('?');
+        }
+        return b.toString();
+    }
+    private boolean inMaint;
+
+    private static int uvarLen(long v) {
+        int n = 1;
+        while ((v >>>= 7) != 0) {
+            n++;
+        }
+        return n;
+    }
+
+    /** 10 §6.1 {@code len(cell)}: the leaf cell, key excluded (04 §2.2). */
+    static int cellLen(BtreePage.Leaf c) {
+        int n = 1 + (c.hasExpiry() ? 8 : 0);
+        switch (c.kind()) {
+            case BtreePage.Kind.VLOG:
+            case BtreePage.Kind.BLOB:
+                return n + 16;
+            case BtreePage.Kind.EMPTY:
+                return n;
+            default:
+                return n + uvarLen(c.value().length) + c.value().length;
+        }
+    }
+
+    static long recordBytes(BtreePage.Leaf c) {
+        return c.key().length + cellLen(c);
+    }
+
+    public long memtableBytes() {
+        return memtableBytes.get();
+    }
+
+    private long memtableBudget() {
+        return Profile.byId(sb.profile).memtableBudget();
+    }
+
+    private long stepBytes() {
+        return Profile.byId(sb.profile).compactionStepBytes();
+    }
+
+    private boolean memtableOver() {
+        return memtableBytes.get() > memtableBudget();
+    }
+
+    /** {V, V_live}: Σ bytes and Σ live_bytes over tree 7 (10 §6.1). */
+
+    /** 10 §6.1: V + K > (pct − 10)/100 × max(L, space_floor). */
+    private boolean spaceTrigger() {
+        long k = 0;
+        for (SegmentMeta m : manifest.all()) {
+            k += (long) m.pages * sb.pageSize();
+        }
+        long v = 0; // 10 §6.1 (99dec05): V = Σ tree-7 pages × page_size; an open segment counts its extent
+        for (VlogStats x : vlog.currentStats()) {
+            v += (long) x.pages * sb.pageSize();
+        }
+        java.math.BigInteger lhs = java.math.BigInteger.valueOf(v).add(java.math.BigInteger.valueOf(k))
+                .multiply(java.math.BigInteger.valueOf(100));
+        long floor = 4L * sb.vlogSegmentBytes + 4L * sb.segmentTargetBytes;
+        java.math.BigInteger rhs = java.math.BigInteger.valueOf(Math.max(0, sb.vlogSpaceTargetPct - 10))
+                .multiply(java.math.BigInteger.valueOf(Math.max(liveLogicalBytes(), floor)));
+        return lhs.compareTo(rhs) > 0;
+    }
+
+    private static List<Integer> groupsAt(List<SegmentMeta> level) {
+        List<Integer> g = new ArrayList<>();
+        for (SegmentMeta m : level) {
+            if (!g.contains(m.group)) {
+                g.add(m.group);
+            }
+        }
+        return g;
+    }
+
+    private int last2() {
+        return Math.max(0, sb.levelCount - 1);
+    }
+
+    /** 10 §6.1 {@code overshoot()}. */
+    private boolean overshoot() {
+        if (manifest.at(0).size() > sb.l0Trigger) {
+            return true;
+        }
+        if (memtableOver()) {
+            return true;
+        }
+        for (int level = 1; level < last2(); level++) {
+            if (groupsAt(manifest.at(level)).size() > sb.tierWidth) {
+                return true;
+            }
+        }
+        return spaceTrigger();
+    }
+
+    /** 10 §6.2: run by the committer after step G. Requires {@link #structure}. */
+    private void maintain2() {
+        if (inMaint || readOnly()) {
+            return;
+        }
+        inMaint = true;
+        carried = true;
+        try {
+            long step = stepBytes();
+            long spent = 0;
+            while (credit > 0 || (spent < step && overshoot())) {
+                if (memtableOver()) {
+                    publish2(true);
+                    continue;
+                }
+                if (running.isEmpty()) {
+                    List<CompactionJob> set = pickCompactionSet();
+                    if (!set.isEmpty()) {
+                        running.addAll(set);
+                    } else if (spaceTrigger()) {
+                        VlogStats v = pickVictim(false);
+                        if (v == null) {
+                            break;
+                        }
+                        if (v.liveBytes == 0) {
+                            finishCollection(v); // 04 §6.8: the direct free forces step D too
+                            continue;
+                        }
+                        running.add(new CollectionJob(v));
+                    } else {
+                        break;
+                    }
+                }
+                for (Object j : running) {
+                    long n = j instanceof CompactionJob ? ((CompactionJob) j).step(step)
+                            : ((CollectionJob) j).step(step);
+                    credit -= n;
+                    spent += n;
+                }
+                while (!running.isEmpty() && done(running.peekFirst())) {
+                    finish(running.pollFirst());
+                }
+            }
+        } catch (RuntimeException | Error x) {
+            // A failed write (M2.3) leaves a job's builder in an unknown state;
+            // its outputs are unpublished, so it restarts from scratch.
+            abandonRunning();
+            throw x;
+        } finally {
+            inMaint = false;
+            carried = false;
+        }
+    }
+
+    private boolean readOnly() {
+        return options.readOnly;
+    }
+
+    private static boolean done(Object j) {
+        return j instanceof CompactionJob ? ((CompactionJob) j).done : ((CollectionJob) j).done;
+    }
+
+    /** A job's publish (10 §6.2): an ordinary commit, no credit, no nested loop. */
+    private void finish(Object j) {
+        if (j instanceof CompactionJob) {
+            ((CompactionJob) j).publish();
+            publish2(false);
+        } else {
+            finishCollection(((CollectionJob) j).victim);
+        }
+    }
+
+    /** 04 §6.8: the final publish forces the step-D flush, then frees the victim. */
+    private void finishCollection(VlogStats victim) {
+        {
+            long done = Math.max(visibleSeq, completedThrough());
+            flushShards(done, true);
+            long hi = nextSeq.get() - 1;
+            if (done < hi) {
+                // A batch still in flight may be what made a record dead; the
+                // victim is freed once a forced flush has covered it.
+                deferredFree.add(new Object[]{victim, hi});
+            } else {
+                freeVlog(victim);
+            }
+            publish2(false);
+        }
+    }
+
+    /** Collection victims waiting for an in-flight batch to complete and flush. */
+    private final List<Object[]> deferredFree = new ArrayList<>();
+
+    private boolean isDeferred(long id) {
+        for (Object[] d : deferredFree) {
+            if (((VlogStats) d[0]).segmentId == id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void freeDeferred() {
+        if (deferredFree.isEmpty()) {
+            return;
+        }
+        long done = Math.max(visibleSeq, completedThrough());
+        boolean any = false;
+        for (Object[] d : deferredFree) {
+            any |= (long) d[1] <= done;
+        }
+        if (!any) {
+            return;
+        }
+        flushShards(done, true);
+        deferredFree.removeIf(d -> {
+            if ((long) d[1] > done) {
+                return false;
+            }
+            freeVlog((VlogStats) d[0]);
+            return true;
+        });
+        commit0(false);
+    }
+
+    /** An ordinary commit from inside the loop (steps A–G), without credit or maintain. */
+    private void publish2(boolean forceFlush) {
+        if (carried) {
+            // 10 §5 (83b9c5c): a loop publish takes effect in memory and writes
+            // no superblock; the next commit carries it, flush and frees together.
+            // Freed extents stay pending in the pager until that superblock.
+            if (forceFlush) {
+                flushShards(Math.max(visibleSeq, completedThrough()), true);
+            }
+            pendingCarry = true;
+            return;
+        }
+        commit0(forceFlush);
+    }
+
+    /** Inside the maintain loop: publishes are carried by the next commit. */
+    private boolean carried;
+    /** A loop publish no superblock has carried yet (tests). */
+    volatile boolean pendingCarry;
+
+    // ---------------- 04 §5.4 — the pick ----------------
+
+    private List<CompactionJob> pickCompactionSet() {
+        List<CompactionJob> set = new ArrayList<>();
+        Set<Integer> claimed = new HashSet<>();
+        while (set.size() < Math.max(1, sb.compactionJobs)) {
+            CompactionJob j = pickExcluding(claimed);
+            if (j == null) {
+                break;
+            }
+            j.reserveIds();
+            for (SegmentMeta m : j.inputs) {
+                claimed.add(m.level);
+            }
+            claimed.add(j.target);
+            set.add(j);
+        }
+        return set;
+    }
+
+    private CompactionJob pickExcluding(Set<Integer> claimed) {
+        int last = last2();
+        long bn = 0, bd = 0;
+        int bl = -1;
+        for (int level = 0; level < last; level++) {
+            if (claimed.contains(level)) {
+                continue;
+            }
+            List<SegmentMeta> refs = manifest.at(level);
+            long num, den;
+            if (level == 0) {
+                if (refs.size() < Math.max(1, sb.l0Trigger)) {
+                    continue;
+                }
+                num = refs.size();
+                den = Math.max(1, sb.l0Trigger);
+            } else {
+                if (groupsAt(refs).size() < Math.max(1, sb.overlapBound)) {
+                    continue;
+                }
+                num = 1;
+                den = 1;
+            }
+            if (bl < 0 || num * bd > bn * den || (num * bd == bn * den && level > bl)) {
+                bn = num;
+                bd = den;
+                bl = level;
+            }
+        }
+        if (bl < 0) {
+            return null;
+        }
+        List<SegmentMeta> refs = manifest.at(bl);
+        int target;
+        if (bl == 0) {
+            target = last >= 1 ? 1 : 0;
+        } else {
+            long here = bytesOf(refs);
+            long below = bytesOf(manifest.at(bl + 1));
+            target = groupsAt(refs).size() <= 1 || here * Math.max(1, sb.fanout) >= below ? bl + 1 : bl;
+        }
+        if (claimed.contains(target)) {
+            return null;
+        }
+        return new CompactionJob(new ArrayList<>(refs), target);
+    }
+
+    private final class CompactionJob {
+        /** S when the job began writing (01 §6: an extent written across S). */
+        final long startS = sCommit;
+        final List<SegmentMeta> inputs;
+        final int target;
+        final int group;
+        final boolean bottommost;
+        final long floor;
+        final long nowMs = expiryFloorMs();
+        final long targetBytes = Math.max(1, sb.segmentTargetBytes);
+        final byte[] maxUserKey;
+        long[] ids = new long[0];
+        int nextId;
+        EntrySource.Merge merge;
+        final List<Segment> open = new ArrayList<>();
+        final List<SegmentMeta> outputs = new ArrayList<>();
+        SegmentBuilder builder;
+        byte[] lastUserKey;
+        byte[] lastOutUk;
+        boolean sawNewerVisible;
+        final List<RangeDelete> activeDeletes = new ArrayList<>();
+        final List<Blob> deadBlobs = new ArrayList<>();
+        boolean done;
+
+        CompactionJob(List<SegmentMeta> in, int target) {
+            int last = last2();
+            this.target = Math.min(target, last);
+            this.inputs = in;
+            byte[] lo = userLo(in), hi = userHi(in);
+            if (this.target == last) {
+                // §3.1.1 + F-018: every overlapping last-level segment, the span
+                // widened by range-delete ends, until stable.
+                Set<Long> have = ids(in);
+                Set<Long> scanned = new HashSet<>();
+                while (true) {
+                    for (SegmentMeta m : new ArrayList<>(inputs)) {
+                        if (m.hasRangeDeletes() && scanned.add(m.segmentId)) {
+                            for (RangeDelete rd : Segment.open(pager, m).rangeDeletes()) {
+                                byte[] end = Ikey.userKey(rd.treeId(), rd.end());
+                                if (BtreePage.memcmp(end, hi) > 0) {
+                                    hi = end;
+                                }
+                            }
+                        }
+                    }
+                    int before = inputs.size();
+                    for (SegmentMeta m : manifest.at(last)) {
+                        if (!have.contains(m.segmentId)
+                                && BtreePage.memcmp(Ikey.userKeyOf(m.maxKey), lo) >= 0
+                                && BtreePage.memcmp(Ikey.userKeyOf(m.minKey), hi) <= 0) {
+                            have.add(m.segmentId);
+                            inputs.add(m);
+                        }
+                    }
+                    if (inputs.size() == before) {
+                        break;
+                    }
+                }
+                // §3.1 (F-161): the undersized neighbours.
+                long small = targetBytes / 4;
+                SegmentMeta b = null, a = null;
+                for (SegmentMeta m : manifest.at(last)) {
+                    if (have.contains(m.segmentId)) {
+                        continue;
+                    }
+                    if (BtreePage.memcmp(Ikey.userKeyOf(m.maxKey), lo) < 0
+                            && (b == null || BtreePage.memcmp(m.maxKey, b.maxKey) > 0)) {
+                        b = m;
+                    }
+                    if (BtreePage.memcmp(Ikey.userKeyOf(m.minKey), hi) > 0
+                            && (a == null || BtreePage.memcmp(m.minKey, a.minKey) < 0)) {
+                        a = m;
+                    }
+                }
+                for (SegmentMeta m : new SegmentMeta[]{b, a}) {
+                    if (m != null && (long) m.pages * sb.pageSize() < small) {
+                        inputs.add(m);
+                    }
+                }
+                group = 0;
+            } else {
+                // The lowest group holding no run; else group 0, whose
+                // overlapping segments join (until stable).
+                List<Integer> used = groupsAt(manifest.at(this.target));
+                int g = 0;
+                while (g < Math.max(1, sb.overlapBound) && used.contains(g)) {
+                    g++;
+                }
+                if (g >= Math.max(1, sb.overlapBound)) {
+                    g = 0;
+                }
+                group = g;
+                if (used.contains(g)) {
+                    Set<Long> have = ids(inputs);
+                    while (true) {
+                        int before = inputs.size();
+                        for (SegmentMeta m : manifest.at(this.target, g)) {
+                            if (!have.contains(m.segmentId)
+                                    && BtreePage.memcmp(Ikey.userKeyOf(m.maxKey), lo) >= 0
+                                    && BtreePage.memcmp(Ikey.userKeyOf(m.minKey), hi) <= 0) {
+                                have.add(m.segmentId);
+                                inputs.add(m);
+                                if (BtreePage.memcmp(Ikey.userKeyOf(m.minKey), lo) < 0) {
+                                    lo = Ikey.userKeyOf(m.minKey);
+                                }
+                                if (BtreePage.memcmp(Ikey.userKeyOf(m.maxKey), hi) > 0) {
+                                    hi = Ikey.userKeyOf(m.maxKey);
+                                }
+                            }
+                        }
+                        if (inputs.size() == before) {
+                            break;
+                        }
+                    }
+                    // 04 §5.4: a neighbour on each side joins if < target/4 and
+                    // ≤ bytes(inputs), both measured before either is added.
+                    long cap = Math.min(bytesOf(inputs), Long.MAX_VALUE);
+                    long quarter = Math.max(1, sb.segmentTargetBytes) / 4;
+                    SegmentMeta nb = null, na = null;
+                    for (SegmentMeta m : manifest.at(this.target, g)) {
+                        if (have.contains(m.segmentId)) {
+                            continue;
+                        }
+                        if (BtreePage.memcmp(Ikey.userKeyOf(m.maxKey), lo) < 0
+                                && (nb == null || BtreePage.memcmp(m.maxKey, nb.maxKey) > 0)) {
+                            nb = m;
+                        }
+                        if (BtreePage.memcmp(Ikey.userKeyOf(m.minKey), hi) > 0
+                                && (na == null || BtreePage.memcmp(m.minKey, na.minKey) < 0)) {
+                            na = m;
+                        }
+                    }
+                    for (SegmentMeta m : new SegmentMeta[]{nb, na}) {
+                        long sz = m == null ? 0 : (long) m.pages * sb.pageSize();
+                        if (m != null && sz < quarter && sz <= cap) {
+                            inputs.add(m);
+                        }
+                    }
+                }
+            }
+            byte[] ilo = inputs.get(0).minKey, ihi = inputs.get(0).maxKey;
+            for (SegmentMeta m : inputs) {
+                if (BtreePage.memcmp(m.minKey, ilo) < 0) {
+                    ilo = m.minKey;
+                }
+                if (BtreePage.memcmp(m.maxKey, ihi) > 0) {
+                    ihi = m.maxKey;
+                }
+            }
+            // §5 condition 3, as Rust and Dart read it: the job reaches the last
+            // level. (The spec's "or no lower level overlaps" is a MAY that would
+            // change entry counts in the trace; reported as a spec gap.)
+            bottommost = this.target >= last;
+            maxUserKey = Ikey.userKeyOf(ihi);
+            floor = oldestLiveSnapshot(visibleSeq); // live, as Rust's min_retained_seq()
+        }
+
+        void reserveIds() {
+            long n = (bytesOf(inputs) + targetBytes - 1) / targetBytes + inputs.size() + 1;
+            ids = new long[(int) n];
+            for (int i = 0; i < n; i++) {
+                ids[i] = sb.nextSegmentId++;
+            }
+        }
+
+        private void openMerge() {
+            List<SegmentMeta> sorted = new ArrayList<>(inputs);
+            sorted.sort(Comparator.<SegmentMeta>comparingInt(m -> m.level).thenComparing(m -> -m.segmentId));
+            List<EntrySource> sources = new ArrayList<>();
+            for (SegmentMeta m : sorted) {
+                Segment s = Segment.open(pager, m);
+                open.add(s);
+                sources.add(new EntrySource.OfSegment(s));
+            }
+            merge = new EntrySource.Merge(sources);
+        }
+
+        /** One step (10 §6.1): n = input record bytes + output record bytes, ends at n ≥ budget. */
+        long step(long budget) {
+            if (done) {
+                return 0;
+            }
+            if (merge == null) {
+                openMerge();
+            }
+            long n = 0;
+            while (merge.isValid()) {
+                byte[] ik = merge.key();
+                BtreePage.Leaf cell = merge.entry();
+                merge.next();
+                n += recordBytes(cell);
+                BtreePage.Leaf out = keep(ik, cell);
+                if (out != null) {
+                    byte[] ouk = Ikey.userKeyOf(out.key());
+                    boolean newUserKey = lastOutUk == null || BtreePage.memcmp(lastOutUk, ouk) != 0;
+                    lastOutUk = ouk;
+                    if (builder != null && ((newUserKey && builder.emittedBytes() >= targetBytes)
+                            || builder.treeSpanFull(out.key()))) {
+                        outputs.add(builder.finish());
+                        builder = null;
+                    }
+                    if (builder == null) {
+                        if (nextId >= ids.length) {
+                            throw new IllegalStateException("a compaction ran out of its reserved segment ids");
+                        }
+                        int bits = target >= last2() ? sb.filterBitsLast : sb.filterBitsUpper;
+                        builder = new SegmentBuilder(pager, ids[nextId++], target, group, bits);
+                    }
+                    builder.add(out);
+                    n += recordBytes(out);
+                }
+                if (n >= budget) {
+                    return n;
+                }
+            }
+            if (builder != null) {
+                outputs.add(builder.finish());
+                builder = null;
+            }
+            done = true;
+            return n;
+        }
+
+        /** 04 §5's drop rules, exact in CFF 2.0; null if dropped. */
+        private BtreePage.Leaf keep(byte[] ik, BtreePage.Leaf cell) {
+            byte[] uk = Ikey.userKeyOf(ik);
+            long seq = Ikey.seqOf(ik);
+            int op = Ikey.opOf(ik);
+            if (op == BtreePage.Op.RANGE_DELETE) {
+                // A tombstone: dropped iff the target is the last level and seq <= floor.
+                return bottommost && seq <= floor ? dropped(cell) : cell;
+            }
+            if (lastUserKey == null || BtreePage.memcmp(lastUserKey, uk) != 0) {
+                lastUserKey = uk;
+                newerRetained = false;
+            }
+            boolean shadowed = newerRetained; // conditions 1 + 2 by ANY newer version, any level
+            if (seq <= floor) {
+                newerRetained = true;
+            }
+            if (shadowed) {
+                return dropped(cell);
+            }
+            if (bottommost && seq <= floor) {
+                if (op == BtreePage.Op.DELETE || covered(ik, seq)) {
+                    return dropped(cell);
+                }
+                if (op == BtreePage.Op.PUT && cell.hasExpiry() && cell.expiryMs() <= nowMs) {
+                    // 04 §6.7's one exception, only while it is still the key's newest
+                    // version anywhere (F-255): a newer write or range delete outside
+                    // the job already subtracted it.
+                    BtreePage.Leaf cur = resolve(Ikey.treeIdOf(ik), Ikey.ckeOf(ik), Long.MAX_VALUE, false, true);
+                    if (cur != null && Arrays.equals(cur.key(), ik)) {
+                        dropLive(Ikey.ckeOf(ik).length, cell);
+                    }
+                    return dropped(cell);
+                }
+            }
+            return cell;
+        }
+
+        /** Covered by a job range delete with a higher seq that is itself <= floor (last level only). */
+        private boolean covered(byte[] ik, long seq) {
+            if (jobRds == null) {
+                jobRds = new ArrayList<>();
+                for (SegmentMeta m : inputs) {
+                    if (m.hasRangeDeletes()) {
+                        for (RangeDelete rd : Segment.open(pager, m).rangeDeletes()) {
+                            if (rd.seq() <= floor) {
+                                jobRds.add(rd);
+                            }
+                        }
+                    }
+                }
+            }
+            int tree = Ikey.treeIdOf(ik);
+            byte[] cke = Ikey.ckeOf(ik);
+            for (RangeDelete rd : jobRds) {
+                if (rd.treeId() == tree && seq < rd.seq() && BtreePage.memcmp(cke, rd.start()) >= 0
+                        && BtreePage.memcmp(cke, rd.end()) < 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private List<RangeDelete> jobRds;
+        private boolean newerRetained;
+
+        private BtreePage.Leaf dropped(BtreePage.Leaf cell) {
+            boolean drop = true;
+            if (drop) {
+                if (cell.kind() == BtreePage.Kind.BLOB) {
+                    deadBlobs.add(Blob.decode(cell.value()));
+                }
+                return null;
+            }
+            return cell;
+        }
+
+        /** The manifest edit (10 §5); the caller commits. */
+        void publish() {
+            if (startS != sCommit && !outputs.isEmpty()) {
+                requireSyncedCommit();
+            }
+            for (SegmentMeta m : inputs) {
+                manifest.remove(m);
+                pager.freeExtent(m.startPage, m.pages);
+            }
+            for (Blob b : deadBlobs) {
+                pager.freeExtent(b.startPage(), b.extentPages(pager));
+            }
+            for (SegmentMeta m : outputs) {
+                bytesCompaction.addAndGet((long) m.pages * sb.pageSize());
+                bytesKeyIndex.addAndGet((long) m.pages * sb.pageSize());
+                bytesDevice.addAndGet((long) m.pages * sb.pageSize());
+                manifest.add(m);
+            }
+            int last = last2();
+            if (target >= last && sb.levelCount < 16) { // F-233: levels by size
+                long cap = (long) Math.max(1, sb.l0Trigger) * sb.segmentTargetBytes;
+                for (int i = 0; i < last; i++) {
+                    cap = cap > Long.MAX_VALUE / 16 ? Long.MAX_VALUE : cap * Math.max(2, sb.fanout);
+                }
+                if (bytesOf(manifest.at(last)) > cap) {
+                    sb.levelCount = last + 2;
+                }
+            }
+            republishLevels();
+            compactions.incrementAndGet();
+        }
+
+        /** Unpublished: its outputs are owned by nothing (close, M2.3). */
+        void abandon() {
+            if (builder != null) {
+                outputs.add(builder.finish());
+                builder = null;
+            }
+            for (int i = outputs.size() - 1; i >= 0; i--) {
+                pager.abandonExtent(outputs.get(i).startPage, outputs.get(i).pages);
+            }
+            outputs.clear();
+        }
+    }
+
+    /** 04 §5: the oldest live snapshot's wall-clock floor (or now). */
+    private long expiryFloorMs() {
+        long f = options.clock.getAsLong();
+        for (long[] snap : liveSnapshots) {
+            if (snap.length > 2) {
+                f = Math.min(f, Math.max(0, snap[2]));
+            }
+        }
+        return f;
+    }
+
+    private static Set<Long> ids(List<SegmentMeta> in) {
+        Set<Long> s = new HashSet<>();
+        for (SegmentMeta m : in) {
+            s.add(m.segmentId);
+        }
+        return s;
+    }
+
+    private static byte[] userLo(List<SegmentMeta> in) {
+        byte[] lo = null;
+        for (SegmentMeta m : in) {
+            byte[] u = Ikey.userKeyOf(m.minKey);
+            if (lo == null || BtreePage.memcmp(u, lo) < 0) {
+                lo = u;
+            }
+        }
+        return lo == null ? new byte[0] : lo;
+    }
+
+    private static byte[] userHi(List<SegmentMeta> in) {
+        byte[] hi = null;
+        for (SegmentMeta m : in) {
+            byte[] u = Ikey.userKeyOf(m.maxKey);
+            if (hi == null || BtreePage.memcmp(u, hi) > 0) {
+                hi = u;
+            }
+        }
+        return hi == null ? new byte[0] : hi;
+    }
+
+    // ---------------- 04 §6.8 — collection ----------------
+
+    /** Greatest score_num among sealed segments with bytes > 0; ties to the lowest id. */
+    private VlogStats pickVictim(boolean deadOnly) {
+        java.math.BigInteger best = null;
+        VlogStats pick = null;
+        long next = nextSeq.get();
+        for (VlogStats s : vlog.currentStats()) {
+            // collect(): any dead byte; the loop: eligible only, 8 × dead ≥ bytes (04 §6.8).
+            boolean ok = deadOnly ? s.liveBytes < s.bytes : 8 * (s.bytes - Math.min(s.liveBytes, s.bytes)) >= s.bytes;
+            if (!s.sealed || s.bytes == 0 || !ok || isDeferred(s.segmentId)) {
+                continue;
+            }
+            long age = Math.max(0, next - s.sealedSeq);
+            java.math.BigInteger score = java.math.BigInteger.valueOf(s.bytes - Math.min(s.liveBytes, s.bytes))
+                    .multiply(java.math.BigInteger.valueOf(age)).shiftLeft(16)
+                    .divide(java.math.BigInteger.valueOf(s.bytes).add(java.math.BigInteger.valueOf(s.liveBytes)));
+            int c = best == null ? 1 : score.compareTo(best);
+            if (c > 0 || (c == 0 && s.segmentId < pick.segmentId)) {
+                best = score;
+                pick = s;
+            }
+        }
+        return pick;
+    }
+
+    private static final class GcEntry {
+        final byte[] uk;
+        final int treeId;
+        final byte[] cke;
+        final long seq;
+        final long offset;
+        final long len;
+
+        GcEntry(int treeId, byte[] cke, long seq, long offset, long len) {
+            this.uk = Ikey.userKey(treeId, cke);
+            this.treeId = treeId;
+            this.cke = cke;
+            this.seq = seq;
+            this.offset = offset;
+            this.len = len;
+        }
+    }
+
+    private final class CollectionJob {
+        final VlogStats victim;
+        long cursor; // 0 = data_offset (walkSlice's convention)
+        final List<GcEntry> entries = new ArrayList<>();
+        int next;
+        boolean moving;
+        boolean done;
+
+        CollectionJob(VlogStats victim) {
+            this.victim = victim;
+        }
+
+        long step(long budget) {
+            if (done) {
+                return 0;
+            }
+            return moving ? moveStep(budget) : scanStep(budget);
+        }
+
+        private long scanStep(long budget) {
+            long[] n = {0};
+            long at = vlog.walkSlice(victim, cursor, budget, w -> {
+                VlogSegment.Record r = w.record();
+                n[0] += w.length();
+                VlogPointer p = new VlogPointer(victim.segmentId, w.offset(), w.length());
+                if (isCurrent(r.treeId(), r.key(), r.seq(), p)) {
+                    entries.add(new GcEntry(r.treeId(), r.key(), r.seq(), w.offset(), w.length()));
+                }
+            });
+            if (at < 0) {
+                throw new CorruptionException("value-log segment " + victim.segmentId + " cannot be walked");
+            }
+            if (at == Long.MAX_VALUE) {
+                entries.sort((a, b) -> BtreePage.memcmp(a.uk, b.uk));
+                moving = true;
+            } else {
+                cursor = at;
+            }
+            return n[0];
+        }
+
+        private long moveStep(long budget) {
+            long n = 0;
+            while (next < entries.size() && n < budget) {
+                GcEntry e = entries.get(next++);
+                VlogPointer old = new VlogPointer(victim.segmentId, e.offset, e.len);
+                vlogMove(e, old);
+                n += e.len;
+            }
+            if (next >= entries.size()) {
+                done = true;
+            }
+            commit0(false); // ordinary commit: no credit, no nested maintain, no forced step D
+            return n;
+        }
+    }
+
+    /** 04 §6.8 invariant 1: the key's current entry is VLOG(p) with this seq. */
+    private boolean isCurrent(int treeId, byte[] cke, long seq, VlogPointer p) {
+        BtreePage.Leaf cur = resolve(treeId, cke, Long.MAX_VALUE, false, true);
+        return cur != null && Ikey.opOf(cur.key()) == BtreePage.Op.PUT && cur.kind() == BtreePage.Kind.VLOG
+                && Ikey.seqOf(cur.key()) == seq && VlogPointer.decode(cur.value()).equals(p);
+    }
+
+    /** One GC move: copy to SURVIVOR, then the conditional {@code vlog_move}. */
+    private void vlogMove(GcEntry e, VlogPointer old) {
+        if (SINGLE_WRITER) {
+            singleWriter.lock();
+        }
+        try {
+            VlogSegment.Record rec = vlog.read(old);
+            long s2 = nextSeq.getAndIncrement();
+            VlogPointer np = vlog.appendCold(new VlogSegment.Record(e.treeId, s2, e.cke, rec.value()));
+            bytesGc.addAndGet(np.len());
+            long raw = e.cke.length + rec.value().length;
+            BtreePage.Leaf cur = resolve(e.treeId, e.cke, Long.MAX_VALUE, false, true);
+            if (cur != null && Ikey.opOf(cur.key()) == BtreePage.Op.PUT && cur.kind() == BtreePage.Kind.VLOG
+                    && Ikey.seqOf(cur.key()) == e.seq && VlogPointer.decode(cur.value()).equals(old)) {
+                byte[] ik = Ikey.of(e.treeId, e.cke, s2, BtreePage.Op.PUT);
+                BtreePage.Leaf cell = new BtreePage.Leaf(ik, BtreePage.Kind.VLOG, cur.expiryMs(),
+                        cur.hasExpiry(), np.encode(), 0);
+                int sh = shardIndex(e.treeId, e.cke);
+                if (shards[sh].put(ik, cell) == null) {
+                    shardEntries[sh].incrementAndGet();
+                    residentEntries.incrementAndGet();
+                    memtableBytes.addAndGet(recordBytes(cell));
+                }
+                vlog.countDead(old, raw, 1, s2);
+            } else {
+                vlog.countDead(np, raw, 1); // born dead
+            }
+            completeRange(s2, s2, true);
+        } finally {
+            if (SINGLE_WRITER) {
+                singleWriter.unlock();
+            }
+        }
+    }
+
+    /** 04 §6.8 freeing: the extent to the free tree at this commit; tree 7 drops it. */
+    private void freeVlog(VlogStats v) {
+        pager.freeExtent(v.startPage, v.pages);
+        vlog.retire(v, sb.commitId);
+        requireSyncedCommit(); // 04 §6.8 (fbca8e5)
+    }
+
+    private void runToEnd(Object j) {
+        while (!done(j)) {
+            if (j instanceof CompactionJob) {
+                ((CompactionJob) j).step(Long.MAX_VALUE);
+            } else {
+                ((CollectionJob) j).step(Long.MAX_VALUE);
+            }
+        }
+        finish(j);
+    }
+
+    /** 10 §6.2 {@code collect()}: seal, then one job at a time until no sealed segment has dead bytes. */
+    private void collect2() {
+        boolean was = inMaint;
+        inMaint = true;
+        try {
+            vlog.sealAll();
+            VlogStats v;
+            while ((v = pickVictim(true)) != null) {
+                if (v.liveBytes == 0) {
+                    finishCollection(v); // 04 §6.8: the direct free forces step D too
+                    continue;
+                }
+                runToEnd(new CollectionJob(v));
+            }
+        } finally {
+            inMaint = was;
+        }
+    }
+
+    /** 10 §6.2 {@code compact()}: seal; one job of everything into the last level; then collect(). */
+    private void compact2() {
+        boolean was = inMaint;
+        inMaint = true;
+        try {
+            abandonRunning();
+            vlog.sealAll();
+            // 10 §6.2 (F-099): the forced flush first, so the merge cannot drop an
+            // expired entry while a newer write is only in the memtable.
+            flushShards(Math.max(visibleSeq, completedThrough()), true);
+            List<SegmentMeta> all = new ArrayList<>(manifest.all());
+            if (!all.isEmpty()) {
+                CompactionJob j = new CompactionJob(all, last2());
+                j.reserveIds();
+                runToEnd(j);
+            }
+        } finally {
+            inMaint = was;
+        }
+        collect2();
+    }
+
+    /** 14 §8.3: a retired segment in that mode that a pin can still read. */
+    private boolean pinnedRetiredIn(boolean encrypted) {
+        pruneRetired2();
+        return vlog.retiredIn(encrypted);
+    }
+
+    /** F-037: forget retired segments no snapshot, cursor or get can still read. */
+    private void pruneRetired2() {
+        long oldest = readPins.oldest(sb.commitId);
+        for (long[] snap : liveSnapshots) {
+            oldest = Math.min(oldest, snap[1]);
+        }
+        vlog.pruneRetired(oldest - 1);
+    }
+
+    /** Runs the running set to completion, publishing each job in pick order. */
+    private void drainRunning() {
+        while (!running.isEmpty()) {
+            runToEnd(running.pollFirst());
+        }
+    }
+
+    /** 10 §10: close abandons running jobs; their outputs are owned by nothing. */
+    private void abandonRunning() {
+        for (Object j : running) {
+            if (j instanceof CompactionJob) {
+                ((CompactionJob) j).abandon();
+            }
+        }
+        running.clear();
     }
 }

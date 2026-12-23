@@ -241,6 +241,7 @@ class SecurityConformanceTest {
 
         Superblock sb = Superblock.forProfile(Profile.DESKTOP);
         sb.cipher = Superblock.Cipher.XCHACHA20_POLY1305;
+        sb.valueCodec = Superblock.Codec.NONE;
         sb.featuresRequired |= Feature.bit(Feature.CIPHER);
         sb.keyslots = area;
         Superblock back = Superblock.decode(sb.encode());

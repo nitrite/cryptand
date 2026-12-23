@@ -108,7 +108,7 @@ public final class Blob {
         h.flags = PageHeader.Flags.EXTENT_HEAD;
         h.extentPages = pages;
         h.payloadLen = Math.min(firstPageRoom, value.length);
-        h.commitId = pager.commitId();
+        h.commitId = pager.writeCommitId();
         // The header's checksum covers only the head page, and the blob's own
         // integrity is the crc32c in the pointer - which is why the interior
         // pages need no header and no per-page checksum.
@@ -211,7 +211,7 @@ public final class Blob {
         h.extentPages = pages;
         h.payloadLen = head;
         h.storedLen = sealedHead.length;
-        h.commitId = pager.commitId();
+        h.commitId = pager.writeCommitId();
         byte[] headPage = new byte[pageSize];
         System.arraycopy(sealedHead, 0, headPage, PageHeader.BYTES, sealedHead.length);
         h.writeInto(headPage);

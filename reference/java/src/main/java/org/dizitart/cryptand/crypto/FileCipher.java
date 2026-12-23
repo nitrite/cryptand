@@ -86,10 +86,26 @@ public final class FileCipher implements PageCrypto, AutoCloseable {
      */
     public void attach(NoncePublisher publisher) {
         this.publisher = publisher;
-        long floor = addSaturating(nextNonce.get(), Security.NONCE_GAP);
+        long floor = addSaturating(nextNonce.get(), raiseGapForTest);
         publisher.publishNonceFloor(floor);
         publishedFloor = floor;
     }
+
+    /**
+     * §4.1 rule 1 as 01 §2.2's session publish carries it: the caller writes
+     * {@code persisted + 2^20} in that one synced superblock, so nothing is
+     * published here. {@code persisted} is the greatest of either valid slot.
+     */
+    public long attachForSessionPublish(NoncePublisher publisher, long persisted) {
+        this.publisher = publisher;
+        long p = maxUnsigned(nextNonce.get(), persisted);
+        nextNonce.set(p);
+        publishedFloor = addSaturating(p, raiseGapForTest);
+        return publishedFloor;
+    }
+
+    /** Tests only: a small mid-session raise step, so raises land inside commits. */
+    public static volatile long raiseGapForTest = Security.NONCE_GAP;
 
     /** §4.1's rules 2 and 3: allocate below the published floor, and publish before crossing it. */
     public long allocateNonce() {
@@ -103,7 +119,7 @@ public final class FileCipher implements PageCrypto, AutoCloseable {
             }
             synchronized (this) {
                 if (Long.compareUnsigned(v, publishedFloor) >= 0 && publisher != null) {
-                    long floor = addSaturating(maxUnsigned(v, publishedFloor), Security.NONCE_GAP);
+                    long floor = addSaturating(maxUnsigned(v, publishedFloor), raiseGapForTest);
                     if (floor == publishedFloor) {
                         throw new InvalidArgumentException(
                                 "the 64-bit nonce space of this database is exhausted");
@@ -195,19 +211,21 @@ public final class FileCipher implements PageCrypto, AutoCloseable {
     // §5.3 value-log records
     // ==================================================================
 
-    /** {@code aad = u64le(vlog_segment_id) || u64le(record_offset) || u32le(tree_id)}. */
-    public static byte[] vlogAad(long segmentId, long recordOffset, int treeId) {
-        return new ByteWriter(20).u64(segmentId).u64(recordOffset).u32(treeId).toBytes();
+    /** {@code aad = u64le(segment_id) || u64le(offset) || u32le(tree_id) || u64le(seq) || u8(rflags)} (CFF 2.0). */
+    public static byte[] vlogAad(long segmentId, long recordOffset, int treeId, long seq, int rflags) {
+        return new ByteWriter(29).u64(segmentId).u64(recordOffset).u32(treeId).u64(seq).u8(rflags).toBytes();
     }
 
-    public byte[] encryptRecord(long segmentId, long recordOffset, int treeId, byte[] plaintext, long counter) {
+    public byte[] encryptRecord(long segmentId, long recordOffset, int treeId, long seq, int rflags,
+                                byte[] plaintext, long counter) {
         byte[] nonce = Security.buildNonce(Security.NonceDomain.VLOG_RECORD, counter, segmentId, recordOffset);
-        return XChaCha20Poly1305.encrypt(vlogKey, nonce, vlogAad(segmentId, recordOffset, treeId), plaintext);
+        return XChaCha20Poly1305.encrypt(vlogKey, nonce, vlogAad(segmentId, recordOffset, treeId, seq, rflags), plaintext);
     }
 
-    public byte[] decryptRecord(long segmentId, long recordOffset, int treeId, byte[] ciphertext, long counter) {
+    public byte[] decryptRecord(long segmentId, long recordOffset, int treeId, long seq, int rflags,
+                                byte[] ciphertext, long counter) {
         byte[] nonce = Security.buildNonce(Security.NonceDomain.VLOG_RECORD, counter, segmentId, recordOffset);
-        return XChaCha20Poly1305.decrypt(vlogKey, nonce, vlogAad(segmentId, recordOffset, treeId),
+        return XChaCha20Poly1305.decrypt(vlogKey, nonce, vlogAad(segmentId, recordOffset, treeId, seq, rflags),
                 ciphertext, "value-log record at " + segmentId + "+" + recordOffset);
     }
 

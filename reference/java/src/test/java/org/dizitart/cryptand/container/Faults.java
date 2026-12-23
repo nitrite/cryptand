@@ -186,6 +186,30 @@ public final class Faults implements PageFile.Hook {
         return dropped;
     }
 
+    /** As {@link #crash}, keeping exactly the un-fsynced writes {@code keep(offset, length)} accepts. */
+    public static int crashKeeping(Path path, java.util.function.BiPredicate<Long, Integer> keep) throws IOException {
+        State s = ARMED.remove(key(path));
+        if (s == null) {
+            return 0;
+        }
+        int dropped = 0;
+        try (FileChannel ch = FileChannel.open(path, StandardOpenOption.WRITE)) {
+            for (int i = s.pending.size() - 1; i >= 0; i--) {
+                Pending p = s.pending.get(i);
+                writeAt(ch, p.old, p.old.length, p.offset);
+            }
+            for (Pending p : s.pending) {
+                if (keep.test(p.offset, p.fresh.length)) {
+                    writeAt(ch, p.fresh, p.fresh.length, p.offset);
+                } else {
+                    dropped++;
+                }
+            }
+            ch.force(true);
+        }
+        return dropped;
+    }
+
     private static void writeAt(FileChannel ch, byte[] b, int len, long pos) throws IOException {
         ByteBuffer buf = ByteBuffer.wrap(b, 0, len);
         while (buf.hasRemaining()) {
