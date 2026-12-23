@@ -5480,6 +5480,7 @@ public final class Engine implements AutoCloseable {
             // sync commits, each running the loop (as Dart's).
             convertFinish = false;
             commitNow(true);
+            drainRunning(); // 14 §8.3 (49665d3): finish the running jobs, then seal
             vlog.sealAll();
             commitNow(true);
             options.password = password;
@@ -5513,6 +5514,7 @@ public final class Engine implements AutoCloseable {
         try {
             convertFinish = false;
             commitNow(true);
+            drainRunning(); // 14 §8.3 (49665d3): finish the running jobs, then seal
             vlog.sealAll();
             pager.setWriteClear(true);
             sb.featuresOptional |= Feature.bit(Feature.CONVERTING);

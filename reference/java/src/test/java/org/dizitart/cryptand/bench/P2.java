@@ -221,6 +221,10 @@ public final class P2 {
             System.out.printf("tree_pages %s page_size=%d one_commit_cow_bytes=%d%n", e.diagTreePages(),
                     e.superblock().pageSize(), e.pager().pageBytesWritten() - cow0);
             long eng = engineBytes();
+            System.out.printf("file_io bytes=%d writes=%d unaligned=%d syncs=%d truncates=%d engine_bytes=%d%n",
+                    org.dizitart.cryptand.container.PageFile.IO_BYTES.sum(), org.dizitart.cryptand.container.PageFile.IO_WRITES.sum(),
+                    org.dizitart.cryptand.container.PageFile.IO_UNALIGNED.sum(), org.dizitart.cryptand.container.PageFile.IO_SYNCS.sum(),
+                    org.dizitart.cryptand.container.PageFile.IO_TRUNCATES.sum(), eng);
             System.out.printf("engine_wa_load=%.3f engine_wa_steady=%.3f engine_wa_total=%.3f%n",
                     (double) loadEng / loadLogical, (double) (eng - loadEng) / (logical - loadLogical),
                     (double) eng / logical);

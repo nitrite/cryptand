@@ -694,4 +694,49 @@ class UnsyncedCutTest {
                     "the next segment (page " + seg[0] + ") reused no freed segment");
         }
     }
+
+    /**
+     * A tail cut published while the other slot still names the old length
+     * stays pending: the file follows once both slots name the new end (Rust's
+     * bug after 04 §6.8). After each commit the file is never shorter than
+     * either slot, and it ends at the larger slot's page_count.
+     */
+    @Test
+    void aPendingCutWaitsForBothSlotsThenLands(@TempDir Path dir) throws Exception {
+        Path p = dir.resolve("cut.cff");
+        Engine.Options o = options(Superblock.Durability.OS, false, true);
+        try (Engine e = Engine.create(p, o)) {
+            java.util.Random rnd = new java.util.Random(5);
+            for (int i = 0; i < 2500; i++) {
+                byte[] v = new byte[2000];
+                rnd.nextBytes(v);
+                e.batch().put(TREE, k(i), v).commit();
+            }
+            e.commitNow(true);
+            e.batch().removeRange(TREE, k(0), k(2500)).commit();
+            e.compact();
+            e.collect();
+            boolean shrank = false;
+            long last = java.nio.file.Files.size(p);
+            for (int c = 0; c < 40; c++) {
+                e.batch().put(TREE, k(9000 + c), new byte[] {1}).commit();
+                if (c == 20) {
+                    e.requireSyncedCommit(); // S moves to the slot naming the cut
+                }
+                e.commitNow(false);
+                byte[] raw = java.nio.file.Files.readAllBytes(p);
+                int ps = e.superblock().pageSize();
+                long a = Superblock.decode(java.util.Arrays.copyOf(raw, Superblock.BYTES)).pageCount;
+                long b = Superblock.decode(java.util.Arrays.copyOfRange(raw, ps, ps + Superblock.BYTES)).pageCount;
+                long pages = raw.length / ps;
+                assertTrue(pages >= Math.max(a, b), "the file is shorter than a slot: " + pages + " < " + Math.max(a, b));
+                if (a == b && a == e.pager().pageCount()) {
+                    assertEquals(a, pages, "both slots name " + a + " pages but the file keeps " + pages);
+                }
+                shrank |= raw.length < last;
+                last = raw.length;
+            }
+            assertTrue(shrank, "the file never shrank");
+        }
+    }
 }
