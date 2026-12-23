@@ -111,14 +111,17 @@ final class Faults implements FileHook {
   }
 
   @override
-  void beforeSync(RandomAccessFile f) {
+  bool beforeSync(RandomAccessFile f) {
     final s = _armed[_k(f.path)];
-    if (s == null) return;
+    if (s == null) return true;
     if (s.dead) _dead();
     if (s.plan.eioAtSync == s.syncs++) {
       throw const FileSystemException('fault: EIO (Input/output error)');
     }
     if (!s.plan.syncLies) s.pending.clear();
+    // The cut is modelled from [pending], so no real fsync: thousands of them
+    // took the suite past CI's limit on Windows.
+    return false;
   }
 
   /// Disarms [path] and rewrites the file as a power cut now could have left

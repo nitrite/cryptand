@@ -36,7 +36,10 @@ import 'segment.dart';
 /// through [fileWrite] and [fileSync].
 abstract interface class FileHook {
   void beforeWrite(RandomAccessFile f, int pos, List<int> bytes);
-  void beforeSync(RandomAccessFile f);
+
+  /// Whether the device must really be synced; a hook that models the power
+  /// cut itself says no.
+  bool beforeSync(RandomAccessFile f);
 }
 
 FileHook? fileHook;
@@ -66,8 +69,7 @@ int fileSyncs = 0;
 
 void fileSync(RandomAccessFile f) {
   fileSyncs++;
-  fileHook?.beforeSync(f);
-  f.flushSync();
+  if (fileHook?.beforeSync(f) ?? true) f.flushSync();
 }
 
 /// The file's page space: allocate, read, write.

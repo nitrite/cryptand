@@ -606,5 +606,5 @@ class _FailNth implements FileHook {
   }
 
   @override
-  void beforeSync(RandomAccessFile f) {}
+  bool beforeSync(RandomAccessFile f) => true;
 }

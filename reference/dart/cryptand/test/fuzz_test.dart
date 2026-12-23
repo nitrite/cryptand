@@ -27,7 +27,13 @@ String tmp(String tag) {
 /// decoder.
 Future<Uint8List> fixtureImage(String path) async {
   final db = Database(
-      engine: Engine(pageSize: 4096, memtableEntries: 60, inlineMax: 256));
+      engine: Engine(
+          pageSize: 4096,
+          memtableEntries: 60,
+          inlineMax: 256,
+          // The image is written once per mutant; 64 MiB of empty segment each
+          // time took minutes on Windows.
+          vlogSegmentBytes: 1 << 20));
   final c = await db.createCollection('orders');
   final idx = await c.createIndex(['country']);
   const countries = ['de', 'fr', 'uk', 'in', 'us'];
@@ -55,7 +61,7 @@ Future<Uint8List> fixtureImage(String path) async {
 /// verifier walks structure and checksums, and the decoders that turn bytes
 /// into values only run when something reads.
 Future<int> readEverything(Uint8List mutant, String path) async {
-  File(path).writeAsBytesSync(mutant, flush: true);
+  File(path).writeAsBytesSync(mutant);
   final db = await DatabaseFile.open(path);
   try {
     return _readAll(db);
@@ -176,7 +182,7 @@ bool _pageDiffers(Uint8List a, Uint8List b, int page, int pageSize) {
 }
 
 Future<bool> _opens(Uint8List image, String path) async {
-  File(path).writeAsBytesSync(image, flush: true);
+  File(path).writeAsBytesSync(image);
   try {
     // M5: segments are read on demand, so read them all, as the eager open
     // did: the container gate is crossed when a segment is fetched.
