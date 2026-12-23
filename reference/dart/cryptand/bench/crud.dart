@@ -117,7 +117,7 @@ void main(List<String> args) async {
 
   // Drain compaction before every measured phase: a phase that reads what it
   // just wrote measures the memtable, not the engine.
-  db.engine.drainCompaction();
+  db.engine.maybeCompact();
   await DatabaseFile.save(db, path);
   row('create_bytes_device_per_op', f(File(path).lengthSync() / n, 1),
       'bytes/op',
@@ -165,7 +165,7 @@ void main(List<String> args) async {
   report('update', updLat, db.engine.store.pageReads, updates,
       usw.elapsedMicroseconds / 1e6);
 
-  db.engine.drainCompaction();
+  db.engine.maybeCompact();
 
   // ------------------------------------------------------------------
   // D — delete. A tombstone, so it is a write and not a reclaim.
@@ -191,7 +191,7 @@ void main(List<String> args) async {
     throw StateError('the delete phase deleted nothing');
   }
 
-  db.engine.drainCompaction();
+  db.engine.maybeCompact();
 
   // ------------------------------------------------------------------
   // The mixed phase — 70 % read, 20 % update, 5 % insert, 5 % delete,

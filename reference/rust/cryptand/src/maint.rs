@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use crate::error::{corrupt, invalid, Result};
 use crate::segment::{internal_key, op, value_kind, SegRecord};
-use crate::vlog::{self, Tier, VlogPointer, DATA_OFFSET};
+use crate::vlog::{self, Stream, VlogPointer, DATA_OFFSET};
 
 use super::engine::{CompactionJob, Engine, MemEntry, StoreEvent};
 
@@ -275,7 +275,7 @@ impl Engine {
 
     /// The maintenance loop, run by the committer after step G. `unlimited`
     /// is `compact()`'s mode.
-    pub(crate) fn maintain(&mut self) -> Result<()> {
+    pub fn maintain(&mut self) -> Result<()> {
         if self.in_maint || self.read_only {
             return Ok(());
         }
@@ -566,7 +566,7 @@ impl Engine {
             let old = VlogPointer { segment_id: j.victim, offset, len };
             let info = self.record_info(&old)?;
             let s2 = self.allocate_seq(1);
-            let np = self.append_into(Tier::Cold, info.tree_id, s2, info.rflags, &info.key, &info.stored)?;
+            let np = self.append_into(Stream::Survivor, info.tree_id, s2, info.rflags, &info.key, &info.stored)?;
             self.counters.write_amp_gc += np.len as u64;
             // vlog_move: conditional on the entry still being `expect`.
             if let Some(cur) = self.current_entry(&uk)? {

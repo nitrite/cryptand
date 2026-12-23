@@ -133,7 +133,7 @@ public final class Superblock {
     /** Advisory. A reader uses the stored constants, never this. */
     public int profile = Profile.CUSTOM.id();
     public int overlapBound;
-    public int localityDebtPct;
+    public int maintPace;
     /** Offset 221: value-log record codec, 0 when {@code cipher != 0} (04 §6.2). */
     public int valueCodec;
     /** Offset 222: compaction jobs picked together, 1..16 (04 §5.4). */
@@ -179,7 +179,7 @@ public final class Superblock {
         sb.filterBitsUpper = p.filterBitsUpper();
         sb.filterBitsLast = p.filterBitsLast();
         sb.vlogSpaceTargetPct = p.vlogSpaceTargetPct();
-        sb.localityDebtPct = p.localityDebtPct();
+        sb.maintPace = p.maintPace();
         sb.readaheadWindow = p.readaheadWindow();
         sb.pageCodec = p.pageCodec();
         sb.valueCodec = p.valueCodec();
@@ -219,7 +219,7 @@ public final class Superblock {
         w.u8(fanout).u8(l0Trigger).u8(tierWidth).u8(memtableShards);
         w.u32(vlogMin).u32(blobThreshold).u32(vlogSegmentBytes).u32(vlogSpaceTargetPct);
         w.u64(liveKeyBytes).u64(liveValueBytes);
-        w.u8(profile).u8(overlapBound).u8(localityDebtPct).u8(filterBitsUpper).u8(filterBitsLast);
+        w.u8(profile).u8(overlapBound).u8(maintPace).u8(filterBitsUpper).u8(filterBitsLast);
         w.u8(valueCodec).u8(compactionJobs).u8(0); // 223 reserved
         w.u32(readaheadWindow).u32(segmentTargetBytes);
         w.u64(checkpointRoot).u64(changefeedRoot);
@@ -392,7 +392,7 @@ public final class Superblock {
         sb.liveValueBytes = r.u64();
         sb.profile = r.u8();
         sb.overlapBound = r.u8();
-        sb.localityDebtPct = r.u8();
+        sb.maintPace = r.u8();
         sb.filterBitsUpper = r.u8();
         sb.filterBitsLast = r.u8();
         sb.valueCodec = r.u8();

@@ -7,12 +7,8 @@
 ///
 /// This file is the proof of the second half. Every prediction this project has
 /// measured — P1, P4, P5, P6, P8, P10, P11 — was read off one of these
-/// counters, and the two the chapter singles out are the two that caught real
-/// defects:
+/// counters, and one caught a real defect:
 ///
-///   * **`locality_debt`** had to be redefined over *surplus runs* after the
-///     flag-based definition read 0 % on a database whose scans had already
-///     decayed 2.14× (`04-segments.md` §6.9);
 ///   * **`value_reads_per_scanned_row`** is what distinguishes a working
 ///     clustering from a broken one, measured 0.100 against 1.038.
 ///
@@ -41,9 +37,7 @@ final class Metrics {
     required this.allocatedBytes,
     required this.vlogLiveBytes,
     required this.vlogAllocatedBytes,
-    required this.localityDebt,
     required this.vlogLiveRuns,
-    required this.vlogIdealRuns,
     required this.pinnedBySnapshots,
     required this.pinnedByCheckpoints,
     required this.spaceUsed,
@@ -85,10 +79,8 @@ final class Metrics {
 
   /// §6: "**This is the number that predicts scan decay**, and it has to be
   /// the run-based definition."
-  final double localityDebt;
 
   final int vlogLiveRuns;
-  final int vlogIdealRuns;
   final int pinnedBySnapshots;
   final int pinnedByCheckpoints;
 
@@ -163,9 +155,7 @@ final class Metrics {
         'allocated_bytes': allocatedBytes,
         'vlog_live_bytes': vlogLiveBytes,
         'vlog_allocated_bytes': vlogAllocatedBytes,
-        'locality_debt': localityDebt,
         'vlog_live_runs': vlogLiveRuns,
-        'vlog_ideal_runs': vlogIdealRuns,
         'pinned_by_snapshots': pinnedBySnapshots,
         'pinned_by_checkpoints': pinnedByCheckpoints,
         'space_used': spaceUsed,
@@ -203,9 +193,7 @@ final class Metrics {
     'allocated_bytes',
     'vlog_live_bytes',
     'vlog_allocated_bytes',
-    'locality_debt',
     'vlog_live_runs',
-    'vlog_ideal_runs',
     'pinned_by_snapshots',
     'pinned_by_checkpoints',
     'space_used',
@@ -280,7 +268,7 @@ extension EngineMetrics on Engine {
           ? 1
           : vlog.allocatedBytes / vlog.liveBytes,
       writeAmpKeyIndex: 1,
-      writeAmpGc: coldCollections.toDouble(),
+      writeAmpGc: vlogCollections.toDouble(),
       backpressureDelayMs: bp.delayMs,
       backpressureCause: bp.cause,
       // §6: "count and total duration of foreground stalls". Real, from the
@@ -290,9 +278,7 @@ extension EngineMetrics on Engine {
       allocatedBytes: vlog.allocatedBytes + keyBytes,
       vlogLiveBytes: vlog.liveBytes,
       vlogAllocatedBytes: vlog.allocatedBytes,
-      localityDebt: vlog.localityDebt,
       vlogLiveRuns: vlog.liveSegments,
-      vlogIdealRuns: vlog.idealSegments,
       pinnedBySnapshots: pinnedBySnapshots,
       // A checkpoint pins exactly as a live reader does (`13` §1), and the
       // measured pinned bytes already include whatever holds the watermark

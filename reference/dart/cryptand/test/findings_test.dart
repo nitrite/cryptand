@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
 import 'package:cryptand/src/cow.dart' show FileHook, fileHook;
+import 'package:cryptand/src/engine.dart' show EngineConvert;
 import 'package:test/test.dart';
 
 const int t = 17;
@@ -171,9 +172,7 @@ void main() {
     await e.flush();
     final l0 = e.refsAt(0);
     expect(l0.length, 1);
-    final job = e.beginCompaction(l0, e.lastLevel)!;
-    while (!e.stepCompaction(job)) {}
-    e.finishCompaction(job);
+    e.mergeSync(l0, e.lastLevel);
     expect(e.get(t, const CNitriteId(550)), isNull);
     expect(e.scanTree(t).length, 1);
   });
@@ -186,7 +185,7 @@ void main() {
     final s = e.snapshot();
     await e.removeRange(t, const CNitriteId(0), const CNitriteId(10));
     await e.compact();
-    e.collectWhileOverDebt();
+    await e.collect();
     expect(e.get(t, const CNitriteId(5)), isNull);
     expect(e.get(t, const CNitriteId(5), at: s), isNull);
     expect(e.scanTree(t), isEmpty);
@@ -200,7 +199,7 @@ void main() {
     e.snapshot();
     await e.put(t + 1, const CNitriteId(2), big(7));
     await e.compact();
-    e.collectWhileOverDebt();
+    await e.collect();
     e.nowMs = 2000;
     expect(e.get(t, const CNitriteId(5)), isNull);
   });
@@ -287,13 +286,13 @@ void main() {
       await e.compact();
     }
     // Overwrite half so collection has dead records to drop.
-    final before = e.coldCollections;
+    final before = e.vlogCollections;
     for (var k = 0; k < 120; k += 2) {
       await e.put(t, CNitriteId(k), v(k));
     }
     await e.flush();
     await e.compact();
-    expect(e.coldCollections, greaterThan(before), reason: 'nothing collected');
+    expect(e.vlogCollections, greaterThan(before), reason: 'nothing collected');
     for (var i = 0; i < 4; i++) {
       await e.commit();
     }
@@ -425,7 +424,7 @@ void main() {
     await e.commit(); // 2.0: compact() is not a commit (10 §6.2)
     await e.compact();
     final s = e.snapshot();
-    final before = e.coldCollections;
+    final before = e.vlogCollections;
     for (var round = 2; round < 6; round++) {
       for (var i = 0; i < 60; i++) {
         await e.put(t, CNitriteId(i), big(round));
@@ -433,7 +432,7 @@ void main() {
       await e.commit();
       await e.compact();
     }
-    expect(e.coldCollections, greaterThan(before), reason: 'nothing collected');
+    expect(e.vlogCollections, greaterThan(before), reason: 'nothing collected');
     for (var i = 0; i < 60; i++) {
       expect(e.get(t, CNitriteId(i), at: s), big(1), reason: 'snapshot $i');
       expect(e.get(t, CNitriteId(i)), big(5), reason: 'current $i');
@@ -578,18 +577,6 @@ void main() {
     expect(db.catalog.allBuilds, lessThan(10));
   });
 
-  test('F-209: values that pack three to a run read inside the debt bound', () async {
-    // Scaled bigdoc: 256 KiB values frame to just over a quarter of a 1 MiB
-    // run, so the fewest runs hold three each.
-    final e = Engine(vlogSegmentBytes: 1 << 20);
-    for (var i = 0; i < 64; i++) {
-      await e.put(16, CNitriteId(i), Uint8List(256 << 10)..fillRange(0, 256 << 10, i));
-      await e.commit();
-    }
-    await e.compact();
-    // 20.3 % when ideal_runs divided by vlog_segment_bytes.
-    expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct));
-  });
 }
 
 class _FailNth implements FileHook {

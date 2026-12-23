@@ -129,6 +129,7 @@ public final class Repair {
     public static int rebuildManifest(Engine engine) {
         engine.lockStructure();
         try {
+            engine.abandonRunning(); // F-280: planned against the manifest replaced here
             Pager pager = engine.pager();
             Manifest manifest = engine.manifest();
             for (SegmentMeta m : manifest.all()) {

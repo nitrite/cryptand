@@ -80,7 +80,7 @@ Future<Shape> run(int docs,
   // `flush` only does `compaction_step_bytes` of it on the caller's thread
   // (spec/04-segments.md section 5.2), so a benchmark that wants the settled
   // shape has to ask for it.
-  e.drainCompaction();
+  e.maybeCompact();
 
   final shape = StringBuffer();
   for (var l = 0; l <= e.lastLevel; l++) {

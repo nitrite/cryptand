@@ -38,7 +38,6 @@ class TransactionTest {
     private static Engine.Options options() {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 64;
         o.durability = Superblock.Durability.OS;
         return o;
     }

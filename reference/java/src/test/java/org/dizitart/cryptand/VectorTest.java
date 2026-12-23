@@ -13,7 +13,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,7 +30,6 @@ class VectorTest {
     private static Engine.Options options() {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 64;
         o.durability = Superblock.Durability.OS;
         return o;
     }

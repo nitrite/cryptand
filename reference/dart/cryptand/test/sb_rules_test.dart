@@ -99,8 +99,7 @@ void main() {
     final store = PageStore(pageSize: 4096)..commitId = 7;
     final seg = VlogSegment(
         id: 1,
-        tier: VlogTier.hot,
-        heatClass: 0,
+        stream: VlogStream.write,
         pageSize: 4096,
         capacity: 4 * 4096 - VlogSegment.dataOffset,
         store: store);

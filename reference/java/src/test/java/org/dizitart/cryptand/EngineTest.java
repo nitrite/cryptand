@@ -14,7 +14,6 @@ import org.dizitart.cryptand.ops.Verify;
 import org.dizitart.cryptand.value.Value;
 
 import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -55,7 +54,6 @@ class EngineTest {
     private static Engine.Options options() {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 64;
         // `os` rather than `sync`: these tests are about semantics, and on a
         // spinning or external volume an fsync per commit turns a 150 ms suite
         // into a 60 s one without covering one extra branch. The durability
@@ -92,7 +90,6 @@ class EngineTest {
     @DisplayName("compact() writes the data once, and the cache drops what it freed")
     void compactWritesOnce(@TempDir Path dir) {
         Engine.Options o = options();
-        o.memtableEntries = 1 << 20;
         try (Engine e = Engine.create(dir.resolve("once.cryptand"), o)) {
             byte[] doc = new byte[600];
             for (int i = 0; i < 4000; i++) {
@@ -169,7 +166,6 @@ class EngineTest {
      * on the run its inputs left, part of that run then taken by a later flush.
      */
     private static void shrinkRelocates(Path path, Engine.Options o, int size) {
-        o.memtableEntries = 1 << 20;
         try (Engine e = Engine.create(path, o)) {
             for (int i = 0; i < 4000; i++) {
                 e.batch().put(TREE, key(i), doc(0, size)).commit();
@@ -247,16 +243,6 @@ class EngineTest {
      * <em>safe</em> — every value survives. This one asserts it makes
      * <em>progress</em>, and the two fail in opposite directions: a GC that
      * collects nothing passes every safety check ever written.
-     *
-     * <p>It exists because {@code Vlog.recomputeLiveness} now scans without
-     * holding the value-log monitor, and adds back everything appended while it
-     * scanned. That correction is deliberately conservative — {@code
-     * 04-segments.md} §6.7 lets statistics overstate liveness and never
-     * understate it — and the risk it carries is exactly this: liveness that is
-     * always overstated is liveness that never falls below the collection
-     * threshold. The correction applies only to the <strong>open</strong>
-     * segment, which is the one being appended to and the one GC would not pick
-     * anyway, but "would not" is an argument and this is a measurement.
      */
     @Test
     @DisplayName("collection reclaims value-log space, not merely preserves it")
@@ -268,10 +254,6 @@ class EngineTest {
         // seals, and measures nothing at all.
         Engine.Options o = options();
         o.profile = Profile.MOBILE;
-        // The control below measures bytes still in the value log; a background
-        // collector that reclaims first under load shrinks them, and the
-        // control then fails on scheduling, not liveness.
-        o.backgroundCompaction = false;
         int rows = 150;
         try (Engine e = Engine.create(dir.resolve("gcspace.cryptand"), o)) {
             Random rnd = new Random(11);
@@ -295,17 +277,11 @@ class EngineTest {
                     e.batch().put(TREE, key(i), big.clone()).commit();
                 }
             }
-            // F-237: no `compact()` here: it now promotes and reclaims the hot
-            // run, leaving no dead space for this liveness check to see.
+            // No `compact()` here: it reclaims the dead space this check reads.
             e.commitNow();
 
-            // Recompute, then ask what it concluded. **A counter, not a
-            // reclaim**: whether the collector has actually freed a segment by
-            // the time this line runs depends on the background compactor, and
-            // an assertion on that measures the scheduler
-            // (`design/performance-model.md` §8). What is deterministic is the
-            // liveness it computes, and that is the thing the correction above
-            // could break.
+            // A counter, not a reclaim: the liveness is deterministic, when a
+            // segment is freed is not.
             e.maintain();
             long live = 0;
             long total = 0;
@@ -334,56 +310,6 @@ class EngineTest {
             }
             Verify.Report r = Verify.run(e);
             assertTrue(r.of(Verify.Kind.CORRUPTION).isEmpty(), r.toString());
-        }
-    }
-
-    /**
-     * F-052: a foreground append that overflows the open segment seals it
-     * while {@code recomputeLiveness} walks without the lock. The records
-     * appended between the snapshot and the seal were neither walked nor
-     * credited, and the recount's overwrite understated the sealed segment.
-     */
-    @Disabled("1.x vlog machinery; CFF 2.0 accounting/collection (N3) replaces it")
-    @Test
-    @DisplayName("F-052: a segment sealed during the liveness recount is not understated")
-    void livenessRecountSurvivesSeal(@TempDir Path dir) {
-        Engine.Options o = options();
-        o.profile = Profile.MOBILE;
-        o.backgroundCompaction = false;
-        try (Engine e = Engine.create(dir.resolve("f052.cryptand"), o)) {
-            byte[] big = new byte[2000];
-            for (int i = 0; i < 10; i++) {
-                e.batch().put(TREE, key(i), big.clone()).commit();
-            }
-            e.commitNow();
-            java.util.Set<Long> before = new java.util.HashSet<>();
-            for (org.dizitart.cryptand.lsm.VlogStats st : e.vlog().allStats()) {
-                if (st.sealed) {
-                    before.add(st.segmentId);
-                }
-            }
-            boolean[] fired = {false};
-            // Every record counts as live, so a correct recount of a sealed
-            // segment declares all of its bytes.
-            e.vlog().recomputeLiveness((treeId, k, seg, off) -> {
-                if (!fired[0]) {
-                    fired[0] = true;
-                    // MOBILE segments are 4 MiB: 3 000 x 2 000 B overflows one.
-                    for (int i = 0; i < 3000; i++) {
-                        e.batch().put(TREE, key(1000 + i), big.clone()).commit();
-                    }
-                }
-                return true;
-            });
-            boolean checked = false;
-            for (org.dizitart.cryptand.lsm.VlogStats st : e.vlog().allStats()) {
-                if (st.sealed && !before.contains(st.segmentId)) {
-                    checked = true;
-                    assertTrue(st.liveBytes >= st.bytes, "segment " + st.segmentId
-                            + " declares " + st.liveBytes + " live of " + st.bytes);
-                }
-            }
-            assertTrue(checked, "the fixture sealed no segment during the recount");
         }
     }
 

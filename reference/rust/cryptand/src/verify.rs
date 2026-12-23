@@ -330,7 +330,7 @@ impl EngineVerify for Engine {
                 Err(e) => r.add(Class::Corruption, format!("value-log segment {id}: {e}")),
                 Ok(h) => {
                     if h.segment_id != s.segment_id
-                        || h.tier as u8 != s.tier
+                        || h.stream as u8 != s.stream
                     {
                         r.add(
                             Class::Corruption,
@@ -339,50 +339,6 @@ impl EngineVerify for Engine {
                             ),
                         );
                     }
-                }
-            }
-            // §9 — a segment marked `clustered` really is in key order.
-            // Per segment, never from `cipher` (14 §5.2, F-073).
-            if s.clustered && !self.vlog_encrypted(id)? {
-                let mut off = 0u64;
-                let mut prev: Option<Vec<u8>> = None;
-                while off < s.bytes {
-                    let at = s.start_page * self.pager.page_size as u64
-                        + vlog::DATA_OFFSET as u64
-                        + off;
-                    let want = ((s.bytes - off) as usize).min(1 << 20);
-                    let mut raw = self.pager.read_at(at, want)?;
-                    // F-206: a record longer than the 1 MiB window (a 16 MB
-                    // document) is read whole, not reported as cut short.
-                    if let Ok((len, n)) = crate::varint::get_uvar(&raw) {
-                        let whole = (len as usize).saturating_add(n);
-                        if whole > raw.len() && (whole as u64) <= s.bytes - off {
-                            raw = self.pager.read_at(at, whole)?;
-                        }
-                    }
-                    let rec = match vlog::decode_record(self.vlog_seed_of(id)?, &raw, false) {
-                        Ok(x) => x,
-                        Err(e) => {
-                            r.add(Class::Corruption, format!("value-log segment {id}: {e}"));
-                            break;
-                        }
-                    };
-                    let k = {
-                        let mut v = rec.tree_id.to_be_bytes().to_vec();
-                        v.extend_from_slice(&rec.key);
-                        v
-                    };
-                    if let Some(p) = &prev {
-                        if p > &k {
-                            r.add(
-                                Class::Corruption,
-                                format!("value-log segment {id} is marked clustered but is not in key order"),
-                            );
-                            break;
-                        }
-                    }
-                    prev = Some(k);
-                    off += rec.total_len as u64;
                 }
             }
             match extent_pages(s.start_page, s.pages as u64, self.pager.page_count) {

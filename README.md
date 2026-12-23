@@ -117,12 +117,10 @@ Seven decisions, in `design/architecture.md`:
 6. **The on-disk value layout is the memory layout.** Reading one field is a
    binary search and a slice, not a deserialization — and field names live once
    per tree, not once per document.
-7. **Clustering is structural, not scheduled.** The value log has a hot tier and
-   a cold tier; surviving values are promoted into the cold tier *during
-   last-level compaction, which already runs in key order* — so the cold log is
-   key-clustered for free. Scan locality is a property of the design, enforced
-   by a bounded `locality_debt` MUST and a mandatory aged-scan test, not a
-   background chore an implementation might skip.
+7. **One scheduler, one value log.** Flush, compaction and value-log collection
+   run in one loop inside a commit, paid for by the bytes written, with the same
+   picks in every implementation. The log has two append streams, new writes and
+   collection survivors; survivors are written in key order.
 8. **Security is a property of the file, not a wrapper on it.** Authenticated
    encryption over every page and record; a wrapped master key so changing a
    password costs 32 bytes instead of a rewrite; an authenticated superblock, so

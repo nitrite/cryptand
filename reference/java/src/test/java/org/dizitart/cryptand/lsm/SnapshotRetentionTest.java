@@ -17,7 +17,6 @@ class SnapshotRetentionTest {
         AtomicLong clock = new AtomicLong(10_000);
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
-        o.backgroundCompaction = false;
         o.clock = clock::get;
         Engine e = Engine.create(dir.resolve("r.cff"), o);
         byte[] k = "k".getBytes(), v = "v".getBytes();

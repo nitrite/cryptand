@@ -1,13 +1,11 @@
 package org.dizitart.cryptand.lsm;
 
 import org.dizitart.cryptand.CorruptionException;
-import org.dizitart.cryptand.container.BtreePage;
 import org.dizitart.cryptand.container.PageHeader;
 import org.dizitart.cryptand.container.PageTree;
 import org.dizitart.cryptand.container.Pager;
 import org.dizitart.cryptand.container.Superblock;
 import org.dizitart.cryptand.crypto.FileCipher;
-import org.dizitart.cryptand.key.Ikey;
 import org.dizitart.cryptand.util.ByteReader;
 import org.dizitart.cryptand.value.Cve;
 
@@ -20,13 +18,13 @@ import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * The two-tier value log — {@code spec/04-segments.md} §6.
+ * The value log and its two append streams — {@code spec/04-segments.md} §6.
  *
  * <p>Writers <strong>reserve, then write directly</strong>: a writer takes a
  * byte range with one {@code fetch_add} on the open segment's tail counter and
  * writes its whole batch at that offset. There is no shared write buffer and no
  * writer lock, so the number of open segments is bounded by the number of
- * <em>heat classes</em> rather than by the number of writer threads, and
+ * <em>streams</em> rather than by the number of writer threads, and
  * concurrent writers never touch the same bytes.
  *
  * <p>A crash can leave a reserved-but-unwritten hole below the tail. That is
@@ -40,10 +38,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * instance.</strong>
  *
  * <p>Two threads reach the value log. The committer calls {@link #append} from
- * {@code Engine.commitBatch}, which takes <em>no</em> structural lock; the
- * compactor calls {@link #appendCold} from {@code Engine.compactOnce}, which
- * holds {@code structure}. So the shared state here — the {@code hot} and
- * {@code known} maps, each {@code Open}'s watermark bookkeeping, and its
+ * {@code Engine.commitBatch}, which takes <em>no</em> structural lock; a
+ * collection job calls it holding {@code structure}. So the shared state here —
+ * the {@code open} segments and the {@code known} map, each {@code Open}'s watermark bookkeeping, and its
  * {@code completed} {@code TreeMap} — was mutated concurrently with no lock at
  * all.
  *
@@ -92,10 +89,6 @@ public final class Vlog {
         /** What the last publish already folded into tree 7, so a republish adds a delta. */
         long publishedLiveBytes;
         long publishedLiveRecords;
-        byte[] minKey;
-        byte[] maxKey;
-        boolean sorted = true;
-        byte[] lastSortKey;
 
         Open(VlogSegment seg) {
             this.seg = seg;
@@ -141,8 +134,8 @@ public final class Vlog {
     private final PageTree statsTree;
     private final int segmentBytes;
     private final AtomicLong nextSegmentId;
-    private final Map<Integer, Open> hot = new HashMap<>();
-    private Open cold;
+    /** The open segment of each stream (04 §6.1), by stream code. */
+    private final Open[] open = new Open[2];
     private final Map<Long, VlogSegment> known = new HashMap<>();
     private long createdSeq;
     /** Whether anything has been appended since the committer's last barrier. */
@@ -304,18 +297,9 @@ public final class Vlog {
         }
     }
 
-    /** Appends one record to the hot tier, routed by heat class. */
-    public VlogPointer append(VlogSegment.Record rec, int heatClass) {
-        return write(reserve(true, heatClass, rec), rec);
-    }
-
-    /**
-     * Appends to the cold tier. Used by promotion during last-level compaction
-     * (§6.3) and by a bulk writer with a sorted batch (§6.3's last bullet),
-     * which may skip the hot tier and the promotion write entirely.
-     */
-    public VlogPointer appendCold(VlogSegment.Record rec) {
-        return write(reserve(false, 0, rec), rec);
+    /** Appends one record to {@code stream} (04 §6.1). */
+    public VlogPointer append(int stream, VlogSegment.Record rec) {
+        return write(reserve(stream, rec), rec);
     }
 
     /**
@@ -383,13 +367,16 @@ public final class Vlog {
      * {@code allocateNonce} is shared state of its own.
      */
     private synchronized Reservation reserve(
-            boolean hotTier, int heatClass, VlogSegment.Record rec) {
+            int stream, VlogSegment.Record rec) {
         int treeId = rec.treeId();
         byte[] cke = rec.key();
-        if ((hotTier ? hot.get(heatClass) == null : cold == null) && awaitPublish()) {
-            return reserve(hotTier, heatClass, rec);
+        if (open[stream] == null && awaitPublish()) {
+            return reserve(stream, rec);
         }
-        Open open = hotTier ? openHot(heatClass) : openCold();
+        if (this.open[stream] == null) {
+            this.open[stream] = allocate(stream, 0);
+        }
+        Open open = this.open[stream];
         // The size has to be known before the reservation, because the
         // reservation fixes the offset and §5.3 puts the offset in the nonce.
         // The segment's own framing, never the key in hand (14 §5.2).
@@ -406,22 +393,17 @@ public final class Vlog {
             // contiguous watermark exists to tolerate.
             open.tail.addAndGet(-size);
             if (awaitPublish()) {
-                return reserve(hotTier, heatClass, rec);
+                return reserve(stream, rec);
             }
             seal(open);
             // F-097: `seal` drains, and draining waits, which lets a second
             // writer that overflowed the same segment seal it too. Only the
             // first replaces it: a second fresh segment would orphan the
             // first one's records, never published to tree 7.
-            boolean cold = open.seg.tier == VlogSegment.TIER_COLD;
-            if (cold) {
-                if (this.cold == open) {
-                    openCold(true, size);
-                }
-            } else if (hot.get(open.seg.heatClass) == open) {
-                openHot(open.seg.heatClass, true, size);
+            if (this.open[stream] == open) {
+                this.open[stream] = allocate(stream, size);
             }
-            return reserve(!cold, open.seg.heatClass, rec);
+            return reserve(stream, rec);
         }
         byte[] record = !enc
                 ? clear
@@ -435,17 +417,6 @@ public final class Vlog {
         open.liveRecords++;
         open.liveRaw += rec.key().length + rec.value().length;
 
-        byte[] sortKey = Ikey.userKey(treeId, cke);
-        if (open.lastSortKey != null && BtreePage.memcmp(open.lastSortKey, sortKey) > 0) {
-            open.sorted = false;
-        }
-        open.lastSortKey = sortKey;
-        if (open.minKey == null || BtreePage.memcmp(sortKey, open.minKey) < 0) {
-            open.minKey = sortKey;
-        }
-        if (open.maxKey == null || BtreePage.memcmp(sortKey, open.maxKey) > 0) {
-            open.maxKey = sortKey;
-        }
         return new Reservation(open, offset, end, size, record);
     }
 
@@ -462,35 +433,7 @@ public final class Vlog {
         notifyAll();
     }
 
-    private Open openHot(int heatClass) {
-        return openHot(heatClass, false, 0);
-    }
-
-    private Open openHot(int heatClass, boolean fresh, long need) {
-        Open o = hot.get(heatClass);
-        if (o == null || fresh) {
-            o = allocate(VlogSegment.TIER_HOT, heatClass, need);
-            hot.put(heatClass, o);
-        }
-        return o;
-    }
-
-    private Open openCold() {
-        return openCold(false);
-    }
-
-    private Open openCold(boolean fresh) {
-        return openCold(fresh, 0);
-    }
-
-    private Open openCold(boolean fresh, long need) {
-        if (cold == null || fresh) {
-            cold = allocate(VlogSegment.TIER_COLD, VlogSegment.HEAT_FIRST, need);
-        }
-        return cold;
-    }
-
-    private Open allocate(int tier, int heatClass, long need) {
+    private Open allocate(int stream, long need) {
         int pageSize = pager.pageSize();
         // 04 §6.2 (CFF 2.0): ceil(vlog_segment_bytes / page_size) pages, or
         // enough for the one record that does not fit that.
@@ -504,8 +447,7 @@ public final class Vlog {
         s.createdSeq = nextSeq.getAsLong();
         s.dataOffset = VlogSegment.DATA_OFFSET;
         s.capacity = (long) pages * pageSize - s.dataOffset;
-        s.tier = tier;
-        s.heatClass = heatClass;
+        s.stream = stream;
         s.encrypted = seals() ? 1 : 0;
         s.codec = seals() ? Superblock.Codec.NONE : valueCodec;
         s.nonceBase = seals() ? cipher.allocateNonce() : 0;
@@ -728,7 +670,7 @@ public final class Vlog {
      * fall in the same page".
      *
      * <p>Sorting turns scattered reads into mostly-sequential ones and, over a
-     * {@code clustered} cold segment, into strictly sequential ones. Coalescing
+     * SURVIVOR segment, into strictly sequential ones. Coalescing
      * is what turns a scan of separated values from one I/O per row into one
      * per page — the difference between {@code value_reads_per_scanned_row} of
      * 1.0 and of 0.1, which is the number §6 makes mandatory.
@@ -906,13 +848,23 @@ public final class Vlog {
         return openOf(id) != null;
     }
 
+    private List<Open> opens() {
+        List<Open> out = new ArrayList<>(2);
+        for (Open o : open) {
+            if (o != null) {
+                out.add(o);
+            }
+        }
+        return out;
+    }
+
     private Open openOf(long id) {
-        for (Open o : hot.values()) {
+        for (Open o : opens()) {
             if (o.seg.segmentId == id) {
                 return o;
             }
         }
-        return cold != null && cold.seg.segmentId == id ? cold : null;
+        return null;
     }
 
     private long durableBytesOf(long id) {
@@ -978,11 +930,8 @@ public final class Vlog {
     }
 
     public synchronized void publishStats() {
-        for (Open o : hot.values()) {
+        for (Open o : opens()) {
             publish(o, false);
-        }
-        if (cold != null) {
-            publish(cold, false);
         }
         foldPending();
     }
@@ -1078,17 +1027,13 @@ public final class Vlog {
         for (VlogStats s : out) {
             have.add(s.segmentId);
         }
-        List<Open> opens = new ArrayList<>(hot.values());
-        if (cold != null) {
-            opens.add(cold);
-        }
-        for (Open o : opens) {
+        for (Open o : opens()) {
             if (!have.contains(o.seg.segmentId)) { // opened since the last commit
                 VlogStats s = new VlogStats();
                 s.segmentId = o.seg.segmentId;
                 s.startPage = o.seg.startPage;
                 s.pages = o.seg.pages;
-                s.tier = o.seg.tier;
+                s.stream = o.seg.stream;
                 out.add(s);
             }
         }
@@ -1135,11 +1080,8 @@ public final class Vlog {
         for (VlogStats s : allStats()) {
             t += s.liveRaw;
         }
-        for (Open o : hot.values()) {
+        for (Open o : opens()) {
             t += o.liveRaw - o.publishedLiveRaw;
-        }
-        if (cold != null) {
-            t += cold.liveRaw - cold.publishedLiveRaw;
         }
         for (long[] d : pendingDead.values()) {
             t -= d[1];
@@ -1186,18 +1128,8 @@ public final class Vlog {
         o.publishedLiveRecords = o.liveRecords;
         o.publishedLiveRaw = o.liveRaw;
         foldDead(s);
-        s.tier = o.seg.tier;
-        s.heat = o.seg.heatClass;
+        s.stream = o.seg.stream;
         s.createdSeq = o.seg.createdSeq;
-        if (sealNow) {
-            // §6.2: `clustered` is known only at seal, and an implementation
-            // MUST set it only when the ordering actually holds.
-            s.clustered = o.sorted && o.seg.tier == VlogSegment.TIER_COLD;
-            if (s.clustered) {
-                s.minKey = o.minKey;
-                s.maxKey = o.maxKey;
-            }
-        }
         statsTree.put(s.key(), Cve.encode(s.toValue()));
     }
 
@@ -1292,21 +1224,14 @@ public final class Vlog {
      */
     public synchronized void abandonEmptyOpen() {
         List<Open> empty = new ArrayList<>();
-        for (Open o : hot.values()) {
+        for (Open o : opens()) {
             if (o.tail.get() == o.seg.dataOffset && statsTree.get(VlogStats.key(o.seg.segmentId)) == null) {
                 empty.add(o);
             }
         }
-        if (cold != null && cold.tail.get() == cold.seg.dataOffset
-                && statsTree.get(VlogStats.key(cold.seg.segmentId)) == null) {
-            empty.add(cold);
-        }
         empty.sort((a, b) -> Long.compare(b.seg.startPage, a.seg.startPage)); // the tail unwinds
         for (Open o : empty) {
-            hot.values().remove(o);
-            if (cold == o) {
-                cold = null;
-            }
+            open[o.seg.stream] = null;
             known.remove(o.seg.segmentId);
             pager.abandonExtent(o.seg.startPage, o.seg.pages);
         }
@@ -1318,10 +1243,7 @@ public final class Vlog {
      */
     public synchronized List<VlogSegment> openSegments() {
         List<VlogSegment> out = new ArrayList<>();
-        hot.values().forEach(o -> out.add(o.seg));
-        if (cold != null) {
-            out.add(cold.seg);
-        }
+        opens().forEach(o -> out.add(o.seg));
         return out;
     }
 
@@ -1337,7 +1259,7 @@ public final class Vlog {
     }
 
     /**
-     * F-239: {@link #walk} from {@code from} (a record start, or 0 for the
+     * F-239: a walk from {@code from} (a record start, or 0 for the
      * first), stopping at the first record start at or past
      * {@code from + budget}, so a pass over one segment can be split into
      * steps.
@@ -1361,32 +1283,6 @@ public final class Vlog {
         return at < 0 ? -1 : at >= end ? Long.MAX_VALUE : at;
     }
 
-    public synchronized List<VlogStats> allStats() {
-        foldPending(); // 04 §6.7: what the schedule reads includes writes not yet committed
-        List<VlogStats> out = new ArrayList<>();
-        for (Map.Entry<byte[], byte[]> e : statsTree.map().entrySet()) {
-            out.add(VlogStats.fromValue(e.getKey(), Cve.decode(e.getValue())));
-        }
-        return out;
-    }
-
-    /**
-     * Recomputes every segment's liveness exactly, by walking its records and
-     * asking the trees.
-     *
-     * <p>§6.7 allows this explicitly — "a verifier can recompute it exactly" —
-     * and it is used here in preference to an incremental counter. An
-     * incremental one has to be decremented once and only once per record, from
-     * three places (compaction dropping a version, promotion retiring a hot
-     * copy, GC retiring a whole run), and a double decrement clamps the count to
-     * zero, which makes a fully live run look collectable and a healthy database
-     * look 100 % in debt. It was wrong twice before this replaced it.
-     *
-     * <p><em>ponytail: one pass over the value log per maintenance cycle.</em>
-     * The ceiling is the live value-log size; an incremental counter is the
-     * upgrade if a maintenance pass ever cannot afford the scan, and it needs
-     * the exact version to check itself against.
-     */
     /** One record of a walk: where it starts, how long it is, and what it holds. */
     public static final class Walked {
         private final long offset;
@@ -1434,61 +1330,6 @@ public final class Vlog {
         public String toString() {
             return "Walked[" + "offset=" + offset + ", " + "length=" + length + ", " + "record=" + record + "]";
         }
-    }
-
-    /**
-     * Walks a segment's records from {@code data_offset} to its durable
-     * watermark, stopping at the first one that does not decode.
-     *
-     * <p>Stopping rather than throwing is the whole point. A value-log segment
-     * another implementation wrote may end in bytes this one cannot frame — a
-     * reserved-but-unwritten hole below the tail (§6.2), or a watermark
-     * measured from a different origin — and none of the three callers here is
-     * doing anything that a short walk makes wrong: liveness may overstate,
-     * GC skips what it did not see, and clustering merges what it did.
-     *
-     * @return whether the walk reached the watermark
-     */
-    public synchronized boolean walk(VlogStats stats, java.util.function.Consumer<Walked> consumer) {
-        VlogSegment seg;
-        try {
-            seg = segment(stats.segmentId);
-        } catch (RuntimeException e) {
-            return false;
-        }
-        Open open = openOf(stats.segmentId);
-        long end = open != null ? open.watermark : seg.dataOffset + stats.bytes;
-        return walkTo(seg, end, consumer);
-    }
-
-    /**
-     * The body of {@link #walk}, with the end offset supplied and
-     * <strong>no lock held</strong>.
-     *
-     * <p>Everything below {@code end} is already written and never changes, so
-     * reading it needs no exclusion. That is what lets
-     * {@link #recomputeLiveness} scan a whole database without holding the
-     * monitor every foreground append needs.
-     */
-    private boolean walkTo(VlogSegment seg, long end, java.util.function.Consumer<Walked> consumer) {
-        return walkRange(seg, seg.dataOffset, end, end, consumer, false) >= 0;
-    }
-
-    /** {@link #walkTo} that does not decode record values. */
-    private boolean walkKeysTo(VlogSegment seg, long end, java.util.function.Consumer<Walked> consumer) {
-        return walkRange(seg, seg.dataOffset, end, end, consumer, true) >= 0;
-    }
-
-    /**
-     * {@link #walkTo} from an arbitrary record boundary, so a scan can stop and
-     * resume. {@code from} MUST be a record start — every caller gets one by
-     * stopping only after a whole record.
-     *
-     * @return whether the walk reached {@code end}
-     */
-    private boolean walkRange(VlogSegment seg, long from, long end,
-            java.util.function.Consumer<Walked> consumer) {
-        return walkRange(seg, from, end, end, consumer, false) >= 0;
     }
 
     /** Stops at the first record start at or past {@code limit}; returns it, or -1. */
@@ -1552,187 +1393,21 @@ public final class Vlog {
         return offset;
     }
 
-    /**
-     * Answers whether a value-log record is still referenced by any tree entry
-     * a reader can reach. See {@code Engine.livenessSeqs} for why "any" rather
-     * than "the current one".
-     */
-    @FunctionalInterface
-    public interface Liveness {
-        boolean referenced(int treeId, byte[] key, long segmentId, long offset);
+    public synchronized List<VlogStats> allStats() {
+        foldPending(); // 04 §6.7: what the schedule reads includes writes not yet committed
+        List<VlogStats> out = new ArrayList<>();
+        for (Map.Entry<byte[], byte[]> e : statsTree.map().entrySet()) {
+            out.add(VlogStats.fromValue(e.getKey(), Cve.decode(e.getValue())));
+        }
+        return out;
     }
 
     /**
-     * Recomputes every value-log segment's live bytes and records.
-     *
-     * <p><strong>This is the foreground's worst stall, and it is still here.</strong>
-     * It reads every record of every value-log segment while holding the
-     * monitor every append needs, so a {@code put} waits for the whole scan —
-     * against {@code 10-transactions.md} §2.2 ("An implementation MUST NOT make
-     * a {@code put} wait for a compaction except through explicit
-     * backpressure") and {@code 13-operations.md} §5 ("None may block longer
-     * than {@code max_foreground_stall_ms} per step"). Sampling the CRUD matrix
-     * found the main thread {@code BLOCKED} on this monitor with the compactor
-     * holding it here, and it is what puts Java's p99.9 in the hundreds of
-     * milliseconds against {@code desktop}'s 25 ms.
-     *
-     * <p>Two fixes were built and both were reverted, because each bought the
-     * stall back with a correctness violation that a test caught:
-     *
-     * <ul>
-     *   <li><strong>Scanning without the monitor</strong> (snapshot, scan,
-     *       apply) measured ~30x on the mixed workload and raced: it published a
-     *       durable watermark below records the tree already pointed at —
-     *       "value-log pointer to segment 1 ends at 4163294, past the durable
-     *       watermark 4161273", from the compactor.</li>
-     *   <li><strong>A byte-budgeted resumable sweep</strong>, which is what §5
-     *       actually asks for, <em>understated</em> liveness on a segment whose
-     *       extent was not yet published when its sweep began — "value-log
-     *       segment 15 declares 0 live bytes but holds 212346; liveness
-     *       statistics MUST NOT understate" ({@code 04-segments.md} §6.7).
-     *       Understating is the direction that frees a segment still holding
-     *       live data.</li>
-     * </ul>
-     *
-     * <p>A correct incremental version needs a segment's true extent before its
-     * first publish, and needs partial counts to leave the previous value
-     * standing rather than replace it. That is the fix; it is not this one, and
-     * a stall is better than silent data loss.
-     */
-    /** One segment's state at the moment the scan below snapshotted it. */
-    private static final class LivenessSnapshot {
-        private final long segmentId;
-        private final VlogSegment seg;
-        private final long end;
-        private final long records;
-
-        public LivenessSnapshot(long segmentId, VlogSegment seg, long end, long records) {
-            this.segmentId = segmentId;
-            this.seg = seg;
-            this.end = end;
-            this.records = records;
-        }
-
-        public long segmentId() {
-            return segmentId;
-        }
-
-        public VlogSegment seg() {
-            return seg;
-        }
-
-        public long end() {
-            return end;
-        }
-
-        public long records() {
-            return records;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof LivenessSnapshot)) {
-                return false;
-            }
-            LivenessSnapshot that = (LivenessSnapshot) o;
-            return segmentId == that.segmentId
-                    && java.util.Objects.equals(seg, that.seg)
-                    && end == that.end
-                    && records == that.records;
-        }
-
-        @Override
-        public int hashCode() {
-            return java.util.Objects.hash(segmentId, seg, end, records);
-        }
-
-        @Override
-        public String toString() {
-            return "LivenessSnapshot[" + "segmentId=" + segmentId + ", " + "seg=" + seg + ", " + "end=" + end + ", " + "records=" + records + "]";
-        }
-    }
-
-    public void recomputeLiveness(Liveness live) {
-        List<LivenessSnapshot> snapshot = new ArrayList<>();
-        synchronized (this) {
-            for (VlogStats s : allStats()) {
-                VlogSegment seg;
-                try {
-                    seg = segment(s.segmentId);
-                } catch (RuntimeException e) {
-                    continue;
-                }
-                Open open = openOf(s.segmentId);
-                long end = open != null ? open.watermark : seg.dataOffset + s.bytes;
-                snapshot.add(new LivenessSnapshot(s.segmentId, seg, end,
-                        open != null ? open.records : s.records));
-            }
-        }
-
-        Map<Long, long[]> counted = new java.util.LinkedHashMap<>();
-        for (LivenessSnapshot snap : snapshot) {
-            long[] counts = new long[2];
-            walkKeysTo(snap.seg(), snap.end(), w -> {
-                if (live.referenced(w.record().treeId(), w.record().key(),
-                        snap.segmentId(), w.offset())) {
-                    counts[0] += w.length();
-                    counts[1]++;
-                }
-            });
-            counted.put(snap.segmentId(), counts);
-        }
-
-        synchronized (this) {
-            Map<Long, VlogStats> current = new java.util.LinkedHashMap<>();
-            for (VlogStats st : allStats()) {
-                current.put(st.segmentId, st);
-            }
-            for (LivenessSnapshot snap : snapshot) {
-                long[] counts = counted.get(snap.segmentId());
-                VlogStats s = current.get(snap.segmentId());
-                if (counts == null || s == null) {
-                    continue;
-                }
-                long liveBytes = counts[0];
-                long liveRecords = counts[1];
-                Open open = openOf(snap.segmentId());
-                if (open != null) {
-                    // F-051: to the reserved tail, not the watermark. `append`
-                    // counts a record live when it reserves it; one reserved
-                    // before the snapshot and completed after was neither
-                    // walked nor credited, and this overwrite lost it for good.
-                    liveBytes += Math.max(0, open.tail.get() - snap.end());
-                    liveRecords += Math.max(0, open.records - snap.records());
-                } else {
-                    // F-052: sealed during the walk (a foreground append overflowed
-                    // it). Its records past the snapshot were not walked either;
-                    // the seal fixed its extent, so credit them all.
-                    liveBytes += Math.max(0, snap.seg().dataOffset + s.bytes - snap.end());
-                    liveRecords += Math.max(0, s.records - snap.records());
-                }
-                s.liveBytes = liveBytes;
-                s.liveRecords = liveRecords;
-                statsTree.put(s.key(), Cve.encode(s.toValue()));
-                if (open != null) {
-                    open.liveBytes = liveBytes;
-                    open.liveRecords = liveRecords;
-                    open.publishedLiveBytes = liveBytes;
-                    open.publishedLiveRecords = liveRecords;
-                }
-            }
-        }
-    }
-
-    /**
-     * Adjusts a segment's live counters downward. Never upward: §6.7 forbids
-     * understating.
+     * Tests: understates a segment's live counters, which §6.7 forbids.
      *
      * <p>A segment with no tree-7 entry has been collected and its extent
      * freed, so there is nothing to decrement. Creating one here would write a
-     * record of default fields — tier HOT, start page 0 — over an id whose head
+     * record of default fields — stream WRITE, start page 0 — over an id whose head
      * page says otherwise, which §11 invariant 8b classes as corruption.
      */
     public synchronized void recordDead(long segmentId, long bytes, long records) {
@@ -1762,95 +1437,12 @@ public final class Vlog {
         publish(o, true);
     }
 
-    /**
-     * Seals the open cold segment, if any.
-     *
-     * <p>Called at the end of a last-level compaction, because that is when a
-     * promoted <em>generation</em> is complete. §6.2 says {@code clustered} is
-     * known only at seal, so a cold run that is never sealed reads as
-     * unclustered and its live bytes count as surplus — which puts a healthy
-     * database above §6.9's bound for no reason a collection could fix.
-     */
-    public synchronized void sealCold() {
-        if (cold != null) {
-            seal(cold);
-            cold = null;
-        }
-    }
-
-    /** Live record bytes in the hot tier: an upper bound on what one promotion moves. */
-    public synchronized long hotLiveBytes() {
-        long n = 0;
-        for (VlogStats st : allStats()) {
-            if (st.tier == VlogSegment.TIER_HOT && openOf(st.segmentId) == null) {
-                n += st.liveBytes;
-            }
-        }
-        for (Open o : hot.values()) {
-            n += o.liveBytes;
-        }
-        return n;
-    }
-
     /** Seals every open segment — {@code 10-transactions.md} §10 step 2. */
     public synchronized void sealAll() {
-        for (Open o : hot.values()) {
+        for (Open o : opens()) {
             seal(o);
         }
-        hot.clear();
-        if (cold != null) {
-            seal(cold);
-            cold = null;
-        }
+        java.util.Arrays.fill(open, null);
     }
 
-    /**
-     * {@code locality_debt} — {@code spec/04-segments.md} §6.9.
-     *
-     * <p>Over the <strong>cold tier only</strong>. An earlier draft of the spec
-     * omitted that qualifier, and both reference implementations then read
-     * 100 % on a freshly loaded database: a hot run is unclustered by
-     * construction, because §6.3 clusters a generation when it is
-     * <em>promoted</em>. The denominator stays all live value-log bytes.
-     */
-    public double localityDebt() {
-        return localityDebt(allStats(), segmentBytes);
-    }
-
-    static double localityDebt(List<VlogStats> stats, long segmentBytes) {
-        List<VlogStats> cold = new ArrayList<>();
-        long totalLive = 0;
-        for (VlogStats s : stats) {
-            if (s.liveBytes == 0) {
-                continue;
-            }
-            totalLive += s.liveBytes;
-            if (s.tier == VlogSegment.TIER_COLD) {
-                cold.add(s);
-            }
-        }
-        if (totalLive == 0) {
-            return 0;
-        }
-        long coldLive = 0;
-        // F-209: a run holds whole records, so count runs at what they can pack.
-        long recordMax = 1;
-        for (VlogStats s : cold) {
-            coldLive += s.liveBytes;
-            recordMax = Math.max(recordMax, (s.bytes + Math.max(1, s.records) - 1) / Math.max(1, s.records));
-        }
-        long runCapacity = Math.max(recordMax, segmentBytes / recordMax * recordMax);
-        int idealRuns = (int) Math.max(1, (coldLive + runCapacity - 1) / runCapacity);
-        cold.sort((a, b) -> Long.compare(b.liveBytes, a.liveBytes));
-        long surplus = 0;
-        for (int i = 0; i < cold.size(); i++) {
-            VlogStats s = cold.get(i);
-            // Live bytes in a cold run that is not key-clustered are surplus
-            // regardless of where it sorts.
-            if (i >= idealRuns || !s.clustered) {
-                surplus += s.liveBytes;
-            }
-        }
-        return (double) surplus / totalLive;
-    }
 }

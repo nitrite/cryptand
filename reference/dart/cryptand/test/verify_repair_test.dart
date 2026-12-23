@@ -147,19 +147,6 @@ void main() {
       expect(r.findings.first.segmentId, victim.segmentId);
     });
 
-    test('11.11 reports locality debt over its bound', () async {
-      final e = Engine(memtableEntries: 50, inlineMax: 128, localityDebtPct: 0);
-      for (var i = 0; i < 300; i++) {
-        await e.put(tree, CNitriteId(i % 30), doc(dict, i));
-      }
-      await e.flush();
-      final r = e.verifyStructure(deep: false);
-      // With the bound at 0 any debt at all is a finding.
-      if (e.vlog.localityDebt > 0) {
-        final f = r.findings.firstWhere((f) => f.invariant == '11.11');
-        expect(f.kind, FindingClass.warning, reason: 'F-141: not corruption');
-      }
-    });
   });
 
   group('repair, spec/13-operations.md section 3', () {

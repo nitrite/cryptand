@@ -63,7 +63,6 @@ class QueryDiffTest {
         SplittableRandom r = new SplittableRandom(seed);
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 64;
         o.durability = Superblock.Durability.OS;
         try (Database db = Database.create(dir.resolve("q" + seed + ".cryptand"), o)) {
             Collection c = db.collection("q");

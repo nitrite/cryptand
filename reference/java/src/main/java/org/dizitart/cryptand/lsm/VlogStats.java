@@ -30,19 +30,13 @@ public final class VlogStats {
     public long bytes;
     public long records;
     public boolean sealed;
-    /** Records appear in non-decreasing {@code (tree_id, CKE(key))} order. Known only at seal. */
-    // 1.x machinery (N4 deletes): session-only since CFF 2.0, not in tree 7.
-    public boolean clustered;
-    public byte[] minKey;
-    public byte[] maxKey;
     public long startPage;
     public int pages;
     public long liveBytes;
     public long liveRecords;
-    public int tier;
-    public int heat;
+    /** 0 WRITE, 1 SURVIVOR (04 §6.1). */
+    public int stream;
     public long createdSeq;
-    public long lastGcSeq;
 
     public byte[] key() {
         return key(segmentId);
@@ -57,14 +51,14 @@ public final class VlogStats {
     /** CFF 2.0: uncompressed key + value bytes of the live records (04 §6.7). */
     public long liveRaw;
 
-    /** Tree 7's value, in 04 §6.7's field order. {@code tier} is the stream (0 WRITE, 1 SURVIVOR). */
+    /** Tree 7's value, in 04 §6.7's field order. */
     public Value toValue() {
         Map<String, Value> f = new LinkedHashMap<>();
         f.put("bytes", Value.integer(NumType.U64, bytes));
         f.put("records", Value.integer(NumType.U64, records));
         f.put("sealed", new Value.Bool(sealed));
         f.put("sealed_seq", Value.integer(NumType.U64, sealedSeq));
-        f.put("stream", Value.integer(NumType.U8, tier));
+        f.put("stream", Value.integer(NumType.U8, stream));
         f.put("start_page", Value.integer(NumType.U64, startPage));
         f.put("pages", Value.integer(NumType.U32, pages));
         f.put("live_bytes", Value.integer(NumType.U64, liveBytes));
@@ -90,7 +84,7 @@ public final class VlogStats {
         s.records = SegmentMeta.longOf(d.field("records"));
         s.sealed = ((Value.Bool) d.field("sealed")).value();
         s.sealedSeq = SegmentMeta.longOf(d.field("sealed_seq"));
-        s.tier = (int) SegmentMeta.longOf(d.field("stream"));
+        s.stream = (int) SegmentMeta.longOf(d.field("stream"));
         s.startPage = SegmentMeta.longOf(d.field("start_page"));
         s.pages = (int) SegmentMeta.longOf(d.field("pages"));
         s.liveBytes = SegmentMeta.longOf(d.field("live_bytes"));

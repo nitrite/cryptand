@@ -17,7 +17,7 @@ void main() {
   ]) {
     test('F-138: record_len ${hostile.length}-byte uvar', () {
       final seg = VlogSegment(
-          id: 1, tier: 0, heatClass: 0, pageSize: 4096, capacity: 4096);
+          id: 1, stream: 0, pageSize: 4096, capacity: 4096);
       seg.append(16, Uint8List.fromList([1, 2]), Uint8List(300), seq: 1);
       seg.store.writeAt(seg.startPage * 4096 + VlogSegment.dataOffset,
           Uint8List.fromList(hostile));
@@ -26,7 +26,7 @@ void main() {
     test('F-138: record_len ${hostile.length}-byte uvar behind a valid pointer',
         () {
       final seg = VlogSegment(
-          id: 1, tier: 0, heatClass: 0, pageSize: 4096, capacity: 4096);
+          id: 1, stream: 0, pageSize: 4096, capacity: 4096);
       final ptr = seg.append(16, Uint8List.fromList([1, 2]), Uint8List(300), seq: 1)!;
       seg.store.writeAt(seg.startPage * 4096 + VlogSegment.dataOffset,
           Uint8List.fromList(hostile));
@@ -43,7 +43,7 @@ void main() {
       for (var len = 5; len < 41; len++) {
         for (final goodCrc in [false, true]) {
           final seg = VlogSegment(
-              id: 1, tier: 0, heatClass: 0, pageSize: 4096, capacity: 4096);
+              id: 1, stream: 0, pageSize: 4096, capacity: 4096);
           final ptr = seg.append(16, Uint8List.fromList([1, 2]), Uint8List(300),
               seq: 1, crypto: crypto)!;
           // What a power cut leaves: a length, then anything.
@@ -98,7 +98,7 @@ void main() {
 
   test('CFF 2.0 record: seq stored, value compressed iff shorter', () {
     final seg = VlogSegment(
-        id: 1, tier: 0, heatClass: 0, pageSize: 4096, capacity: 8192, codec: 1);
+        id: 1, stream: 0, pageSize: 4096, capacity: 8192, codec: 1);
     final key = Uint8List.fromList([1, 2]);
     final squashy = Uint8List(1000); // zeros: LZ4 shrinks it
     final p1 = seg.append(16, key, squashy, seq: 42)!;

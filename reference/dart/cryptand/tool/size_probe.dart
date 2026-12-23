@@ -37,7 +37,7 @@ void main(List<String> a) async {
       'other=${(e.store.pageCount - kidx - vres - e.store.freedPages) * ps}');
   final by = <String, List<int>>{};
   for (final s in e.vlog.segments.values) {
-    final k = 'tier${s.tier} sealed=${s.sealed}';
+    final k = 'stream${s.stream} sealed=${s.sealed}';
     final v = by.putIfAbsent(k, () => [0, 0, 0]);
     v[0]++; v[1] += s.pageCount * ps; v[2] += s.bytes;
   }

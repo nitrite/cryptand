@@ -75,7 +75,6 @@ fn a_scan_returns_every_live_row_in_key_order() {
 #[test]
 fn compaction_preserves_every_answer() {
     let (_t, mut e) = engine("compact", Profile::Desktop);
-    e.memtable_entry_limit = 200;
     let mut rng = Rng::new(7);
     let mut want = std::collections::BTreeMap::new();
     for _ in 0..4000 {
@@ -83,13 +82,13 @@ fn compaction_preserves_every_answer() {
         let v = format!("v{}", rng.next() % 1000);
         e.put(T, &Value::NitriteId(id), v.as_bytes()).unwrap();
         want.insert(id, v);
-        if e.memtable_pressure().0 >= 200 {
+        if e.memtable_len() >= 200 {
             e.flush().unwrap();
-            e.maybe_compact(Some(u64::MAX)).unwrap();
+            e.maintain().unwrap();
         }
     }
     e.flush().unwrap();
-    e.maybe_compact(None).unwrap();
+    e.maintain().unwrap();
     e.commit(Durability::Sync).unwrap();
     for (id, v) in &want {
         assert_eq!(
@@ -565,7 +564,7 @@ fn a_bounded_scan_examines_the_range_and_not_the_tree() {
         e.put(T, &Value::NitriteId(i), format!("v{i}").as_bytes()).unwrap();
     }
     e.flush().unwrap();
-    e.maybe_compact(None).unwrap();
+    e.maintain().unwrap();
 
     let one = cryptand::cke::encode(&Value::NitriteId(9_000)).unwrap();
     let upper = cryptand::cke::successor(&one).unwrap();
@@ -664,7 +663,6 @@ fn a_third_run_into_a_full_tiered_level_keeps_its_group_disjoint() {
 fn collected_values_survive_a_commit_without_flush_and_reuse() {
     let t = TempDb::new("collect-commit");
     let mut e = Engine::create(&t.path, Profile::Desktop).unwrap();
-    e.auto_collect = false; // three cold segments for collect() to merge
     let big = |i: i64, g: u8| vec![g.wrapping_add(i as u8); 5000];
     for g in 0..3u8 {
         for i in 0..40i64 {

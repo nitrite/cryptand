@@ -21,18 +21,6 @@ use crate::{Error, Result};
 pub const DATA_OFFSET: u64 = 104;
 pub const MAGIC: [u8; 8] = [0x43, 0x52, 0x59, 0x5F, 0x56, 0x4C, 0x47, 0x1A];
 
-/// §6.6 — records are routed by expected lifetime so a segment tends to become
-/// garbage all at once. The format records the class; the classifier is the
-/// implementation's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HeatClass {
-    First = 0,
-    Warm = 1,
-    Hot = 2,
-}
-
-pub const HEAT_CLASSES: [HeatClass; 3] = [HeatClass::First, HeatClass::Warm, HeatClass::Hot];
-
 /// One record, encoded per §6.2. Unencrypted: this crate measures the write
 /// protocol, and `14-security.md`'s record encryption is exercised by
 /// `cryptand-conformance`.
@@ -63,7 +51,6 @@ pub struct Reservation {
 
 pub struct VlogSegment {
     pub segment_id: u64,
-    pub heat_class: HeatClass,
     pub capacity: u64,
     file: Arc<File>,
     /// Offset of this extent's record area within the file.
@@ -84,7 +71,6 @@ impl VlogSegment {
         base: u64,
         capacity: u64,
         segment_id: u64,
-        heat_class: HeatClass,
         created_seq: u64,
     ) -> Result<Arc<VlogSegment>> {
         let mut head = vec![0u8; DATA_OFFSET as usize];
@@ -97,12 +83,10 @@ impl VlogSegment {
         head[h + 16..h + 24].copy_from_slice(&created_seq.to_le_bytes());
         head[h + 24..h + 32].copy_from_slice(&capacity.to_le_bytes());
         head[h + 32..h + 36].copy_from_slice(&(DATA_OFFSET as u32).to_le_bytes());
-        head[h + 36] = 0; // tier HOT
-        head[h + 37] = heat_class as u8;
+        // h + 36: stream 0 (WRITE); h + 37: reserved 0 (04 §6.1)
         file.write_all_at(&head, base)?;
         Ok(Arc::new(VlogSegment {
             segment_id,
-            heat_class,
             capacity,
             file,
             base,

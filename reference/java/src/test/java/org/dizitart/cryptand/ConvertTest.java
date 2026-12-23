@@ -44,7 +44,6 @@ class ConvertTest {
     private static Engine.Options opts(byte[] rawKey) {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 150;
         o.durability = Superblock.Durability.OS;
         o.rawKey = rawKey;
         o.encrypt = rawKey != null;
@@ -336,7 +335,6 @@ class ConvertTest {
     void memtableHeldValuesSurviveEncryptRotateDecrypt(@TempDir Path dir) {
         Path f = dir.resolve("memtable.cryptand");
         Engine.Options o = opts(null);
-        o.memtableEntries = 100_000; // nothing flushes on its own
         Engine e = Engine.create(f, o);
         for (int i = 0; i < 100; i++) {
             e.batch().put(T, key(i), value(i)).commit();
@@ -373,7 +371,6 @@ class ConvertTest {
     void rangeDeletedValueIsNotResolvedByBackup(@TempDir Path dir) {
         Engine.Options o = opts(null);
         o.durability = Superblock.Durability.NONE; // as the op-log harness runs
-        o.backgroundCompaction = false;
         byte[] big = new byte[7315];
         Arrays.fill(big, (byte) 7);
         Engine e = Engine.create(dir.resolve("rd.cryptand"), o);

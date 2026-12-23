@@ -40,7 +40,6 @@ class PendingPublishCrashTest {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.MOBILE;
         o.durability = Superblock.Durability.NONE; // commits only where the test makes them
-        o.backgroundCompaction = false;
         Engine e = Engine.create(f, o);
         int n = 0;
         while (n < 2000 && !e.pendingCarry) {

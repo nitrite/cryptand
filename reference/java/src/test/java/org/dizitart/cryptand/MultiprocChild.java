@@ -41,7 +41,6 @@ public final class MultiprocChild {
     static Engine populated(Path db) {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 1 << 20;
         o.durability = Superblock.Durability.OS;
         Engine e = Engine.create(db, o);
         for (int i = 0; i < ROWS; i++) {

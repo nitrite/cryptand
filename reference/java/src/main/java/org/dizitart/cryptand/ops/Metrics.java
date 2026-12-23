@@ -191,9 +191,7 @@ public final class Metrics {
         m.put("live_bytes", engine.liveBytes());
         m.put("vlog_live_bytes", liveValue);
         m.put("vlog_allocated_bytes", vlogAllocated);
-        m.put("locality_debt", engine.localityDebt());
         m.put("vlog_live_runs", engine.vlogLiveRuns());
-        m.put("vlog_ideal_runs", engine.vlogIdealRuns());
         // Not derivable as allocated - live: a live snapshot's effect is to stop
         // superseded versions from BECOMING dead, so the bytes it pins never
         // enter that difference and the obvious derivation reads 0 on a

@@ -36,8 +36,6 @@ class UnsyncedCutTest {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.MOBILE;
         o.durability = durability;
-        o.memtableEntries = 64;
-        o.backgroundCompaction = false; // seeds must replay
         if (encrypted) {
             o.rawKey = new byte[32];
             Arrays.fill(o.rawKey, (byte) 9);
@@ -352,8 +350,6 @@ class UnsyncedCutTest {
         for (int round = 0; round < 4; round++) {
             Path p = dir.resolve("batches-" + durability + "-" + round + ".cff");
             Engine.Options o = options(durability, false, true);
-            o.memtableEntries = 16; // step D runs often, mid-stream
-            o.backgroundCompaction = true;
             Engine e = Engine.create(p, o);
             java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
             List<Thread> ts = new ArrayList<>();

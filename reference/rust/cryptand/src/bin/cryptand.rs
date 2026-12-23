@@ -142,7 +142,7 @@ fn dump(path: &str) -> cryptand::Result<ExitCode> {
     for (id, s) in &e.vlog_stats {
         println!(
             "  vseg {:<5} stream {}  {:>10} B  live {:>10} B  raw {:>10} B  sealed {}",
-            id, s.tier, s.bytes, s.live_bytes, s.live_raw, s.sealed
+            id, s.stream, s.bytes, s.live_bytes, s.live_raw, s.sealed
         );
     }
     Ok(ExitCode::SUCCESS)

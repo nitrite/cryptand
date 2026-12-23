@@ -1,4 +1,4 @@
-/// The LSM engine: value log, promotion, collection, and the mandatory
+/// The LSM engine: value log, collection, and the mandatory
 /// aged-scan test of `spec/11-conformance.md` section 6.
 library;
 
@@ -47,9 +47,7 @@ void main() {
     final e = Engine(levels: const LevelPolicy(tierWidth: 6, overlapBound: 3));
     Future<void> l0ToL1([List<SegmentRef> extra = const []]) async {
       await e.flush();
-      final job = e.beginCompaction([...e.refsAt(0), ...extra], 1)!;
-      while (!e.stepCompaction(job)) {}
-      e.finishCompaction(job);
+      e.mergeSync([...e.refsAt(0), ...extra], 1);
     }
 
     final k = CBytes(Uint8List.fromList([1]));
@@ -122,34 +120,16 @@ void main() {
           throwsA(isA<CryptandException>()));
     });
 
-    test('open segments are bounded by heat class, not by writer', () {
-      // spec/04-segments.md section 6.2.
+    test('one segment is open per stream, not per writer', () {
+      // spec/04-segments.md section 6.1.
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       for (var i = 0; i < 1000; i++) {
         vlog.append(
             seq: 1, treeId: 17,
             ckeKey: Uint8List.fromList([i & 0xFF]),
-            value: Uint8List(64),
-            heat: i % 3);
+            value: Uint8List(64));
       }
-      expect(vlog.segments.length, lessThanOrEqualTo(3),
-          reason: 'three heat classes, so at most three open segments');
-    });
-
-    test('clustered is set only when the ordering actually holds', () {
-      // Section 6.3: "The implementation MUST set that flag only when the
-      // ordering actually holds."
-      final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
-      for (final k in [3, 1, 2]) {
-        vlog.append(
-            seq: 1, treeId: 17,
-            ckeKey: Uint8List.fromList([k]),
-            value: Uint8List(16),
-            tier: VlogTier.cold);
-      }
-      vlog.sealOpen();
-      expect(vlog.segments.values.single.clustered, isFalse,
-          reason: 'the appends were out of order');
+      expect(vlog.segments.length, 1);
     });
   });
 
@@ -224,7 +204,7 @@ void main() {
         LocalityPolicy policy) async {
       final dict = benchDict();
       // `inlineMax` below the 388-byte document **on purpose**. This test is
-      // about value-log locality — promotion, readahead, `locality_debt` — and
+      // about value-log locality — collection and readahead — and
       // none of those mechanisms engages for a value that stays inline. Every
       // profile now sets `vlog_min` to a quarter page
       // (`12-profiles.md` section 2.5), so a document-shaped value is inline by
@@ -264,89 +244,6 @@ void main() {
       expect(r.aged.valueReadsPerScannedRow, lessThan(0.3));
     });
 
-    test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'locality_debt ends inside its bound', () async {
-      // The bound the other two numbers follow from, section 6.9.
-      final r = await age(const LocalityPolicy());
-      expect(r.engine.vlog.localityDebt * 100,
-          lessThanOrEqualTo(r.engine.localityDebtPct.toDouble()),
-          reason: 'debt ${r.engine.vlog.localityDebt}');
-    });
-
-    test('F-246: the locality_debt bound is the debt as of the last flush',
-        () async {
-      final e = (await age(const LocalityPolicy())).engine;
-      num bound() =>
-          e.bounds.firstWhere((b) => b.name == 'locality_debt').current;
-      await e.flush();
-      expect(bound(), e.vlog.localityDebt * 100);
-    });
-
-    test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'with the mechanisms off it degrades, which is what makes the test '
-        'meaningful', () async {
-      // The two bounds have two different mechanisms under them, and the
-      // control for each has to be the one it depends on.
-      //
-      // `aged/fresh` is about **promotion**: ageing scatters the live values,
-      // and clustered promotion is what re-orders them. Its control therefore
-      // turns promotion off and leaves readahead on.
-      //
-      // `value_reads_per_scanned_row` is about **readahead**, whose second
-      // half is section 8.1's "MUST coalesce reads of records that fall in the
-      // same page". Turning everything off degrades the *fresh* scan by the
-      // same factor as the aged one, so the ratio reads ~1.00x while every
-      // dereference is its own I/O — informative about v/row, useless as a
-      // control for the ratio. Measuring both against `none` used to hide
-      // that behind one number.
-      final noPromotion = await age(const LocalityPolicy(clusteredPromotion: false));
-      final ratio =
-          noPromotion.aged.totalPageReads / noPromotion.fresh.totalPageReads;
-      printOnFailure('${noPromotion.aged}  ratio $ratio');
-      expect(ratio, greaterThan(4.0),
-          reason: 'a test that passes with promotion disabled is not testing '
-              'promotion');
-
-      final off = await age(LocalityPolicy.none);
-      printOnFailure('${off.aged}');
-      expect(off.aged.valueReadsPerScannedRow, greaterThan(0.5),
-          reason: 'without readahead every dereference is its own I/O');
-    });
-
-    test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'collection is what merges the generations, not promotion alone', () async {
-      // The finding this test exists to pin: promotion clusters each
-      // generation into its own run; without collection they accumulate.
-      final dict = benchDict();
-      final e = Engine(
-        memtableEntries: 1000,
-        localityDebtPct: 1000, // never trigger on debt
-        spaceBudgetPct: 1000000, // never trigger on space
-        cachePages: 64,
-        inlineMax: 256, // separated on purpose — see the note in `age`
-      );
-      for (var i = 0; i < docs; i++) {
-        await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
-      }
-      await e.compact();
-      final fresh = e.scanDocuments();
-      final rng = Lcg(0x5EED);
-      for (var r = 0; r < rounds; r++) {
-        for (var i = 0; i < docs; i++) {
-          final t = rng.below(docs);
-          await e.put(17, CNitriteId(snowflakeId(t)), docBytes(dict, t));
-        }
-        await e.compact();
-      }
-      final aged = e.scanDocuments();
-      printOnFailure('$aged');
-      // Every run is individually clustered ...
-      expect(e.vlog.clusteredFlagDebt, 0.0,
-          reason: 'promotion sorted every run it produced');
-      // ... and yet there are many of them, and the scan has degraded.
-      expect(aged.liveVlogSegments, greaterThan(5));
-      expect(e.vlog.localityDebt, greaterThan(0.2),
-          reason: 'the run-based definition sees what the flag-based one '
-              'cannot');
-      expect(aged.totalPageReads / fresh.totalPageReads, greaterThan(1.5));
-    });
   });
 
   group('P10 -- the bounded read tail (design/performance-model.md section 5.4)',
@@ -376,7 +273,7 @@ void main() {
       // Settle the level policy: since stepwise compaction (section 5.2) a
       // flush only does a bounded amount of it, so the shape this test is
       // about has to be asked for explicitly.
-      e.drainCompaction();
+      e.maybeCompact();
       return e;
     }
 

@@ -11,7 +11,6 @@ use cryptand_conformance::value::Value;
 use cryptand_write::engine::{Batch, Durability, Stored, WriteOptions};
 use cryptand_write::nonce::NonceAllocator;
 use cryptand_write::prefix::Watermark;
-use cryptand_write::vlog::HeatClass;
 use cryptand_write::WriteEngine;
 
 fn key(i: i64) -> Vec<u8> {
@@ -77,7 +76,7 @@ fn many_writers_get_disjoint_contiguous_seq_ranges() {
             for i in 0..per_thread {
                 let mut b = Batch::default();
                 b.put(16, key((t * per_thread + i) as i64), vec![7u8; 64]);
-                ranges.push(e.write(&b, HeatClass::First).unwrap());
+                ranges.push(e.write(&b).unwrap());
             }
             ranges
         }));
@@ -110,7 +109,7 @@ fn concurrent_writers_to_the_same_keys_leave_the_newest_seq_winning() {
             for round in 0..50 {
                 let mut b = Batch::default();
                 b.put(16, key((round % keys) as i64), vec![t as u8; 300]);
-                e.write(&b, HeatClass::First).unwrap();
+                e.write(&b).unwrap();
             }
         }));
     }
@@ -138,7 +137,7 @@ fn a_batch_is_invisible_until_the_committer_publishes_it() {
     });
     let mut b = Batch::default();
     b.put(16, key(1), vec![1u8; 400]);
-    let (start, end) = e.write(&b, HeatClass::First).unwrap();
+    let (start, end) = e.write(&b).unwrap();
     // `os` does not wait, so this observes the pre-commit state: the bytes are
     // written and the memtable entry exists, but the watermark has not moved.
     assert!(e.visible_seq() < end, "a batch is not visible before the barrier");
@@ -153,7 +152,7 @@ fn sync_does_not_return_until_the_batch_is_visible() {
     for i in 0..20 {
         let mut b = Batch::default();
         b.put(16, key(i), vec![9u8; 300]);
-        let (_, end) = e.write(&b, HeatClass::First).unwrap();
+        let (_, end) = e.write(&b).unwrap();
         assert!(
             e.visible_seq() >= end - 1,
             "a sync write MUST NOT be acknowledged before its barrier (§2.4)"
@@ -168,7 +167,7 @@ fn sync_does_not_return_until_the_batch_is_visible() {
 #[test]
 fn a_reserved_but_unwritten_range_pins_every_later_one() {
     let (e, _d) = engine(WriteOptions { durability: Durability::Os, ..Default::default() });
-    let vlog = e.vlog(HeatClass::First);
+    let vlog = e.vlog();
 
     // A writer that reserved a range and died: the reservation is never
     // completed. Everything after it is written and completed normally.
@@ -207,10 +206,10 @@ fn only_records_below_the_watermark_are_referenced() {
     for i in 0..64 {
         let mut b = Batch::default();
         b.put(16, key(i), vec![i as u8; 512]);
-        e.write(&b, HeatClass::First).unwrap();
+        e.write(&b).unwrap();
     }
     e.drain();
-    let vlog = e.vlog(HeatClass::First);
+    let vlog = e.vlog();
     let watermark = vlog.durable_bytes();
     assert_eq!(watermark, vlog.reserved_bytes(), "no holes in this run");
     for i in 0..64 {
@@ -237,14 +236,14 @@ fn a_value_below_inline_max_stays_inline() {
     let mut b = Batch::default();
     b.put(16, key(1), vec![1u8; 255]);
     b.put(16, key(2), vec![2u8; 256]);
-    e.write(&b, HeatClass::First).unwrap();
+    e.write(&b).unwrap();
     e.drain();
     assert!(matches!(e.entry(&key(1)).unwrap().value, Stored::Inline(_)));
     assert!(matches!(e.entry(&key(2)).unwrap().value, Stored::Vlog { .. }));
 }
 
 // ---------------------------------------------------------------------------
-// §2.2 -- open segments are bounded by heat classes, not by writers
+// §2.2 -- the write stream has one open segment, not one per writer
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -261,7 +260,7 @@ fn writers_share_a_segment_without_serializing_on_it() {
             for i in 0..100 {
                 let mut b = Batch::default();
                 b.put(16, key((t * 100 + i) as i64), vec![t as u8; 400]);
-                e.write(&b, HeatClass::First).unwrap();
+                e.write(&b).unwrap();
             }
         }));
     }
@@ -269,10 +268,10 @@ fn writers_share_a_segment_without_serializing_on_it() {
         h.join().unwrap();
     }
     e.drain();
-    let vlog = e.vlog(HeatClass::First);
+    let vlog = e.vlog();
     // 800 batches went into ONE open segment, each taking a disjoint range with
-    // one fetch_add. Write-path memory is O(1) in concurrency: three segments
-    // for three heat classes, whatever the thread count.
+    // one fetch_add. Write-path memory is O(1) in concurrency: one segment,
+    // whatever the thread count.
     assert_eq!(vlog.reservations.load(Ordering::Relaxed), 800);
     assert_eq!(vlog.durable_bytes(), vlog.reserved_bytes());
     for t in 0..threads {
@@ -373,7 +372,7 @@ fn batches_inside_one_window_share_the_committer_barriers() {
             for i in 0..50 {
                 let mut b = Batch::default();
                 b.put(16, key((t * 50 + i) as i64), vec![1u8; 300]);
-                e.write(&b, HeatClass::First).unwrap();
+                e.write(&b).unwrap();
             }
         }));
     }

@@ -97,7 +97,7 @@ fn f160_reading_many_segments_holds_one_descriptor() {
 fn f170_a_scan_streams_in_bounded_memory() {
     // `scan_tree` collected every version in range before returning: O(range).
     // The cursor holds one readahead window plus one batch per segment, and
-    // the memtable's part of the range (bounded by `memtable_entry_limit`).
+    // the memtable's part of the range (bounded by `memtable_bytes`).
     let (_t, mut e) = engine("f170", Profile::Desktop);
     for i in 0..20_000i64 {
         e.put(16, &Value::NitriteId(i), &vec![(i % 251) as u8; 100]).unwrap();
@@ -240,7 +240,7 @@ fn f182_a_commit_inside_a_compaction_job_leaks_no_pages() {
 
 #[test]
 fn f206_verify_reads_a_value_log_record_longer_than_its_window() {
-    // A 2 MiB value in a last-level (clustered) value-log segment: verify read
+    // A 2 MiB value in a value-log segment: verify read
     // 1 MiB of it and reported the record as running past the buffer.
     use cryptand::verify::EngineVerify;
     let (_t, mut e) = engine("f206", Profile::Desktop);

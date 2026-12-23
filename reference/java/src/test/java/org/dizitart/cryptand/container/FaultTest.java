@@ -58,8 +58,6 @@ class FaultTest {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
         o.durability = Superblock.Durability.SYNC;
-        o.memtableEntries = 64;
-        o.backgroundCompaction = false; // seeds must replay
         if (encrypted) {
             o.rawKey = KEY.clone();
             o.encrypt = create;

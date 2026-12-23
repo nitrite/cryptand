@@ -30,7 +30,7 @@ use crate::segment::{
 };
 use crate::value::{NumType, Value};
 use crate::vlog::{
-    self, Heat, Tier, VlogHead, VlogPointer, VlogRecord, VlogStats, DATA_OFFSET,
+    self, Stream, VlogHead, VlogPointer, VlogRecord, VlogStats, DATA_OFFSET,
 };
 
 /// One memtable entry, before it becomes a segment cell.
@@ -325,7 +325,6 @@ pub struct Engine {
     /// §2 step 5's shards: writers to different shards never meet.
     memtable: Vec<BTreeMap<crate::compare::MemKey, MemEntry>>,
     pub(crate) memtable_bytes: usize,
-    pub memtable_entry_limit: usize,
     /// Nonces `arm` reserves per unit of work ([`Engine::NONCE_HEADROOM`]);
     /// tests lower it to make one unit outrun it (F-172).
     #[doc(hidden)]
@@ -338,11 +337,6 @@ pub struct Engine {
     /// satisfies; it is a switch because §4.1's bound belongs to the early exit.
     pub early_exit: bool,
     pub filters: bool,
-    /// Whether `compact()` drives `locality_debt` back under its bound when it
-    /// finishes. On by default because §6.8 makes collection half of §6.9's
-    /// bound rather than optional maintenance; off is the control that shows
-    /// what promotion alone buys.
-    pub auto_collect: bool,
 
     /// Open segment extents, cached by `segment_id`.
     ///
@@ -383,9 +377,9 @@ pub struct Engine {
     /// service, and the key range each covered.
     pub quarantined: IdMap<SegmentRef>,
 
-    /// Value-log segments: open ones by heat class, and every one's stats.
-    pub vlog_open: BTreeMap<u8, u64>,
-    pub vlog_cold_open: Option<u64>,
+    /// Value-log segments: the open one per stream, and every one's stats.
+    pub vlog_open: Option<u64>,
+    pub vlog_survivor_open: Option<u64>,
     pub vlog_stats: BTreeMap<u64, VlogStats>,
     vlog_tail: BTreeMap<u64, u64>,
     /// Head byte 39 per value-log segment (04 §6.2), read once. A reader
@@ -422,8 +416,6 @@ pub struct Engine {
     /// the same counter, where the saving is larger because its map key is a
     /// hex string.
     live_transactions: usize,
-    /// F-194: a compaction finished outside a commit; see [`Self::publish_if_due`].
-    publish_due: bool,
     committing: bool,
     pub events: Vec<StoreEvent>,
     pub durability_achieved: Durability,
@@ -579,7 +571,6 @@ impl Engine {
             changefeed: CowTree::new(tree_id::CHANGE_FEED, 0, 0),
             memtable: (0..shards).map(|_| BTreeMap::new()).collect(),
             memtable_bytes: 0,
-            memtable_entry_limit: pc.memtable_entries,
             spatial_indexes: Vec::new(),
             text_indexes: Vec::new(),
             vector_indexes: Vec::new(),
@@ -594,7 +585,6 @@ impl Engine {
             profile: pc,
             early_exit: true,
             filters: true,
-            auto_collect: true,
             segments: IdMap::default(),
             lru_clock: 0,
             read_only: false,
@@ -607,8 +597,8 @@ impl Engine {
             manifest_cache_epoch: (u64::MAX, u64::MAX),
             key_scratch: Vec::with_capacity(64),
             quarantined: IdMap::default(),
-            vlog_open: BTreeMap::new(),
-            vlog_cold_open: None,
+            vlog_open: None,
+            vlog_survivor_open: None,
             vlog_stats: BTreeMap::new(),
             vlog_tail: BTreeMap::new(),
             vlog_enc: HashMap::new(),
@@ -622,7 +612,6 @@ impl Engine {
             live_snapshots: Vec::new(),
             written_at: HashMap::new(),
             live_transactions: 0,
-            publish_due: false,
             committing: false,
             events: Vec::new(),
             durability_achieved: Durability::None,
@@ -809,7 +798,6 @@ impl Engine {
             changefeed: CowTree::new(tree_id::CHANGE_FEED, sb.changefeed_root, sb.root_nonces[6]),
             memtable: (0..shards).map(|_| BTreeMap::new()).collect(),
             memtable_bytes: 0,
-            memtable_entry_limit: pc.memtable_entries,
             spatial_indexes: Vec::new(),
             text_indexes: Vec::new(),
             vector_indexes: Vec::new(),
@@ -824,7 +812,6 @@ impl Engine {
             profile: pc,
             early_exit: true,
             filters: true,
-            auto_collect: true,
             segments: IdMap::default(),
             lru_clock: 0,
             read_only,
@@ -837,8 +824,8 @@ impl Engine {
             manifest_cache_epoch: (u64::MAX, u64::MAX),
             key_scratch: Vec::with_capacity(64),
             quarantined: IdMap::default(),
-            vlog_open: BTreeMap::new(),
-            vlog_cold_open: None,
+            vlog_open: None,
+            vlog_survivor_open: None,
             vlog_stats: BTreeMap::new(),
             vlog_tail: BTreeMap::new(),
             vlog_enc: HashMap::new(),
@@ -852,7 +839,6 @@ impl Engine {
             live_snapshots: Vec::new(),
             written_at: HashMap::new(),
             live_transactions: 0,
-            publish_due: false,
             committing: false,
             events: Vec::new(),
             durability_achieved: Durability::from_code(sb.durability_achieved),
@@ -1057,8 +1043,8 @@ impl Engine {
         for id in ids {
             self.seal_vlog(id)?;
         }
-        self.vlog_open.clear();
-        self.vlog_cold_open = None;
+        self.vlog_open = None;
+        self.vlog_survivor_open = None;
         Ok(())
     }
 
@@ -1493,7 +1479,8 @@ impl Engine {
         self.memtable[s].insert(crate::compare::MemKey(ik), e);
     }
 
-    fn memtable_len(&self) -> usize {
+    #[doc(hidden)]
+    pub fn memtable_len(&self) -> usize {
         self.memtable.iter().map(|m| m.len()).sum()
     }
 
@@ -1523,11 +1510,10 @@ impl Engine {
     // §6 — the value log
     // ---------------------------------------------------------------
 
-    /// 04 §6.2 (CFF 2.0): a fresh segment on `stream` (`Tier::Hot` = WRITE,
-    /// `Tier::Cold` = SURVIVOR, the same codes). `extent_pages =
+    /// 04 §6.2 (CFF 2.0): a fresh segment on `stream` . `extent_pages =
     /// ceil(vlog_segment_bytes / page_size)`, or enough for one record of
     /// `need` bytes if that is larger (a record is never split).
-    fn open_vlog_segment(&mut self, tier: Tier, need: u64) -> Result<u64> {
+    fn open_vlog_segment(&mut self, stream: Stream, need: u64) -> Result<u64> {
         let page_size = self.pager.page_size as u64;
         let mut pages = (self.sb.vlog_segment_bytes as u64).div_ceil(page_size).max(1);
         if pages * page_size < DATA_OFFSET as u64 + need {
@@ -1546,8 +1532,7 @@ impl Engine {
             created_seq: self.next_seq,
             capacity,
             data_offset: DATA_OFFSET,
-            tier,
-            heat: Heat::First,
+            stream,
             // 04 §6.2: an encrypted segment holds no compressed record.
             codec: if sealed { codec::NONE } else { self.sb.value_codec },
             encrypted: sealed,
@@ -1567,18 +1552,16 @@ impl Engine {
                 segment_id: id,
                 start_page: start,
                 pages,
-                tier: tier as u8,
+                stream: stream as u8,
                 created_seq: self.next_seq,
                 ..Default::default()
             },
         );
         self.vlog_tail.insert(id, 0);
         self.vlog_dirty.insert(id);
-        match tier {
-            Tier::Hot => {
-                self.vlog_open.insert(0, id);
-            }
-            Tier::Cold => self.vlog_cold_open = Some(id),
+        match stream {
+            Stream::Write => self.vlog_open = Some(id),
+            Stream::Survivor => self.vlog_survivor_open = Some(id),
         }
         Ok(id)
     }
@@ -1596,12 +1579,12 @@ impl Engine {
     fn append_value_untagged(&mut self, tree: u32, seq: u64, cke_key: &[u8], value: &[u8]) -> Result<VlogPointer> {
         let codec = self.sb.value_codec;
         let (rflags, stored) = if self.sb.cipher != 0 { (0, value.to_vec()) } else { vlog::store_value(codec, value) };
-        self.append_into(Tier::Hot, tree, seq, rflags, cke_key, &stored)
+        self.append_into(Stream::Write, tree, seq, rflags, cke_key, &stored)
     }
 
     /// §6.2's append of one record already in stored form onto `tier`'s open
     /// segment, sealing it and opening the next when the record does not fit.
-    pub(crate) fn append_into(&mut self, tier: Tier, tree: u32, seq: u64, rflags: u8, cke_key: &[u8], stored: &[u8]) -> Result<VlogPointer> {
+    pub(crate) fn append_into(&mut self, stream: Stream, tree: u32, seq: u64, rflags: u8, cke_key: &[u8], stored: &[u8]) -> Result<VlogPointer> {
         // A moved compressed record whose new home cannot hold one (encrypted,
         // or `value_codec` 0: 04 §6.2) goes back to raw form.
         let raw;
@@ -1621,7 +1604,7 @@ impl Engine {
         // Encrypted: + nonce (8) + tag (16) in the body.
         let enc_len = uv(body + 24) + body + 24;
         let want = if self.sb.cipher != 0 && !self.pager.write_clear { enc_len } else { plain_len };
-        let mut seg = self.current_vlog(tier, want)?;
+        let mut seg = self.current_vlog(stream, want)?;
         let record = loop {
             let encrypted = self.vlog_encrypted(seg)?;
             let seed = self.vlog_seed_of(seg)?;
@@ -1630,7 +1613,7 @@ impl Engine {
             let len = if encrypted { enc_len } else { plain_len };
             if s.bytes + len > room {
                 self.seal_vlog(seg)?;
-                seg = self.open_vlog_segment(tier, len)?;
+                seg = self.open_vlog_segment(stream, len)?;
                 continue;
             }
             break if encrypted {
@@ -1684,14 +1667,14 @@ impl Engine {
         }
     }
 
-    fn current_vlog(&mut self, tier: Tier, need: u64) -> Result<u64> {
-        let existing = match tier {
-            Tier::Hot => self.vlog_open.get(&0).copied(),
-            Tier::Cold => self.vlog_cold_open,
+    fn current_vlog(&mut self, stream: Stream, need: u64) -> Result<u64> {
+        let existing = match stream {
+            Stream::Write => self.vlog_open,
+            Stream::Survivor => self.vlog_survivor_open,
         };
         match existing {
             Some(id) => Ok(id),
-            None => self.open_vlog_segment(tier, need),
+            None => self.open_vlog_segment(stream, need),
         }
     }
 
@@ -1721,18 +1704,13 @@ impl Engine {
         }
         // Tree 7 is written once, by the commit that publishes the seal.
         self.vlog_dirty.insert(id);
-        if self.vlog_cold_open == Some(id) {
-            self.vlog_cold_open = None;
+        if self.vlog_survivor_open == Some(id) {
+            self.vlog_survivor_open = None;
         }
-        self.vlog_open.retain(|_, v| *v != id);
+        if self.vlog_open == Some(id) {
+            self.vlog_open = None;
+        }
         Ok(())
-    }
-
-    pub fn mark_clustered(&mut self, id: u64, clustered: bool) -> Result<()> {
-        if let Some(s) = self.vlog_stats.get_mut(&id) {
-            s.clustered = clustered;
-        }
-        self.write_vlog_stats(id)
     }
 
     fn write_vlog_stats(&mut self, id: u64) -> Result<()> {
@@ -2682,7 +2660,7 @@ impl Engine {
         let tree_end = tree.checked_add(1).map(|t| t.to_be_bytes().to_vec());
         let refs = self.all_refs_shared()?;
         let mut sources = Vec::with_capacity(self.memtable.len() + refs.len());
-        // The memtable is bounded (`memtable_entry_limit`), so its part of the
+        // The memtable is bounded (`memtable_bytes`), so its part of the
         // range is copied once: the cursor then sees one point in time.
         for shard in &self.memtable {
             let bounds = (
@@ -2747,7 +2725,7 @@ impl Engine {
 
     /// §8.1 — sort the window by `(vlog_segment_id, offset)` and **coalesce
     /// reads of records that fall in the same page**. The coalescing is what
-    /// `value_reads_per_scanned_row` measures: over a `clustered` cold segment
+    /// `value_reads_per_scanned_row` measures: over a SURVIVOR segment
     /// the scattered reads become strictly sequential, and the metric falls
     /// from ~1 per row to ~1 per page of rows.
     fn drain_readahead(
@@ -3249,6 +3227,23 @@ impl Engine {
         }
     }
 
+    /// F-280: a restore abandons every write the checkpoint does not hold.
+    pub(crate) fn clear_memtable(&mut self) {
+        self.memtable.iter_mut().for_each(BTreeMap::clear);
+        self.memtable_bytes = 0;
+        self.memtable_range_deletes = 0;
+    }
+
+    /// F-280: drops the running jobs when the manifest they were planned
+    /// against is replaced (restore, repair).
+    pub(crate) fn abandon_running(&mut self) {
+        for job in std::mem::take(&mut self.running) {
+            if let crate::maint::MaintJob::Compact(j) = job {
+                self.abandon_compaction(*j);
+            }
+        }
+    }
+
     /// `10-transactions.md` §5 — publishing the manifest edit is the only
     /// place concurrent compactions serialize, and it is microseconds.
     pub fn finish_compaction(&mut self, mut job: CompactionJob) -> Result<()> {
@@ -3356,11 +3351,6 @@ impl Engine {
     /// name yet.
     pub fn unpublished_outputs(&self) -> bool {
         self.running.iter().any(|j| matches!(j, crate::maint::MaintJob::Compact(c) if !c.outputs.is_empty()))
-    }
-
-    /// The maintenance loop (10 §6.2) on whatever credit is banked.
-    pub fn maybe_compact(&mut self, _budget_bytes: Option<u64>) -> Result<()> {
-        self.maintain()
     }
 
     /// `13-operations.md` §5's `shrink()`: relocate live extents downward and
@@ -3713,7 +3703,6 @@ impl Engine {
 
     pub fn commit(&mut self, durability: Durability) -> Result<u64> {
         self.wait_for_space()?; // 04 §6.7: before the batch is written
-        self.publish_due = false;
         // 10 §2: sync and full force step D; none and os never do.
         // ponytail: not for the loop's own publishes (asked the parent).
         if !self.in_maint && matches!(durability, Durability::Sync | Durability::Full) {
@@ -3753,23 +3742,6 @@ impl Engine {
             }
         }
         Ok(id)
-    }
-
-    /// F-194: commits if a compaction finished since the last commit. A
-    /// compaction's frees are reusable only once a superblock names its result
-    /// (01 §6), and only a commit writes one, so between a host's commits every
-    /// output grew the file. Java publishes at the end of each compaction; here
-    /// one can end inside a multi-key write, so callers ([`crate::database`]'s
-    /// collection ops) run this once the write is whole. Engine-level callers
-    /// keep committing themselves.
-    pub fn publish_if_due(&mut self) -> Result<()> {
-        if self.publish_due {
-            // The whole memtable goes: a flush on a full memtable may have cut
-            // the write, and its rest is still here.
-            self.flush()?;
-            self.commit(Durability::Sync)?;
-        }
-        Ok(())
     }
 
     /// Writes every open spatial and vector index back and republishes its
@@ -4082,10 +4054,6 @@ impl Engine {
         self.quarantined.values().flat_map(|r| r.trees.iter().copied()).collect()
     }
 
-    pub fn memtable_pressure(&self) -> (usize, usize) {
-        (self.memtable_len(), self.memtable_entry_limit)
-    }
-
     pub fn page_size(&self) -> usize {
         self.pager.page_size
     }
@@ -4099,7 +4067,7 @@ pub fn encode_vlog_stats(s: &VlogStats) -> Vec<u8> {
         ("records".to_string(), u(s.records)),
         ("sealed".to_string(), Value::Bool(s.sealed)),
         ("sealed_seq".to_string(), u(s.sealed_seq)),
-        ("stream".to_string(), Value::Int { w: NumType::U8, neg: false, mag: s.tier as u128 }),
+        ("stream".to_string(), Value::Int { w: NumType::U8, neg: false, mag: s.stream as u128 }),
         ("start_page".to_string(), u(s.start_page)),
         ("pages".to_string(), Value::Int { w: NumType::U32, neg: false, mag: s.pages as u128 }),
         ("live_bytes".to_string(), u(s.live_bytes)),
@@ -4122,7 +4090,7 @@ pub fn decode_vlog_stats(id: u64, v: &[u8]) -> Result<VlogStats> {
         records: u("records"),
         sealed: matches!(d.field("sealed"), Some(Value::Bool(true))),
         sealed_seq: u("sealed_seq"),
-        tier: u("stream") as u8,
+        stream: u("stream") as u8,
         start_page: u("start_page"),
         pages: u("pages") as u32,
         live_bytes: u("live_bytes"),

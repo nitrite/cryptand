@@ -79,7 +79,7 @@ fn concurrency_n_writers_m_scanners_and_a_compaction_throughout() {
     store.commit_once().unwrap();
     {
         let mut e = store.engine.lock().unwrap();
-        e.maybe_compact(None).unwrap();
+        e.maintain().unwrap();
         e.commit(Durability::Sync).unwrap();
         // "the final database must pass `cryptand verify`"
         let r = e.verify().unwrap();
@@ -104,7 +104,6 @@ fn read_tail_p99_is_at_most_2_and_p99_9_at_most_3() {
     let (_t, mut e) = engine("readtail", Profile::Desktop);
     // One above the loop's own flush at 500, so the loop (which drains after
     // each flush) flushes rather than `write`'s F-153 bound.
-    e.memtable_entry_limit = 501;
     let n = 20_000i64;
     let mut rng = Rng::new(0x5EED);
     let mut ids: Vec<i64> = (0..n).collect();
@@ -114,17 +113,17 @@ fn read_tail_p99_is_at_most_2_and_p99_9_at_most_3() {
     }
     for &id in &ids {
         e.put(T, &Value::NitriteId(id), format!("v{id}").as_bytes()).unwrap();
-        if e.memtable_pressure().0 >= 500 {
+        if e.memtable_len() >= 500 {
             e.flush().unwrap();
-            e.maybe_compact(Some(u64::MAX)).unwrap();
+            e.maintain().unwrap();
         }
     }
     for _ in 0..n / 2 {
         let id = rng.below(n as u64) as i64;
         e.put(T, &Value::NitriteId(id), b"updated").unwrap();
-        if e.memtable_pressure().0 >= 500 {
+        if e.memtable_len() >= 500 {
             e.flush().unwrap();
-            e.maybe_compact(Some(u64::MAX)).unwrap();
+            e.maintain().unwrap();
         }
     }
     e.flush().unwrap();
@@ -151,15 +150,13 @@ fn read_tail_p99_is_at_most_2_and_p99_9_at_most_3() {
 
 #[test]
 fn aged_scan_stays_within_1_5x_and_0_3_value_reads_per_row() {
-    // Enforces four MUSTs whose violation is invisible to every other check:
-    // clustered promotion (§6.3), cold-tier collection (§6.8), the
-    // locality-debt bound (§6.9), and value readahead (§8.1).
+    // Enforces MUSTs whose violation is invisible to every other check:
+    // value-log collection (04 §6.8) and value readahead (§8.1).
     let (_t, mut e) = engine("agedscan", Profile::Desktop);
-    e.memtable_entry_limit = 400;
     // `11-conformance.md` §6: the fixture MUST set `inline_max` below its own
     // documents. Every profile now puts it at a quarter page
     // (`12-profiles.md` §2.5), so a 600-byte value is **inline** and none of
-    // the four mechanisms under test engages at all. The literal 600 used to
+    // the mechanisms under test engages at all. The literal 600 used to
     // clear `desktop`'s old 256 by accident; when the default moved, this test
     // kept passing with `v/row 0.000` and a ratio of 1.0.
     e.sb.inline_max = 256;
@@ -167,15 +164,12 @@ fn aged_scan_stays_within_1_5x_and_0_3_value_reads_per_row() {
     let value = vec![3u8; 600]; // above inline_max, so every value separates
     for i in 0..n {
         e.put(T, &Value::NitriteId(i), &value).unwrap();
-        if e.memtable_pressure().0 >= 400 {
+        if e.memtable_len() >= 400 {
             e.flush().unwrap();
         }
     }
     e.flush().unwrap();
-    // The bound of §6.9 is stated over a database "not under active write
-    // pressure", so both scans are measured in that state: a full compaction
-    // to the last level, which is what promotes surviving values into the cold
-    // tier in key order (§6.3), followed by collection (§6.8).
+    // Both scans are measured after a full compaction and collection (§6.8).
     e.compact().unwrap();
 
     e.pager.page_reads = 0;
@@ -190,9 +184,9 @@ fn aged_scan_stays_within_1_5x_and_0_3_value_reads_per_row() {
     for _ in 0..n * 10 {
         let id = rng.below(n as u64) as i64;
         e.put(T, &Value::NitriteId(id), &value).unwrap();
-        if e.memtable_pressure().0 >= 400 {
+        if e.memtable_len() >= 400 {
             e.flush().unwrap();
-            e.maybe_compact(Some(u64::MAX)).unwrap();
+            e.maintain().unwrap();
         }
     }
     e.flush().unwrap();
@@ -347,11 +341,10 @@ fn the_filter_bytes_match_the_recorded_ones_not_merely_the_rate() {
 fn one_corrupt_page_does_not_make_the_database_unreadable() {
     let t = TempDb::new("containment");
     let mut e = Engine::create(&t.path, Profile::Desktop).unwrap();
-    e.memtable_entry_limit = 250;
     // Three L0 segments, under `l0_trigger`: at it, the commit's credit compacts them (10 §6.2).
     for i in 0..750i64 {
         e.put(T, &Value::NitriteId(i), format!("v{i}").as_bytes()).unwrap();
-        if e.memtable_pressure().0 >= 250 {
+        if e.memtable_len() >= 250 {
             e.flush().unwrap();
         }
     }
@@ -445,7 +438,6 @@ fn a_crash_at_a_randomized_point_leaves_a_structurally_valid_database() {
             let mut acked = Vec::new();
             {
                 let mut e = Engine::create(&t.path, Profile::Desktop).unwrap();
-                e.memtable_entry_limit = 50;
                 for batch in 0..40i64 {
                     for i in 0..10i64 {
                         e.put(T, &Value::NitriteId(batch * 10 + i), b"v").unwrap();

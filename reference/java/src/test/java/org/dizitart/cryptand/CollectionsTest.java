@@ -34,7 +34,6 @@ class CollectionsTest {
     private static Engine.Options options() {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 64;
         // `os` rather than `sync`: these tests are about semantics, and on a
         // spinning or external volume an fsync per commit turns a 150 ms suite
         // into a 60 s one without covering one extra branch. The durability

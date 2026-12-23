@@ -32,6 +32,7 @@ impl EngineRepair for Engine {
     /// §3 — rebuild the manifest by scanning the file for `SEGMENT_HEADER`
     /// pages and reading their `level`, `group`, key bounds and seq range.
     fn rebuild_manifest(&mut self) -> Result<RepairReport> {
+        self.abandon_running(); // F-280: planned against the manifest replaced here
         let mut rep = RepairReport::default();
         let mut fresh = Manifest::new((0, 0));
         fresh.tree.commit_id = self.sb.commit_id + 1;
@@ -166,7 +167,6 @@ impl EngineRepair for Engine {
                     // forbids re-appending to a segment this session did not
                     // open, and a repair is by definition a new session.
                     sealed: true,
-                    clustered: false,
                     min_key: None,
                     max_key: None,
                     start_page: page,
@@ -178,8 +178,7 @@ impl EngineRepair for Engine {
                     live_records: records,
                     sealed_seq: head.created_seq,
                     live_raw: 0,
-                    tier: head.tier as u8,
-                    heat: head.heat as u8,
+                    stream: head.stream as u8,
                     created_seq: head.created_seq,
                     last_gc_seq: 0,
                 },

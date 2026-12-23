@@ -88,7 +88,7 @@ void main(List<String> args) async {
       memtableEntries: 4096,
       levels: LevelPolicy.desktop));
   final r = await fill(db, n, true);
-  db.engine.drainCompaction();
+  db.engine.maybeCompact();
   await DatabaseFile.save(db, path);
 
   // **This implementation's write path differs, and the row says so rather
@@ -194,7 +194,7 @@ void main(List<String> args) async {
       levels: LevelPolicy.desktop));
   db2.engine.store.pageCodec = Codec.lz4;
   await fill(db2, n, true);
-  db2.engine.drainCompaction();
+  db2.engine.maybeCompact();
   await DatabaseFile.save(db2, path2);
   final bytesOn = File(path2).lengthSync();
   row('codec_bytes_on', bytesOn, 'bytes', primary: true);

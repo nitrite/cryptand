@@ -272,8 +272,7 @@ public final class Database implements AutoCloseable {
      * document written, and that walked the whole catalog here — decoding a CKE
      * key and a {@code TreeDescriptor} per entry into a fresh map — while
      * holding {@link Engine#lockStructure}, the <em>global</em> lock the
-     * committer and the compactor hold for the whole of their critical
-     * sections.
+     * committer holds for the whole of its critical sections.
      *
      * <p>So every insert queued behind whatever maintenance was running. A
      * sample of 25 stacks during the CRUD matrix found the main thread parked on

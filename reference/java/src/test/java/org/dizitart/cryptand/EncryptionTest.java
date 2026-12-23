@@ -57,7 +57,6 @@ class EncryptionTest {
     private static Engine.Options encrypted(byte[] rawKey) {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 64;
         o.encrypt = true;
         o.rawKey = rawKey;
         o.durability = Superblock.Durability.OS;
@@ -278,7 +277,6 @@ class EncryptionTest {
         for (int session = 0; session < 5; session++) {
             Engine.Options o = session == 0 ? encrypted(k) : new Engine.Options();
             o.profile = Profile.DESKTOP;
-            o.memtableEntries = 64;
             o.durability = Superblock.Durability.OS;
             o.rawKey = k;
             try (Engine e = session == 0 ? Engine.create(f, o) : Engine.open(f, o)) {
@@ -360,7 +358,6 @@ class EncryptionTest {
         byte[] password = "correct horse battery staple".getBytes(StandardCharsets.UTF_8);
         Engine.Options create = new Engine.Options();
         create.profile = Profile.MOBILE;
-        create.memtableEntries = 64;
         create.encrypt = true;
         create.durability = Superblock.Durability.OS;
         create.password = password.clone();

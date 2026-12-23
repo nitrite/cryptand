@@ -621,7 +621,7 @@ Future<void> pathoRung(String path, int n, String? only) async {
     }
     await e.commit();
     final buildS = sw.elapsedMilliseconds / 1000;
-    e.drainCompaction();
+    e.maybeCompact();
     await e.commit();
     await e.close();
     db = await DatabaseFile.open(p);

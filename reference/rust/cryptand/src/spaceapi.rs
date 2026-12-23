@@ -25,9 +25,8 @@ pub trait SpaceApi {
 
 impl SpaceApi for Engine {
     fn compact_step(&mut self) -> Result<Step> {
-        let budget = self.profile.compaction_step_bytes as u64;
         let before = self.refs_at(0)?.len();
-        self.maybe_compact(Some(budget))?;
+        self.maintain()?;
         let after = self.refs_at(0)?.len();
         Ok(if before == after && self.pick_compaction()?.is_none() { Step::Done } else { Step::More })
     }

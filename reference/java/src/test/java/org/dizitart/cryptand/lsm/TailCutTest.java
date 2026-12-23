@@ -31,7 +31,6 @@ class TailCutTest {
         Path f = dir.resolve("t.cff");
         Engine.Options o = new Engine.Options();
         o.durability = durability;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(f, o);
         for (int i = 0; i < 3000; i++) {
             e.batch().put(1, key(i), val(i)).commit();

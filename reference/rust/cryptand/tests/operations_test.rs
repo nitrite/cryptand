@@ -97,8 +97,8 @@ fn the_backpressure_curve_is_quadratic_and_has_no_cliff() {
         prev = d;
     }
     let bp =
-        Backpressure::compute(&[Bound { name: "locality_debt", current: 40.0, soft: 20.0, hard: 40.0 }]);
-    assert_eq!(bp.cause, Some("locality_debt"), "the bound that caused it MUST be exposed");
+        Backpressure::compute(&[Bound { name: "space_budget", current: 40.0, soft: 20.0, hard: 40.0 }]);
+    assert_eq!(bp.cause, Some("space_budget"), "the bound that caused it MUST be exposed");
 }
 
 #[test]
@@ -151,11 +151,10 @@ fn an_expired_checkpoint_is_dropped_automatically() {
 #[test]
 fn an_incremental_backup_copies_only_what_changed() {
     let (_t, mut e) = engine("incr", Profile::Desktop);
-    e.memtable_entry_limit = 100;
     // Three L0 segments, under `l0_trigger`: at it, the commit's credit compacts them (10 §6.2).
     for i in 0..300i64 {
         e.put(T, &Value::NitriteId(i), b"v").unwrap();
-        if e.memtable_pressure().0 >= 100 {
+        if e.memtable_len() >= 100 {
             e.flush().unwrap();
         }
     }
@@ -204,12 +203,11 @@ fn a_lost_manifest_is_rebuilt_from_the_segment_headers() {
     // §3 — "every field the manifest holds is duplicated in the segment header
     // for exactly this reason", and `group` is there for no other reason.
     let (_t, mut e) = engine("repair", Profile::Desktop);
-    e.memtable_entry_limit = 100;
     for i in 0..600i64 {
         e.put(T, &Value::NitriteId(i), b"v").unwrap();
-        if e.memtable_pressure().0 >= 100 {
+        if e.memtable_len() >= 100 {
             e.flush().unwrap();
-            e.maybe_compact(Some(u64::MAX)).unwrap();
+            e.maintain().unwrap();
         }
     }
     e.flush().unwrap();
@@ -300,10 +298,9 @@ fn rebuilding_value_log_stats_skips_a_collected_segments_leftover_head() {
 #[test]
 fn every_maintenance_operation_is_incremental_and_resumable() {
     let (_t, mut e) = engine("spaceapi", Profile::Mobile);
-    e.memtable_entry_limit = 100;
     for i in 0..1500i64 {
         e.put(T, &Value::NitriteId(i), b"v").unwrap();
-        if e.memtable_pressure().0 >= 100 {
+        if e.memtable_len() >= 100 {
             e.flush().unwrap();
         }
     }
@@ -514,4 +511,42 @@ fn a_metric_this_engine_cannot_compute_is_unavailable_and_not_a_plausible_zero()
         matches!(m.get("bytes_written_logical"), Some(cryptand::metrics::Metric::Count(_))),
         "bytes_written_logical is computable and must be reported as a count"
     );
+}
+
+#[test]
+fn f280_a_restore_drops_the_memtable_and_the_running_jobs() {
+    // 13 §1: everything written after the checkpoint becomes unreachable. The
+    // memtable and a running compaction both hold such rows.
+    let (_t, mut e) = engine("f280", Profile::Desktop);
+    e.profile.segment_target_bytes = 64 << 10;
+    e.sb.segment_target_bytes = 64 << 10;
+    e.profile.compaction_step_bytes = 8 << 10;
+    e.profile.memtable_bytes = 128 << 10;
+    for i in 0..1000i64 {
+        e.put(T, &Value::NitriteId(i), b"before").unwrap();
+    }
+    e.create_checkpoint("v1", None).unwrap();
+    let mut i = 0i64;
+    while !e.unpublished_outputs() {
+        assert!(i < 200_000, "no commit landed inside a job");
+        e.put(T, &Value::NitriteId(i), &[7u8; 60]).unwrap();
+        i += 1;
+        if i % 100 == 0 {
+            e.commit(Durability::Os).unwrap();
+        }
+    }
+    e.put(T, &Value::NitriteId(1), b"unflushed").unwrap();
+    e.restore_checkpoint("v1").unwrap();
+    let check = |e: &mut Engine| {
+        let rows = e.scan_tree(T, None, None, None, true).unwrap();
+        assert_eq!(rows.len(), 1000);
+        assert_eq!(e.get(T, &Value::NitriteId(1)).unwrap().as_deref(), Some(&b"before"[..]));
+    };
+    check(&mut e);
+    e.put(T, &Value::NitriteId(2), b"before").unwrap(); // visible_seq passes the abandoned rows
+    e.commit(Durability::Sync).unwrap();
+    check(&mut e);
+    e.compact().unwrap();
+    check(&mut e);
+    assert!(e.verify().unwrap().of(Class::Corruption).is_empty());
 }

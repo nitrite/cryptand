@@ -1,7 +1,9 @@
 # Experiments
 
 One-off scripts kept because `REPORT.md` cites their output as evidence. They
-are excluded from `dart analyze` and are not part of the library.
+are excluded from `dart analyze` and are not part of the library. The `p8_*`
+scripts measured CFF 1.x promotion and `locality_debt`; they went with that
+code (git history has them).
 
 | script | what it settled |
 |---|---|
@@ -13,6 +15,4 @@ are excluded from `dart analyze` and are not part of the library.
 | `hash_entropy2.dart` | Whether a CRC-based filter hash carries 64 bits. Answer: no, 32 — 1868 collisions over 4M random keys against 1863 predicted by the birthday bound. This is what replaced the phase-1 CRC recommendation with CFH-64. |
 | `hash_variants.dart`, `hash_entropy.dart` | False-positive rate of each hash candidate across five key shapes. |
 | `cfh_check.dart` | That the signed Dart constants in `cfh64()` are the unsigned values the spec prints, plus entropy and FPR of the shipped function. |
-| `p8_diag.dart` | Why an aged scan cost 2.14x while `locality_debt` read 0 %. Answer: 19 individually-sorted cold runs. |
-| `p8_sweep.dart`, `p8_cost.dart` | The locality/space/write-amplification trade, and that a debt trigger holds the aged scan at 1.00x where a space trigger does not. |
 | `dbg.dart` | Segment descent correctness across sizes; found the separator-bounds bug at height 3. |

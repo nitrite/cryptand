@@ -45,7 +45,6 @@ class DurabilityTest {
     private static Engine.Options sync() {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 64;
         o.durability = Superblock.Durability.SYNC;
         return o;
     }

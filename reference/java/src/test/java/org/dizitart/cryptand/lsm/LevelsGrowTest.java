@@ -26,7 +26,6 @@ class LevelsGrowTest {
         Path path = dir.resolve("db.cff");
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
-        o.backgroundCompaction = false;
         byte[] v = new byte[64]; // inline (12: inline_max 64), so the tree carries the bytes
         Arrays.fill(v, (byte) 7);
         int grown;

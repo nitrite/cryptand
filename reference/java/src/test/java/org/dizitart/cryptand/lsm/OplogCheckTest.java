@@ -188,7 +188,6 @@ class OplogCheckTest {
             // `none`: the writer acknowledges itself, so a lone put is not an fsync.
             o.durability = Superblock.Durability.NONE;
             o.clock = () -> clock;
-            o.backgroundCompaction = !Boolean.getBoolean("oplog.idle");
             if (encrypted) {
                 o.encrypt = true;
                 o.rawKey = KEY.clone();
@@ -501,11 +500,9 @@ class OplogCheckTest {
         List<VlogStats> v = new ArrayList<>(e.vlog().currentStats());
         v.sort(java.util.Comparator.comparingLong(x -> x.segmentId));
         for (VlogStats x : v) {
-            if (x.lastGcSeq == 0) {
-                s.append(' ').append(x.segmentId).append(':').append(x.bytes).append(':').append(x.liveBytes);
-                if (layoutPositions) {
-                    s.append(':').append(x.pages);
-                }
+            s.append(' ').append(x.segmentId).append(':').append(x.bytes).append(':').append(x.liveBytes);
+            if (layoutPositions) {
+                s.append(':').append(x.pages);
             }
         }
         return s.toString();

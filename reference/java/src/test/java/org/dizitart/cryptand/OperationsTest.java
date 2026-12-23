@@ -39,7 +39,6 @@ class OperationsTest {
     private static Engine.Options options() {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 64;
         o.durability = Superblock.Durability.OS;
         return o;
     }
@@ -93,6 +92,45 @@ class OperationsTest {
         }
     }
 
+    /** 13 §1: everything written after the checkpoint becomes unreachable, a running job's rows too. */
+    @Test
+    @DisplayName("F-280: a restore drops the memtable and the running jobs")
+    void restoreDropsRunningJobs(@TempDir Path dir) {
+        Engine.Options o = options();
+        o.profile = Profile.MOBILE;
+        try (Engine e = Engine.create(dir.resolve("f280.cryptand"), o)) {
+            for (int i = 0; i < 1000; i++) {
+                e.batch().put(TREE, key(i), val("before")).commit();
+            }
+            e.commitNow();
+            e.checkpoint("v1", null, true);
+            int n = 0;
+            while (e.runningJobs() == 0) {
+                assertTrue(n < 2_000_000, "no job was left running");
+                Engine.Batch b = e.batch();
+                for (int j = 0; j < 1000; j++) {
+                    b.put(TREE, key(n++), new byte[60]);
+                }
+                b.commit();
+                e.commitNow();
+            }
+            e.batch().put(TREE, key(1), val("unflushed")).commit();
+            e.restore("v1");
+            assertArrayEquals(val("before"), e.get(TREE, key(1)));
+            for (int i = 0; i < 4000; i++) { // credit for an abandoned job to publish
+                e.batch().put(TREE, key(2), val("before")).commit();
+            }
+            e.commitNow();
+            assertArrayEquals(val("before"), e.get(TREE, key(3)));
+            e.compact();
+            for (int i = 0; i < 1000; i++) {
+                assertArrayEquals(val("before"), e.get(TREE, key(i)));
+            }
+            assertNull(e.get(TREE, key(1000)));
+            assertEquals(List.of(), Verify.run(e).of(Verify.Kind.CORRUPTION));
+        }
+    }
+
     @Test
     @DisplayName("restoring a checkpoint keeps the other checkpoints")
     void restoreKeepsCheckpoints(@TempDir Path dir) {
@@ -126,6 +164,27 @@ class OperationsTest {
                 assertThrows(InvalidArgumentException.class, () -> e.checkpoint("big", null, false));
             }
             assertNotNull(e.checkpoint("big", null, true));
+        }
+    }
+
+    /** F-279: 13 §6. Without the count the space limit above could never refuse anything. */
+    @Test
+    @DisplayName("versions a snapshot pins are counted, and count against the checkpoint limit")
+    void pinnedBytesAreCounted(@TempDir Path dir) {
+        Engine.Options o = options();
+        o.checkpointSpaceLimitPct = 0;
+        try (Engine e = Engine.create(dir.resolve("p.cryptand"), o)) {
+            for (int i = 0; i < 20; i++) {
+                e.batch().put(TREE, key(i), val("old" + i)).commit();
+            }
+            e.commitNow();
+            e.checkpoint("pin", null, true);
+            for (int i = 0; i < 20; i++) {
+                e.batch().put(TREE, key(i), val("new" + i)).commit();
+            }
+            e.compact();
+            assertTrue(e.pinnedBySnapshots() > 0, "nothing counted as pinned");
+            assertThrows(InvalidArgumentException.class, () -> e.checkpoint("big", null, false));
         }
     }
 
@@ -166,7 +225,6 @@ class OperationsTest {
     @DisplayName("a backup keeps the newest version of a key with two on disk")
     void backupKeepsTheNewestVersion(@TempDir Path dir) {
         Engine.Options o = options();
-        o.memtableEntries = 100_000;
         try (Engine e = Engine.create(dir.resolve("v.cryptand"), o)) {
             e.batch().put(TREE, key(1), val("old")).commit();
             e.batch().put(TREE, key(1), val("new")).commit();
@@ -301,7 +359,6 @@ class OperationsTest {
             assertTrue(m.get("nonces_allocated") instanceof Metrics.Value.Unavailable,
                     "an unencrypted file allocates no nonces");
             assertTrue(m.get("bytes_written_logical") instanceof Metrics.Value.Number);
-            assertTrue(m.get("locality_debt") instanceof Metrics.Value.Number);
             assertEquals(0, ((Metrics.Value.Number) m.get("unavailable_ranges")).value(),
                     "0 unavailable ranges is the normal state and must be askable");
             assertTrue(m.unavailable().contains("page_cache_hit_rate"));

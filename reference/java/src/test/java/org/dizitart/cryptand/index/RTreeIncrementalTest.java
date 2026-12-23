@@ -51,7 +51,6 @@ class RTreeIncrementalTest {
         try {
             Engine.Options o = new Engine.Options();
             o.profile = Profile.DESKTOP;
-            o.memtableEntries = 256;
             o.durability = Superblock.Durability.OS;
             Path f = dir.resolve("r.cryptand");
             Random rnd = new Random(195);

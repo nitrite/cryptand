@@ -164,7 +164,7 @@ void main() {
         }
         await src.flush();
       }
-      src.drainCompaction();
+      src.maybeCompact();
       final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
       final r = Backup.full(src, dst, newUuid: uuid(2), compacting: true);
       expect(r.verified, isTrue);
@@ -258,16 +258,13 @@ void main() {
       expect(e.verifyStructure().isSound, isTrue);
     });
 
-    test('collect and cluster report what they did', () async {
+    test('collect reports what it did', () async {
       final e = Engine(memtableEntries: 100, inlineMax: 128);
       for (var i = 0; i < 400; i++) {
         await e.put(tree, CNitriteId(i % 40), doc(dict, i));
       }
       await e.compact();
       expect((await e.collect()).done, isTrue);
-      final c = await e.cluster();
-      expect(c.done, isTrue,
-          reason: 'locality_debt is inside its bound after a compaction');
     });
 
     test('remove_key refuses to remove the last slot of an encrypted file', () async {

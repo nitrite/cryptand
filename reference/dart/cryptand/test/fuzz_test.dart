@@ -52,7 +52,7 @@ Future<Uint8List> fixtureImage(String path) async {
   }
   assert(idx.treeId != 0);
   await db.engine.flush();
-  db.engine.drainCompaction();
+  db.engine.maybeCompact();
   await DatabaseFile.save(db, path);
   return File(path).readAsBytesSync();
 }

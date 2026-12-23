@@ -18,8 +18,7 @@ import java.util.Arrays;
  * <p>A page-aligned extent whose head page is written <strong>once</strong>,
  * when the extent is allocated, and never rewritten. It therefore holds only
  * the segment's immutable identity; everything that changes as it fills —
- * {@code bytes}, {@code records}, {@code sealed}, {@code clustered},
- * {@code min_key}, {@code max_key} and the liveness counters — lives in the
+ * {@code bytes}, {@code records}, {@code sealed} and the liveness counters — lives in the
  * value-log stats tree, tree 7.
  *
  * <p>That split is not bookkeeping taste. {@code 01-container.md} §1 says no
@@ -43,21 +42,16 @@ public final class VlogSegment {
      */
     public static final int DATA_OFFSET = PageHeader.BYTES + HEAD_BYTES;
 
-    public static final int TIER_HOT = 0;
-    public static final int TIER_COLD = 1;
-
-    /** Heat classes, §6.6. A writer with no heat information MUST use {@link #HEAT_FIRST}. */
-    public static final int HEAT_FIRST = 0;
-    public static final int HEAT_WARM = 1;
-    public static final int HEAT_HOT = 2;
+    /** The append streams, 04 §6.1. */
+    public static final int STREAM_WRITE = 0;
+    public static final int STREAM_SURVIVOR = 1;
 
     public long segmentId;
     public long createdSeq;
     /** Bytes of record space: {@code extent_pages * page_size - data_offset}. */
     public long capacity;
     public int dataOffset = DATA_OFFSET;
-    public int tier;
-    public int heatClass;
+    public int stream;
     public int codec;
     public int encrypted;
     public long nonceBase;
@@ -72,7 +66,7 @@ public final class VlogSegment {
         w.bytes(MAGIC);
         w.u64(segmentId).u64(createdSeq).u64(capacity);
         w.u32(dataOffset);
-        w.u8(tier).u8(heatClass).u8(codec).u8(encrypted);
+        w.u8(stream).u8(0).u8(codec).u8(encrypted);
         w.u64(nonceBase);
         w.u64(crcSeed);
         for (int i = 0; i < 8; i++) {
@@ -96,8 +90,8 @@ public final class VlogSegment {
         s.createdSeq = r.u64();
         s.capacity = r.u64();
         s.dataOffset = r.u32();
-        s.tier = r.u8();
-        s.heatClass = r.u8();
+        s.stream = r.u8();
+        r.u8(); // reserved (was heat_class)
         s.codec = r.u8();
         s.encrypted = r.u8();
         s.nonceBase = r.u64();

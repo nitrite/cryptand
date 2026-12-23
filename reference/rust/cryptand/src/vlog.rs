@@ -1,4 +1,4 @@
-//! `04-segments.md` §6 — the value log: two tiers, append-only segments,
+//! `04-segments.md` §6 — the value log: two streams, append-only segments,
 //! reserve-then-write appends, and the pointer that replaces a value in a leaf
 //! cell.
 //!
@@ -17,39 +17,19 @@ pub const VLOG_MAGIC: [u8; 8] = [0x43, 0x52, 0x59, 0x5F, 0x56, 0x4C, 0x47, 0x1A]
 pub const DATA_OFFSET: u32 = 104;
 pub const POINTER_BYTES: usize = 16;
 
-/// §6.1.
+/// §6.1: the two append streams, head byte 36.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tier {
-    Hot = 0,
-    Cold = 1,
+pub enum Stream {
+    Write = 0,
+    Survivor = 1,
 }
 
-impl Tier {
-    pub fn from_code(c: u8) -> Tier {
+impl Stream {
+    pub fn from_code(c: u8) -> Stream {
         if c == 1 {
-            Tier::Cold
+            Stream::Survivor
         } else {
-            Tier::Hot
-        }
-    }
-}
-
-/// §6.6 — the format records the class; the classifier is the
-/// implementation's. A writer with no heat information MUST use `FIRST`, which
-/// is correct and merely slower.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Heat {
-    First = 0,
-    Warm = 1,
-    Hot = 2,
-}
-
-impl Heat {
-    pub fn from_code(c: u8) -> Heat {
-        match c {
-            1 => Heat::Warm,
-            2 => Heat::Hot,
-            _ => Heat::First,
+            Stream::Write
         }
     }
 }
@@ -90,8 +70,7 @@ pub struct VlogHead {
     pub created_seq: u64,
     pub capacity: u64,
     pub data_offset: u32,
-    pub tier: Tier,
-    pub heat: Heat,
+    pub stream: Stream,
     pub codec: u8,
     pub encrypted: bool,
     pub nonce_base: u64,
@@ -110,7 +89,7 @@ impl VlogHead {
         page[b + 16..b + 24].copy_from_slice(&self.created_seq.to_le_bytes());
         page[b + 24..b + 32].copy_from_slice(&self.capacity.to_le_bytes());
         page[b + 32..b + 36].copy_from_slice(&self.data_offset.to_le_bytes());
-        page[b + 36] = self.tier as u8;
+        page[b + 36] = self.stream as u8;
         page[b + 37] = 0; // reserved (was heat_class)
         page[b + 38] = self.codec;
         page[b + 39] = u8::from(self.encrypted);
@@ -141,8 +120,7 @@ impl VlogHead {
             created_seq: u64le(page, b + 16),
             capacity: u64le(page, b + 24),
             data_offset: u32le(page, b + 32),
-            tier: Tier::from_code(page[b + 36]),
-            heat: Heat::First,
+            stream: Stream::from_code(page[b + 36]),
             codec: page[b + 38],
             encrypted: page[b + 39] != 0,
             nonce_base: u64le(page, b + 40),
@@ -161,7 +139,6 @@ pub struct VlogStats {
     pub bytes: u64,
     pub records: u64,
     pub sealed: bool,
-    pub clustered: bool,
     pub min_key: Option<Vec<u8>>,
     pub max_key: Option<Vec<u8>>,
     pub start_page: u64,
@@ -170,8 +147,7 @@ pub struct VlogStats {
     /// liveness (GC skips a segment) and MUST NOT understate it.
     pub live_bytes: u64,
     pub live_records: u64,
-    pub tier: u8,
-    pub heat: u8,
+    pub stream: u8,
     pub created_seq: u64,
     pub last_gc_seq: u64,
     /// §6.7 (CFF 2.0): `next_seq` when sealed; 0 while open.
@@ -387,51 +363,6 @@ impl VlogSegment {
     }
 }
 
-/// §6.9's locality debt, over the live value-log bytes of a database.
-///
-/// It counts **surplus runs**, not flags: an earlier draft defined it as "live
-/// bytes in segments without the clustered flag", and a database with nineteen
-/// individually sorted runs read 0 % while its scans had already degraded 2.1x.
-pub fn locality_debt(stats: &[VlogStats], vlog_segment_bytes: u64) -> f64 {
-    let total: u64 = stats.iter().filter(|s| s.live_bytes > 0).map(|s| s.live_bytes).sum();
-    if total == 0 {
-        return 0.0;
-    }
-    // **Cold-tier runs only.** A hot run is the write path's tail: it holds
-    // everything written since the last last-level compaction, it is
-    // unclustered by construction (§6.3 clusters a generation when it is
-    // *promoted*), and neither remedy §6.9 names can act on it. Counting it
-    // made a freshly loaded database read 100 %, and one with a single
-    // clustered cold run plus a live tail read 40 % that collecting could not
-    // move — a bound whose remedies cannot reach the bytes it counts is not a
-    // bound.
-    let mut cold: Vec<&VlogStats> = stats
-        .iter()
-        .filter(|s| s.live_bytes > 0 && s.tier == Tier::Cold as u8)
-        .collect();
-    if cold.is_empty() {
-        return 0.0;
-    }
-    cold.sort_by(|a, b| b.live_bytes.cmp(&a.live_bytes));
-    let cold_bytes: u64 = cold.iter().map(|s| s.live_bytes).sum();
-    // F-209: a run holds whole records, so count runs at what they can pack.
-    let record_max = cold.iter().map(|s| s.bytes.div_ceil(s.records.max(1))).max().unwrap_or(1).max(1);
-    let run_capacity = record_max.max(vlog_segment_bytes / record_max * record_max);
-    let ideal = (cold_bytes.div_ceil(run_capacity).max(1) as usize).min(cold.len());
-    let mut surplus = 0u64;
-    for (i, s) in cold.iter().enumerate() {
-        if i >= ideal || !s.clustered {
-            surplus += s.live_bytes;
-        }
-    }
-    surplus as f64 / total as f64
-}
-
-pub fn ideal_runs(stats: &[VlogStats], vlog_segment_bytes: u64) -> u64 {
-    let total: u64 = stats.iter().map(|s| s.live_bytes).sum();
-    total.div_ceil(vlog_segment_bytes.max(1)).max(1)
-}
-
 pub fn live_runs(stats: &[VlogStats]) -> u64 {
     stats.iter().filter(|s| s.live_bytes > 0).count() as u64
 }
@@ -464,26 +395,4 @@ pub fn check_segment_bytes(vlog_segment_bytes: u32) -> Result<()> {
         return invalid("vlog_segment_bytes must be positive");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod f209 {
-    use super::*;
-
-    #[test]
-    fn runs_packed_with_whole_records_have_no_debt() {
-        // 22 full clustered runs of three 256 KiB values framed past a quarter
-        // of a 1 MiB run: the fewest possible. Dividing by the segment size
-        // asked for 17 and read 22.7 %.
-        let run = VlogStats {
-            tier: Tier::Cold as u8,
-            clustered: true,
-            records: 3,
-            live_records: 3,
-            bytes: 3 * ((256 << 10) + 64),
-            live_bytes: 3 * ((256 << 10) + 64),
-            ..Default::default()
-        };
-        assert_eq!(locality_debt(&vec![run; 22], 1 << 20), 0.0);
-    }
 }

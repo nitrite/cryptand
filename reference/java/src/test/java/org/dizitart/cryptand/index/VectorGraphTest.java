@@ -74,7 +74,6 @@ class VectorGraphTest {
         try {
             Engine.Options o = new Engine.Options();
             o.profile = Profile.DESKTOP;
-            o.memtableEntries = 256;
             o.durability = Superblock.Durability.OS;
             Path f = dir.resolve("v.cryptand");
             int dim = 16;

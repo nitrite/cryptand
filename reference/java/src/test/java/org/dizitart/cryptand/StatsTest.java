@@ -219,7 +219,6 @@ class StatsTest {
         org.dizitart.cryptand.lsm.Engine.Options o =
                 new org.dizitart.cryptand.lsm.Engine.Options();
         o.profile = org.dizitart.cryptand.container.Profile.DESKTOP;
-        o.memtableEntries = 64;
         // `os` rather than `sync`: these tests are about §9's arithmetic, and
         // an fsync per commit covers no extra branch here.
         o.durability = org.dizitart.cryptand.container.Superblock.Durability.OS;

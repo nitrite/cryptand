@@ -89,7 +89,7 @@ void main() {
       for (var i = 0; i < 3000; i++) {
         await w.put(tree, CNitriteId(i), doc(dict2, i));
       }
-      w.drainCompaction();
+      w.maybeCompact();
     }
 
     test('a put that does not trigger a flush stays far inside the budget', () async {
@@ -252,13 +252,13 @@ void main() {
         expect(e.get(tree, CNitriteId(i)), doc(dict, i), reason: 'id $i');
       }
       expect(e.scanTree(tree).length, 2000);
-      if (e.hasPendingCompaction) {
-        e.abandonCompaction();
+      if (e.jobsRunning) {
+        e.abandonRunning();
         // Abandoning changes nothing a reader can see.
         expect(e.scanTree(tree).length, 2000);
         expect(e.verifyStructure().isSound, isTrue);
       }
-      e.drainCompaction();
+      e.maybeCompact();
       expect(e.scanTree(tree).length, 2000);
       expect(e.verifyStructure().isSound, isTrue);
     });

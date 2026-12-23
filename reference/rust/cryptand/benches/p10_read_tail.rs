@@ -24,7 +24,6 @@ struct Shape {
 fn measure(n: i64, shape: &Shape) -> (f64, u64, u64, u64) {
     let b = Bench::new("p10");
     let mut e = Engine::create(&b.path, Profile::Desktop).unwrap();
-    e.memtable_entry_limit = 2_000;
     e.filters = shape.filters;
     e.early_exit = shape.early_exit;
     if shape.plain_tiered {
@@ -42,9 +41,9 @@ fn measure(n: i64, shape: &Shape) -> (f64, u64, u64, u64) {
     }
     let push = |e: &mut Engine, id: i64, v: &[u8]| {
         e.put(16, &Value::NitriteId(id), v).unwrap();
-        if e.memtable_pressure().0 >= 2_000 {
+        if e.memtable_len() >= 2_000 {
             e.flush().unwrap();
-            e.maybe_compact(Some(u64::MAX)).unwrap();
+            e.maintain().unwrap();
         }
     };
     for &id in &ids {

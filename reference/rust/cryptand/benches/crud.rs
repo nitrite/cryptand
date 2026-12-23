@@ -179,7 +179,7 @@ fn main() {
 
     // Drain compaction before every measured phase below: a phase that reads
     // what it just wrote measures the memtable, not the engine.
-    db.engine.maybe_compact(None).unwrap();
+    db.engine.maintain().unwrap();
     db.commit(Durability::Os).unwrap();
 
     // ------------------------------------------------------------------
@@ -239,7 +239,7 @@ fn main() {
     }
     .report("update");
 
-    db.engine.maybe_compact(None).unwrap();
+    db.engine.maintain().unwrap();
     db.commit(Durability::Os).unwrap();
 
     // ------------------------------------------------------------------
@@ -272,7 +272,7 @@ fn main() {
     // did nothing is the easiest way to publish a fast number.
     assert!(c.get(&mut db.engine, snowflake(0)).unwrap().is_none(), "the delete phase deleted nothing");
 
-    db.engine.maybe_compact(None).unwrap();
+    db.engine.maintain().unwrap();
     db.commit(Durability::Os).unwrap();
 
     // ------------------------------------------------------------------
@@ -315,7 +315,7 @@ fn main() {
         // Background maintenance, paced as `12-profiles.md` §4 requires rather
         // than drained: this is the load the phase is named for.
         if k % 64 == 0 {
-            db.engine.maybe_compact(None).unwrap();
+            db.engine.maintain().unwrap();
         }
     }
     db.commit(Durability::Os).unwrap();

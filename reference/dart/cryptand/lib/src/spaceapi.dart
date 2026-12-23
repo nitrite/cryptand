@@ -61,17 +61,6 @@ extension EngineSpaceApi on Engine {
         done: true, bytesProcessed: before - vlog.allocatedBytes);
   }
 
-  /// `cluster()`, §5 — drive `locality_debt` back under its bound
-  /// (`04-segments.md` §6.9).
-  Future<MaintenanceStep> cluster() async {
-    final before = vlog.localityDebt;
-    collectWhileOverDebt(maxPasses: 1);
-    return MaintenanceStep(
-      done: vlog.localityDebt * 100 <= localityDebtPct,
-      bytesProcessed: ((before - vlog.localityDebt) * vlog.allocatedBytes).round().abs(),
-    );
-  }
-
   /// `shrink()`, §5 — relocate live extents downward and truncate.
   ///
   /// On a file, the bytes cut off its end (F-154). In memory there is no

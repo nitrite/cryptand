@@ -1,34 +1,39 @@
-# DIVERGENCE — what R, J, D do today (PLAN N0.2, 2026-12-08)
+# DIVERGENCE — what R, J, D do today (PLAN N0.2; rewritten at N4, 2026-12-23)
 
-Baseline for N1/N4: each row is one mechanism, one line per implementation.
-N4's Verify is every row reading "same". Sources: FINDINGS F-2xx rows, code
-names cited there; "not read" means nobody has checked that cell in code yet.
+Each row is one engine mechanism. "same" means the three run the same rule
+from the spec section named; the code named is where to check it. The N0 table
+(promotion, tiers, debt passes, three schedulers) is in git history.
 
-| subsystem | Rust | Java | Dart | findings |
-|---|---|---|---|---|
-| write path / threads | `put` on caller; compaction work runs inline from `maybe_compact` (paced with puts) | writer + `cryptand-committer` thread (`awaitVisible`) + background `cryptand-compactor`; `writeGate` parks writers for some walks | async API (M9.2); writer isolate does compaction steps inline; value-log scans may run in a read-only isolate (`DatabaseFile._scanIn`, M9.3) | F-213, F-240, M9 |
-| flush | memtable flush on barrier/commit | committer thread | flush also drives one move/promotion step | F-237, F-239 |
-| compaction pick | levels by size, desktop fanout 4, F-189 last-level hold (`pick_compaction`) | same policy (`Engine`) | same policy (`_pickCompaction`, `_levelCache`) | F-231, F-233 |
-| inline compaction WA (measured, N0) | steady 6.45 at 4 GB | 6.46 | 10.32: cause not found yet | RESULTS §10 |
-| compaction step bound | `compaction_step_bytes`, promoted value bytes counted | background compactor, no step cap on caller (unmeasured, F-235) | `bytesMerged` + `DeadTally.moved` | F-235 |
-| vlog tiers | hot + cold tier, promotion after last-level compaction | same | same | F-237 |
-| promotion | resumable `MoveJob`/`move_step`, one segment per `maybe_compact` | `promoteHot` per `maintain`, skipped under live snapshot | `_promoteStep` from flush and paced put; waits for a commit when its scan is offloaded; yields to a queued space pass | F-237, F-239, F-249 |
-| GC pick (space target) | `collect_over_space_target`: resumable step job after a compaction; `compact()` runs a whole pass | `collect0`: <= 4 victims below 50 % live, compactor thread | step job as R; a job waiting one segment's worth of steps scans inline | F-236, F-241, F-249 |
-| GC move order | liveness in segment order | liveness in segment order | victims read whole, sorted by key, liveness in key order | F-250, F-251 |
-| one move job at a time | yes (promotion / space alternate) | clustering not run beside promotion | yes (promotion / space / debt) | F-241, F-240, F-243 |
-| locality debt / clustering | debt pass only in `compact()` | clustering is a resumable `MoveJob` | `_clusterStep` step job, F-209 guard restored; bound refreshed per flush/job end, not per step | F-209, F-243, F-244, F-246 |
-| liveness counters | incremental (`release_if_vlog`) | incremental `recordDead`; exact walk only on `compact()` | incremental (`vlog.dart`) | F-240, F-212 |
-| vlog segment free guard | free without a walk | free without a walk | `referencedVlogSegments` cached per key segment id | F-055, F-242 |
-| cold extent sizing | not checked | not checked | per-job planned cold bytes; rollover gets the rest (still ~1.8x reserve) | F-248 |
-| filter layout cache | `OnceLock` on segment (eviction cost not checked) | field on segment (not checked) | kept by segment id past eviction | F-245 |
-| segment / page cache | segment cache in engine; profile page cache | `segmentCache` map + `pageCacheBytes` (12 §1) | `_levelCache`; page cache probe 512 MB tried (F-250 notes) | F-245 |
-| sync / durability on P2 | `Durability::Os` | `Durability.OS` | default of `DatabaseFile` (not read) | F-232 |
-| recovery | not read; spec 01/13 govern | not read | not read | — |
+| subsystem | rule | R / J / D | where (R; J; D) |
+|---|---|---|---|
+| scheduler | 10 §6.2: one loop inside a commit, paid by credit; no other maintenance runs | same | `maint.rs maintain_inner`; `Engine.maintain2`; `maint.dart _maintain` |
+| flush (step D) | 10 §2, §6.1: whole memtable to one L0 segment once its cell bytes pass the profile's budget | same | `flush_untagged`; `flushShards`; `_flush2` |
+| compaction pick | 04 §5.4: best score, deepest on a tie, up to `compaction_jobs` jobs on disjoint levels | same (D fixed at N4, F-282) | `pick_compaction_set`; `pickCompactionSet`; `_pickCompactionSet` |
+| compaction step bound | 04 §5.2: `compaction_step_bytes` of entries read and written | same | `compaction_step`; `CompactionJob.step`; `_CJob.step` |
+| value-log streams | 04 §6.1: WRITE and SURVIVOR, one open segment each; no promotion, no heat | same | `Stream`; `VlogSegment.STREAM_*`; `VlogStream` |
+| extent sizing | 04 §6.2: `vlog_segment_bytes` in whole pages, or one larger record; tail trimmed at seal | same | `open_vlog_segment`; `Vlog.append`; `_segmentFor` |
+| space trigger | 10 §6.1: `V + K > (pct - 10)% x max(L, floor)` | same | `space_trigger`; `spaceTrigger`; `_collectDue` |
+| GC pick | 04 §6.8: greatest score, at least 1/8 dead, lowest id on a tie | same | `pick_victim`; `pickVictim`; `_pickVictim` |
+| GC move order | 04 §6.8: scan the victim, sort survivors by key, recheck each at its move | same | `CollectionJob`; `CollectionJob`; `_GJob` |
+| jobs at a time | 10 §6.2: one compaction set or one collection, never both | same | `running` in each |
+| liveness counters | 04 §6.7: exact, changed when a write replaces an entry; no recount walk | same | `account_overwrite`; `accountOverwrite`; `_accountOverwrite` |
+| value-log free | 04 §6.8: step D first, then free; retired while a snapshot reads it; carried by a synced superblock | same | `free_vlog`; `freeVlog`; `_freeVlog` |
+| restore, repair | 13 §1, §3: running jobs dropped; a restore drops the memtable too | same (fixed at N4, F-280) | `abandon_running`; `abandonRunning`; `abandonRunning` |
+| filter layout | 04 §2.4: decoded once per segment | same | `Segment` `filter_layout`; `layout`; `filterLayout` |
+| page cache budget | 12 §1 `page_cache_bytes` | same | `evict_over_budget`; `Pager.pageCacheBytes`; `_evict` |
+| default durability | 10 §7: `sync` | same | `Store`; `Options.durability`; `commit` |
+| recovery | 01 §2.2, 10 §4: newest valid slot, else S; no log replay | same | `Engine::open`; `Engine.open`; `DatabaseFile.open` |
 
-## Outside the engine rows
+## Different on purpose, outside the format and the rules above
 
-- F-230: diagnosis (inline vs value log at 1000 B), no code row.
-- F-232: harness only (whole-disk counter), now in all three P2 tools (N0.1).
-- F-226: Rust `rotate_output` RSS spikes (soak), memory only, fixed R.
-- F-234: open verify disagreement, not a perf row.
-- F-238: Dart verify dead-cell exemption, correctness only.
+- Who calls commit: R the caller, or `Store`'s committer thread; J the
+  `cryptand-committer` thread; D the caller's isolate. The loop runs inside
+  that commit in all three.
+- What a cache evicts: R and D whole segments, J pages.
+- D keeps a decoded filter layout when it evicts the segment; R and J decode
+  it again (F-245).
+
+## Open
+
+- R leaves quarantined segments out of a compaction pick; J and D have no such
+  check (F-283, N5).

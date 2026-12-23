@@ -60,6 +60,7 @@ extension EngineRepair on Engine {
     final notes = <String>[];
     final recovered = <SegmentRef>[];
     var entries = 0;
+    abandonRunning(); // F-280: planned against the manifest replaced here
 
     // The scan, as Rust `rebuild_manifest`: every page of the store, not the
     // resident cache, which after M5 holds only what was recently read. A
@@ -137,10 +138,6 @@ extension EngineRepair on Engine {
     // Replace, then verify. §3: "write the repaired database beside the
     // original and swap only after verification" — the in-memory analogue is
     // that the old root is kept until the new manifest verifies.
-    // §5.2 and §5: a compaction in flight refers to manifest entries that are
-    // about to be replaced, so it is abandoned rather than allowed to publish
-    // into a manifest it was not planned against.
-    abandonCompaction();
     final oldRoot = manifest.tree.root;
     manifest.tree.root = 0;
     clearLevelCache();

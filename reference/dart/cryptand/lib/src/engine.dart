@@ -1,6 +1,6 @@
 /// An LSM engine over the segments of `spec/04-segments.md`: a memtable, an
 /// L0, range-partitioned tiered levels, a levelled last level, the manifest as
-/// a copy-on-write tree, and the two-tier value log.
+/// a copy-on-write tree, and the value log.
 ///
 /// **Scope, stated plainly.** Phase 2 built the smallest engine that could
 /// measure prediction P8 — an aged scan over separated values — and had one
@@ -34,68 +34,6 @@ import 'value.dart';
 import 'vlog.dart';
 
 part 'maint.dart';
-
-/// One compaction in progress, `spec/04-segments.md` §5.2.
-///
-/// A compaction job is **decomposable into steps of at most
-/// `compaction_step_bytes`, between which it can yield**. That is a normative
-/// MUST and it is what `spec/12-profiles.md` §4's foreground stall budget rests
-/// on: on a runtime with no threads to move compaction to, the only way not to
-/// block the caller for 22 ms is to do 256 KiB of the work and come back.
-///
-/// The reason it is cheap to hold this state is §5.2's own: "Because segments
-/// are built bottom-up from a sorted stream, the partially built output is just
-/// a prefix — abandoning it costs the work done and nothing else, and no reader
-/// can see it." Nothing here is published until [Engine.finishCompaction], so a
-/// job may be dropped at any point without touching a live structure.
-final class CompactionJob {
-  CompactionJob({
-    required this.inputs,
-    required this.target,
-    required this.levelled,
-    required this.group,
-    required this.sources,
-    required this.out,
-    required this.retained,
-    required this.published,
-    required this.nowMs,
-    required this.recluster,
-  });
-
-  final List<SegmentRef> inputs;
-  final int target;
-  final bool levelled;
-  final int group;
-  final List<RunCursor> sources;
-  /// F-236: dead value-log bytes and records per segment, applied at finish.
-  /// One pointer per record held a whole last-level job's worth (40M+ at P2).
-  final DeadTally dead = DeadTally();
-
-  /// BLOB pointers of dropped entries; their extents are freed at finish.
-  final List<Uint8List> deadBlobs = [];
-  /// Placed as each one fills, so a job holds one output in memory, not all.
-  final List<SegmentRef> outputs = [];
-
-  SegmentBuilder out;
-  Uint8List? lastUserKey;
-  int newestSeq = 0;
-  int pinned = 0;
-
-  final int retained;
-  final int published;
-  final int nowMs;
-  final bool recluster;
-
-  /// Logical bytes merged, which is what the step budget is measured in.
-  int bytesMerged = 0;
-  int steps = 0;
-  bool exhausted = false;
-
-  /// The input segment ids, so a job can be abandoned when the manifest moves
-  /// underneath it (§5: "A job whose input segments were removed by another
-  /// job in the meantime MUST abort and be rescheduled").
-  Set<int> get inputIds => {for (final r in inputs) r.segmentId};
-}
 
 /// Disjoint input segments merged as one source, read one at a time, so a
 /// compaction holds a resident segment per run rather than the whole level
@@ -162,20 +100,15 @@ final class _Pending {
 /// be measured by turning it off.
 final class LocalityPolicy {
   const LocalityPolicy({
-    this.clusteredPromotion = true,
     this.readahead = true,
   });
-
-  /// `spec/04-segments.md` §6.3 — promote surviving hot values into the cold
-  /// tier during last-level compaction, in key order.
-  final bool clusteredPromotion;
 
   /// §8.1 — a cursor dereferencing values issues its reads in non-decreasing
   /// `(segment, offset)` order over a sliding window.
   final bool readahead;
 
   static const LocalityPolicy none =
-      LocalityPolicy(clusteredPromotion: false, readahead: false);
+      LocalityPolicy(readahead: false);
 }
 
 /// The level policy of `spec/04-segments.md` §3.1 — lazy levelling with
@@ -253,7 +186,6 @@ final class Engine {
     this.policy = const LocalityPolicy(),
     this.levels = LevelPolicy.desktop,
     this.spaceBudgetPct = 150,
-    this.localityDebtPct = 20,
     this.filters = true,
     this.earlyExit = true,
     this.segmentTargetBytes,
@@ -351,13 +283,8 @@ final class Engine {
   final bool earlyExit;
 
   /// `vlog_space_target_pct` (`spec/01-container.md` §2). Crossing it is what
-  /// triggers a cold-tier collection, which is also what restores clustering
-  /// across compactions.
+  /// triggers a value-log collection.
   final int spaceBudgetPct;
-
-  /// `locality_debt_pct` (`spec/01-container.md` §2, `spec/04-segments.md`
-  /// §6.9). The ceiling on the fraction of live value bytes in surplus runs.
-  final int localityDebtPct;
 
   /// Wall clock used for §9's expiry when a caller supplies none.
   ///
@@ -730,6 +657,9 @@ final class Engine {
   void finishRunning() => _finishRunning();
   bool get jobsRunning => _running.isNotEmpty;
 
+  /// Tests: jobs begun and not yet published.
+  int get runningJobs => _running.length;
+
   /// Superblock `compaction_jobs` (04 §5.1).
   int compactionJobs = Profile.desktop.compactionJobs;
 
@@ -783,15 +713,6 @@ final class Engine {
   /// `maint_pace` from the superblock (01 §2); null takes the profile's.
   int? maintPace;
 
-  /// The compaction in flight, if any. At most one, because this SDK is
-  /// single-writer (`spec/11-conformance.md` §1.1); §5.1's parallel jobs on
-  /// disjoint ranges need threads.
-  CompactionJob? _job;
-
-  /// Whether a compaction is part-done. Exposed because a caller pacing
-  /// maintenance needs to know there is work outstanding.
-  bool get hasPendingCompaction => _job != null;
-
   /// F-182: a job has placed outputs the manifest does not name yet.
   /// Placed outputs of running compaction jobs, not yet in the manifest.
   Iterable<SegmentRef> get unpublishedOutputs => [
@@ -800,7 +721,6 @@ final class Engine {
       ];
 
   bool get hasUnpublishedOutputs =>
-      (_job?.outputs.isNotEmpty ?? false) ||
       _running.any((j) => j is _CJob && j.outputs.isNotEmpty);
 
   int get lastLevel => levels.levelCount - 1;
@@ -995,6 +915,11 @@ final class Engine {
             '$checkpointSpaceLimitPct% — pass force to override');
       }
     }
+    // 10 §2: a checkpoint forces step D.
+    if (_memtable.isNotEmpty) {
+      _flushS();
+      _commitS(durability: _maintDurability);
+    }
     final s = snapshot(nowMs: nowMs);
     release(s); // the checkpoint pins it from now on; the snapshot need not
     final c = Checkpoint.of(name, s, expires: expires);
@@ -1039,9 +964,11 @@ final class Engine {
     final segBefore = _nextSegmentId;
     final commitBefore = commitId;
 
-    // §5.2: a job whose inputs the manifest no longer names must be abandoned,
-    // and abandoning costs only the work done.
-    abandonCompaction();
+    // F-280: both hold rows written after the checkpoint.
+    abandonRunning();
+    _memtable.clear();
+    _memtableRangeDeletes = 0;
+    _memBytes = 0;
     manifest.tree
       ..root = c.manifestRoot
       ..rootNonce = c.rootNonces[3];
@@ -1144,9 +1071,8 @@ final class Engine {
   bool get snapshotPinExceeded =>
       _liveSnapshots.isNotEmpty && pinnedBySnapshots > snapshotPinWarningBytes;
 
-  /// How many cold-tier collections have run. A collection is a third write of
-  /// a value, which §6.3's "at most twice" does not account for.
-  int coldCollections = 0;
+  /// How many value-log collections have run (04 §6.8).
+  int vlogCollections = 0;
 
 
   int keyPageReads = 0;
@@ -1200,7 +1126,6 @@ final class Engine {
   Future<void> put(int treeId, CValue key, Uint8List encodedValue,
           {int? expiryMs}) async {
     _putS(treeId, key, encodedValue, expiryMs: expiryMs);
-    await _yieldToWorker();
   }
 
   /// Deletes `[start, end)` in one write. See [EngineSync.removeRangeSync].
@@ -1210,7 +1135,6 @@ final class Engine {
   /// Writes a tombstone. See [EngineSync.removeSync].
   Future<void> remove(int treeId, CValue key) async {
     _removeS(treeId, key);
-    await _yieldToWorker();
   }
 
   /// Writes an `EMPTY` entry. See [EngineSync.putEmptySync].
@@ -1219,7 +1143,6 @@ final class Engine {
 
   /// Commits; returns the commit id. See [EngineSync.commitSync].
   Future<int> commit({Durability durability = Durability.sync}) async {
-    if (_remoteActive > 0) await Future<void>.delayed(Duration.zero);
     return _commitS(durability: durability);
   }
 
@@ -1271,7 +1194,6 @@ final class Engine {
     if (_memtable[ik] == null) _memtableRangeDeletes++;
     _memPut(ik, ValueKind.inline, w.takeBytes(), null);
     _batchLogical += startCke.length + endCke.length; // 10 §6.1
-    if (_offloadScan != null) _rangeSince = true; // M9.3
     if (_liveTransactions > 0) {
       _writtenAt[Transaction.keyOf(treeId, startCke)] = seq;
     }
@@ -1309,7 +1231,6 @@ final class Engine {
     final ik = internalKey(treeId, cke, seq, Op.put);
     _memPut(ik, ValueKind.empty, Uint8List(0), null);
     liveKeyBytes += cke.length; // 04 §6.7
-    _touch(treeId, cke);
     _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     _feed(treeId, seq, 'put', cke, key);
     _batchLogical += cke.length; // 10 §6.1
@@ -1344,7 +1265,6 @@ final class Engine {
           if (!w.isDelete) liveKeyBytes += w.cke.length + w.value.length;
           _batchLogical +=
               w.cke.length + (w.isDelete ? 0 : w.value.length); // 10 §6.1
-          _touch(w.treeId, w.cke);
           _writtenAt[Transaction.keyOf(w.treeId, w.cke)] = seq;
         }
         release(s);
@@ -1384,7 +1304,6 @@ final class Engine {
     if (op != Op.delete) {
       liveKeyBytes += cke.length + (kind == ValueKind.vlog ? 0 : stored.length);
     }
-    _touch(treeId, cke);
     if (_liveTransactions > 0) {
       _writtenAt[Transaction.keyOf(treeId, cke)] = seq;
     }
@@ -1466,8 +1385,7 @@ final class Engine {
     // Step B **flushes**; it does not seal. Sealing is `04-segments.md` §6.2's
     // terminal state, and doing it here retires the open run on every commit —
     // one value-log run per commit, which is exactly the surplus §6.9 bounds.
-    // This implementation used to seal here and read 45 % locality debt on a
-    // freshly written database. Sealing belongs at close, and at open for a
+    // Sealing belongs at close, and at open for a
     // segment a previous session left open (`14-security.md` §4.3).
     vlog.flushTails();
     _barrier(durability);
@@ -1522,10 +1440,6 @@ final class Engine {
     _pruneWrittenAt();
     _emit(StoreEvent(StoreEventKind.commit,
         commitId: commitId, visibleSeq: visibleSeq));
-    _commitTouched();
-    final d = _awaitCommit;
-    _awaitCommit = null;
-    if (d != null && !_inlineOnly) _scanRemote(d);
     final id = commitId;
     // 10 §6.1: credit after step G, then the loop (10 §6.2).
     if (!_inMaint) {
@@ -1590,19 +1504,13 @@ final class Engine {
 
   void _emit(StoreEvent e) => events.add(e);
 
+  /// F-280: drops the running jobs when the manifest they were planned
+  /// against is replaced (restore, repair).
+  void abandonRunning() => _Maintain(this)._abandonRunning();
+
   /// 10 §10 steps 1–4, without releasing the handle: what [close] does
   /// before it lets go, and what 13 §5 rotation runs after its sync commit.
   void closeSteps({bool flushMemtable = true}) {
-    // F-150: a job in flight is finished, not dropped. Each session's
-    // bounded steps restarted the same last-level merge and none ever
-    // finished it, so superseded versions were never dropped and their
-    // value-log space never came back (460 MB for 1 MB live).
-    final pending = _job;
-    if (flushMemtable && pending != null) {
-      while (!stepCompaction(pending)) {}
-      finishCompaction(pending);
-      _job = null;
-    }
     // 10 §10 step 1: running jobs are abandoned; their placed outputs are
     // debris no root names (§4).
     _running.clear();
@@ -1624,7 +1532,6 @@ final class Engine {
   /// reopening after a kill takes the same path as after a clean close".
   void _closeS({bool flushMemtable = true}) {
     if (_closed) return;
-    _inlineOnly = true;
     _emit(const StoreEvent(StoreEventKind.closing));
     try {
       closeSteps(flushMemtable: flushMemtable);
@@ -1666,26 +1573,15 @@ final class Engine {
         Bound('space_used', spaceState.$1, spaceState.$3, spaceState.$2),
         Bound('vlog_space_amplification', vlog.spaceAmplification,
             spaceBudgetPct / 100, 2 * spaceBudgetPct / 100),
-        Bound('locality_debt', (_boundsDebt ??= vlog.localityDebt) * 100,
-            localityDebtPct,
-            2 * localityDebtPct),
       ];
 
   /// §6's normative curve. An implementation MUST expose the delay and the
   /// bound that caused it (`13-operations.md` §6).
   Backpressure get backpressure => Backpressure.compute(bounds);
 
-  /// F-246: [bounds]' `locality_debt`, refreshed at a flush, a finished
-  /// compaction or move job. [ValueLog.localityDebt] sorts every cold segment
-  /// and [bounds] runs once per paced step: 13 % of the writer at P2 39.6M.
-  /// ponytail: lags by at most one memtable; the debt checks that start or
-  /// stop a pass read [ValueLog.localityDebt] fresh.
-  double? _boundsDebt;
-
   /// Turns the memtable into an L0 segment, §2.3, and publishes it.
   void _flushS() {
     if (_memtable.isEmpty) return;
-    _boundsDebt = null;
     _flush2(); // 10 §2 step D (CFF 2.0): one L0 segment, every entry
     // §2 steps D/F: what a segment the manifest names holds is published, and
     // `min_retained_seq` floors at `visible_seq` (§8).
@@ -1863,80 +1759,6 @@ final class Engine {
   /// `compaction_step_bytes` in force: the test knob, else the profile's.
   int get stepBytes => compactionStepBytes ?? profile.compactionStepBytes;
 
-  // ponytail: dormant 1.x maintenance, deleted in N4.
-  // ignore: unused_element
-  void _maybeCompact1x({int? budgetBytes}) {
-    var spent = 0;
-    try {
-      // Finish what is already in flight before starting anything new.
-      final pending = _job;
-      if (pending != null) {
-        final before = pending.bytesMerged;
-        final done = stepCompaction(pending,
-            budgetBytes: budgetBytes == null ? null : budgetBytes - spent);
-        spent += pending.bytesMerged - before;
-        if (!done) return;
-        finishCompaction(pending);
-        _job = null;
-        if (budgetBytes != null && spent >= budgetBytes) return;
-      }
-
-      var guard = 0;
-      while (guard++ < 1000) {
-        final next = _pickCompaction();
-        if (next == null) return;
-        final job = beginCompaction(next.$1, next.$2);
-        if (job == null) return;
-        final done = stepCompaction(job,
-            budgetBytes: budgetBytes == null ? null : budgetBytes - spent);
-        spent += job.bytesMerged;
-        if (!done) {
-          _job = job; // resume on the next call
-          return;
-        }
-        finishCompaction(job);
-        if (budgetBytes != null && spent >= budgetBytes) return;
-      }
-      throw StateError('compaction did not converge');
-    } finally {
-      if (spent > maxCompactionSpendBytes) maxCompactionSpendBytes = spent;
-    }
-  }
-
-  /// The next compaction the level policy wants, or null when every bound
-  /// holds. `(inputs, target)`.
-  (List<SegmentRef>, int)? _pickCompaction() {
-    if (refsAt(0).length >= levels.l0Trigger) {
-      final inputs = refsAt(0);
-      return (inputs, lastLevel <= 1 ? lastLevel : 1);
-    }
-    for (var l = 1; l < lastLevel; l++) {
-      final refs = refsAt(l);
-      // §3.1 (F-161): a tiered level counts runs (groups), not segments;
-      // outputs are capped in bytes, so a run may be many segments.
-      final runs = groupsAt(l).length;
-      if (runs >= levels.overlapBound) {
-        final next = l + 1 >= lastLevel ? lastLevel : l + 1;
-        // F-189: a full tiered level moves down only once it holds 1/fanout
-        // of the next level's bytes; until then its runs merge into one run
-        // in place. Pushing every full level down rewrote the whole last
-        // level each time L(max-1) filled.
-        final down = runs <= 1 ||
-            _bytesOf(refs) * (levels.fanout < 1 ? 1 : levels.fanout) >=
-                _bytesOf(refsAt(next));
-        return (refs, down ? next : l);
-      }
-    }
-    return null;
-  }
-
-  /// Runs the level policy to quiescence.
-  ///
-  /// An **explicitly requested bulk operation**, which `spec/12-profiles.md`
-  /// §4 exempts from the stall budget — the ordinary write path uses the
-  /// bounded form instead.
-  void drainCompaction() => maybeCompact();
-
   /// `01-container.md` §6's `shrink()`: relocate live extents downward and
   /// truncate, as Rust `relocate_and_truncate`. An ordinary sequence of
   /// commits. Returns the pages cut off the file.
@@ -1945,12 +1767,6 @@ final class Engine {
   /// add it if a settled file still ends above its live data.
   int relocateAndTruncate() {
     sessionPublish();
-    final pending = _job;
-    if (pending != null) {
-      while (!stepCompaction(pending)) {}
-      finishCompaction(pending);
-      _job = null;
-    }
     // 1769917 step 1: finish the running jobs, then seal.
     _finishRunning();
     vlog.sealOpen();
@@ -2119,908 +1935,8 @@ final class Engine {
     return true;
   }
 
-  /// Drops a part-done compaction, §5.2.
-  ///
-  /// "The partially built output is just a prefix — abandoning it costs the
-  /// work done and nothing else, and no reader can see it." Called whenever
-  /// the manifest moves under a job: a checkpoint restore, or a repair.
-  /// Its placed outputs are owned by nothing, so their pages go back.
-  void abandonCompaction() {
-    for (final r in _job?.outputs ?? const <SegmentRef>[]) {
-      store.freeExtent(r.startPage, r.pages);
-    }
-    _job = null;
-  }
-
-  /// Merges everything down into the last level.
-  ///
-  /// The public "make it tidy" operation, and what the P8 harness calls: it
-  /// forces the last-level compaction that promotion and cold-tier collection
-  /// hang off (§6.3, §6.8).
-
-  // ponytail: dormant 1.x maintenance, deleted in N4.
-  // ignore: unused_element
-  void _compactAll() {
-    _flushS();
-    drainCompaction();
-    // F-039: every level in one job, as Java's `compactLevels(0, last - 1)`.
-    // Merging one level at a time put L0 into the last level while L1 still
-    // held older versions, so §5's condition 3 failed silently: a tombstone was
-    // dropped over a version outside the job, and the key came back.
-    // F-233: a compaction into the last level can open a new one, so repeat
-    // until nothing is left above whichever level is last.
-    for (var last = -1; last != lastLevel;) {
-      last = lastLevel;
-      final upper = [for (var l = 0; l < last; l++) ...refsAt(l)];
-      if (upper.isEmpty) break;
-      _compactInto(upper, last);
-    }
-  }
-
-  /// Collects the cold tier until `locality_debt` is back inside its bound.
-  ///
-  /// **§6.9's bound is on the state, not on the moment a compaction starts.**
-  /// A merge that promotes a fresh generation without collecting — because the
-  /// debt was inside the bound when it began — leaves a new surplus run behind
-  /// and can end *above* it, and nothing looks again until the next compaction
-  /// happens to. At 20 000 documents that window never showed; at 2×10⁵ the
-  /// aged scan ended at 25.6 % debt against a 20 % bound, which is the failure
-  /// `REPORT.md` asked for when it said "P8 is a claim about databases that get
-  /// old and large, and only one of those two has been tested".
-  ///
-  /// F-236: each pass is [_mergeColdRuns], bounded; it was a recluster of the
-  /// whole last level, every cold value rewritten, run to completion.
-  void collectWhileOverDebt({int maxPasses = 4}) {
-    final outer = _collecting;
-    final outerInline = _inlineOnly;
-    _collecting = true;
-    _inlineOnly = true;
-    try {
-      var passes = 0;
-      var debt = vlog.localityDebt;
-      while (debt * 100 > localityDebtPct && passes++ < maxPasses) {
-        if (!_mergeColdRuns()) return;
-        // F-209: a pass that did not lower the debt cannot be helped by
-        // another (values too big to pack runs to `vlog_segment_bytes`); four
-        // of them rewrote 1 GB of 16 MiB values four times over in one commit.
-        final after = vlog.localityDebt;
-        if (after >= debt) return;
-        debt = after;
-      }
-    } finally {
-      _collecting = outer;
-      _inlineOnly = outerInline;
-    }
-  }
-
-  /// F-236: cold runs one debt pass merges at most.
-  static const debtPassRuns = 16;
-
-  /// §6.8 for the debt bound: merges the least-live sealed cold runs, at most
-  /// [debtPassRuns] of them and one `vlog_segment_bytes` of live data, as a
-  /// streaming k-way merge (each run is already key-ordered, so the output is
-  /// one clustered run). Memory is one record per run. Returns whether it
-  /// merged anything.
-  bool _mergeColdRuns() {
-    _clusterStep(); // F-243: a pass in progress first
-    final pass = _debtPass();
-    if (pass == null) return false;
-    _clustering = _MoveJob(pass);
-    _clusterStep();
-    return true;
-  }
-
-  /// The least-live sealed cold runs, at most [debtPassRuns] of them and one
-  /// `vlog_segment_bytes` of live data; null under two.
-  List<VlogSegment>? _debtPass() {
-    // Under a snapshot too: only current records move, a rewrite's fresh seq
-    // is above every snapshot, and a victim an older cell still names is not
-    // freed ([_finishCollection]).
-    vlog.sealCold();
-    final runs = vlog.segments.values
-        .where((s) =>
-            s.sealed && s.tier == VlogTier.cold && s.liveBytes > 0)
-        .toList()
-      ..sort((a, b) => a.liveBytes.compareTo(b.liveBytes));
-    final pass = <VlogSegment>[];
-    var moved = 0;
-    for (final s in runs) {
-      if (pass.length >= debtPassRuns ||
-          (pass.length >= 2 && moved + s.liveBytes > vlog.segmentBytes)) {
-        break;
-      }
-      moved += s.liveBytes;
-      pass.add(s);
-    }
-    return pass.length < 2 ? null : pass;
-  }
-
-  /// F-243: the debt pass in progress, resumed by each [_clusterStep].
-  _MoveJob? _clustering;
-  double _debtBefore = 0;
-  bool _debtStuck = false;
-
-  /// F-243: about [budget] bytes of a debt pass (§6.9) read or written, as
-  /// promotion (F-239) and Java's F-240; null runs the rest of the pass. A
-  /// whole pass (four of them, after every paced compaction) ran on the
-  /// writer's thread: a 17 s commit and 18x Rust's overwrite time at P2.
-  /// Survivors are sorted by key, so the output is one clustered run.
-  void _clusterStep([int? budget]) {
-    if (_promoting != null || _spacing != null) return; // one move job
-    var j = _clustering;
-    if (j == null) {
-      if (budget == null ||
-          _debtStuck ||
-          vlog.localityDebt * 100 <= localityDebtPct) {
-        return;
-      }
-      final pass = _debtPass();
-      if (pass == null) return;
-      j = _clustering = _MoveJob(pass);
-      _debtBefore = vlog.localityDebt;
-      _offload(j);
-    }
-    final outer = _collecting;
-    _collecting = true;
-    try {
-      if (_moveStep(j, budget ?? 1 << 50)) {
-        _clustering = null;
-        _finishCollection();
-        coldCollections++;
-        // F-209 (lost in F-243): a pass that did not lower the debt cannot
-        // be helped by another until a compaction changes the runs.
-        if (vlog.localityDebt >= _debtBefore) _debtStuck = true;
-      }
-    } finally {
-      _collecting = outer;
-    }
-  }
-
-  /// §6.8 steps 2-4 for one record: appended cold and its pointer rewritten
-  /// only if the current entry for its key names this exact record.
-  bool _moveIfLive(VlogPointer ptr, Uint8List uk, Uint8List value) {
-    // F-244: one lookup decides liveness and supplies the expiry.
-    final cur = _winnerAt(uk, null, expiry: false);
-    if (cur == null || cur.valueKind != ValueKind.vlog) return false;
-    final p = VlogPointer.decode(cur.value);
-    if (p.segmentId != ptr.segmentId || p.offset != ptr.offset) return false;
-    _rewrite(ptr, uk, value, cur.expiryMs);
-    return true;
-  }
-
-  /// §6.8 steps 2-4 once liveness is decided: appended cold, the pointer
-  /// rewritten, the old record dead.
-  void _rewrite(VlogPointer ptr, Uint8List uk, Uint8List value, int? expiryMs) {
-    final treeId = ByteData.sublistView(uk).getUint32(0);
-    final cke = Uint8List.sublistView(uk, 4);
-    final seq = _nextSeq++;
-    final moved = vlog.append(
-        treeId: treeId,
-        ckeKey: Uint8List.fromList(cke),
-        value: value,
-        seq: seq,
-        tier: VlogTier.cold);
-    final ik = internalKey(treeId, cke, seq, Op.put);
-    _memtable[ik] = _Pending(ik, ValueKind.vlog, moved.encode(),
-        expiryMs: expiryMs);
-    _touch(treeId, cke);
-    vlog.markDead(ptr);
-  }
-
-  // -------------------------------------------------------------------------
-  // M9.3: value-log moves scanned off the writer's isolate
-  // -------------------------------------------------------------------------
-
-  /// Scans a move job's victims on a read-only view of the last commit in
-  /// another isolate and returns the survivors sorted by key, or null if a
-  /// victim is not in that view. Set by `DatabaseFile` for a plaintext file
-  /// writer; null (in memory, encrypted) scans inline.
-  Future<List<_Survivor>?> Function(List<int> victimIds)? _offloadScan;
-
-  /// Keys written since the last commit, while a scanned job may still be
-  /// applied: their snapshot verdict may be stale. Hashes, so a collision
-  /// only costs the full lookup.
-  final Set<int> _recent = {};
-  bool _rangeSince = false;
-  int _remoteActive = 0;
-
-  /// Jobs scanned by the worker, and ones that fell back inline.
-  int workerJobs = 0, workerFallbacks = 0;
-
-  /// Worker survivors rewritten without a lookup.
-  int workerFastMoves = 0;
-
-  /// Set while a synchronous caller needs a job finished now (`compact`,
-  /// close, an unbounded pass): no offload, and a scan in flight is redone
-  /// inline.
-  bool _inlineOnly = false;
-
-  static int _keyHash(int treeId, List<int> cke) =>
-      Object.hash(treeId, Object.hashAll(cke));
-
-  void _touch(int treeId, List<int> cke) {
-    if (_offloadScan != null) _recent.add(_keyHash(treeId, cke));
-  }
-
-  /// At a commit with no scanned job pending, every later reader view
-  /// includes what is recorded so far.
-  void _commitTouched() {
-    if (_remoteActive > 0) return;
-    _recent.clear();
-    _rangeSince = false;
-  }
-
-  /// A paced job waits for the next commit, whose state the worker reads:
-  /// a write still in the memtable could make a victim record live that the
-  /// last commit calls dead.
-  _MoveJob? _awaitCommit;
-
-  int _sinceYield = 0;
-
-  /// A worker's answer is an event; a writer that never leaves the
-  /// microtask queue would never see it.
-  Future<void> _yieldToWorker() async {
-    if (_remoteActive > 0 && ++_sinceYield >= 256) {
-      _sinceYield = 0;
-      await Future<void>.delayed(Duration.zero);
-    }
-  }
-
-  void _offload(_MoveJob j) {
-    if (_offloadScan == null || _inlineOnly) return;
-    j.remote = true;
-    _remoteActive++;
-    workerJobs++;
-    _awaitCommit = j;
-  }
-
-  void _scanRemote(_MoveJob j) {
-    if (!j.remote) return;
-    // The scan reads this commit, which holds every write so far; only keys
-    // written from here on can be newer than its verdict. One job at a time,
-    // so nothing else needs them (while any job was pending they were kept,
-    // and every apply took the full lookup).
-    _recent.clear();
-    _rangeSince = false;
-    final token = j.token = Object();
-    unawaited(_offloadScan!([for (final s in j.runs) s.id]).then((r) {
-      if (!identical(j.token, token) || _closed) return;
-      if (r == null) {
-        _unremote(j);
-        return;
-      }
-      j.live.addAll(r);
-      j.fast = true;
-    }, onError: (Object _) {
-      if (identical(j.token, token)) _unremote(j);
-    }));
-  }
-
-  /// Back to an inline scan from the start; a late worker answer is dropped.
-  void _unremote(_MoveJob j) {
-    if (!j.remote) return;
-    j.remote = false;
-    j.token = null;
-    if (identical(_awaitCommit, j)) _awaitCommit = null;
-    j.live.clear();
-    j.fast = false;
-    _remoteActive--;
-    workerFallbacks++;
-  }
-
-  void _remoteDone(_MoveJob j) {
-    if (!j.remote) return;
-    if (identical(_awaitCommit, j)) _awaitCommit = null;
-    j.remote = false;
-    j.token = null;
-    _remoteActive--;
-  }
-
-  /// A worker survivor: rewritten without a lookup unless its key was
-  /// written since the snapshot it was decided on.
-  bool _applyMoved(VlogPointer ptr, Uint8List uk, Uint8List value, int? expiryMs) {
-    if (_rangeSince ||
-        _recent.contains(_keyHash(
-            ByteData.sublistView(uk).getUint32(0), Uint8List.sublistView(uk, 4)))) {
-      return _moveIfLive(ptr, uk, value);
-    }
-    workerFastMoves++;
-    _rewrite(ptr, uk, value, expiryMs);
-    return true;
-  }
-
-  /// The survivors of [victimIds] as this engine (a read-only view) sees
-  /// them, sorted by key; null if one is not in this view.
-  List<_Survivor>? _liveSurvivors(List<int> victimIds) {
-    final out = <_Survivor>[];
-    for (final id in victimIds) {
-      final seg = vlog.segments[id];
-      if (seg == null || !seg.sealed) return null;
-      for (final (ptr, treeId, key, value) in seg.scan(crypto: vlog.crypto)) {
-        out.add((ptr, userKeyPrefix(treeId, key), value, null));
-      }
-    }
-    // F-250: liveness in key order, as the inline scan.
-    out.sort((a, b) => compareKeys(a.$2, b.$2));
-    final live = <_Survivor>[];
-    for (final (ptr, uk, value, _) in out) {
-      final cur = _winnerAt(uk, null, expiry: false);
-      if (cur == null || cur.valueKind != ValueKind.vlog) continue;
-      final p = VlogPointer.decode(cur.value);
-      if (p.segmentId != ptr.segmentId || p.offset != ptr.offset) continue;
-      live.add((ptr, uk, value, cur.expiryMs));
-    }
-    return live;
-  }
-
-  /// §6.8 invariant 1: the current entry for [uk] names exactly [ptr].
-  bool _isLive(VlogPointer ptr, Uint8List uk) {
-    final cur = _winnerAt(uk, null, expiry: false);
-    if (cur == null || cur.valueKind != ValueKind.vlog) return false;
-    final p = VlogPointer.decode(cur.value);
-    return p.segmentId == ptr.segmentId && p.offset == ptr.offset;
-  }
-
-  /// Publishes the rewrites, then frees the victims no cell names any more
-  /// (F-055: the counters alone are not proof).
-  void _finishCollection() {
-    _boundsDebt = null;
-    _flushS();
-    vlog.reclaimEmpty(referenced: referencedVlogSegments);
-  }
-
-  /// One step of [j], about [budget] bytes scanned or written; true when it
-  /// is over. F-239: a step boundary lets writes, compaction and collection
-  /// run in between, so the write side rechecks liveness ([_moveIfLive]).
-  /// ponytail: survivors stay in memory across steps (at most one
-  /// `vlog_segment_bytes`, as the one-shot move held); spill if it matters.
-  bool _moveStep(_MoveJob j, int budget) {
-    // Collected and freed meanwhile: stop reading its extent.
-    // F-243: a debt pass stops there too, as Java's; what it rewrote is
-    // garbage in the runs it leaves.
-    for (final s in j.runs) {
-      if (!identical(vlog.segments[s.id], s)) {
-        _remoteDone(j);
-        return true;
-      }
-    }
-    if (j.remote && !j.fast) {
-      // M9.3: the worker has not answered; a synchronous caller redoes the
-      // scan inline. F-249: so does a job whose scan has waited one segment's
-      // worth of steps for a commit to start it: one job per commit starved
-      // the space pass under large transactions (P2 commits every 100k puts:
-      // vlog 3.3x live at 1M).
-      final starved = identical(j, _spacing) &&
-          identical(_awaitCommit, j) &&
-          (j.waited += budget) >= vlog.segmentBytes;
-      if (!_inlineOnly && budget < 1 << 50 && !starved) return false;
-      _unremote(j);
-    }
-    if (j.fast && !j.scanned) {
-      j.scanned = true;
-      vlog.sealCold();
-      _sizeColdFor(j);
-    }
-    var spent = 0;
-    // F-250: read the victims whole, then decide liveness in key order.
-    // In segment order each lookup landed on cold index pages (P2 6M: 49 %
-    // of the writer, a third of it page CRCs); in key order consecutive
-    // lookups share them.
-    while (!j.scanned && !j.read) {
-      if (spent >= budget) return false;
-      final w = j.walk;
-      if (w == null || !w.moveNext()) {
-        if (j.run < j.runs.length) {
-          j.walk = j.runs[j.run++].scan(crypto: vlog.crypto).iterator;
-          continue;
-        }
-        j.read = true;
-        j.walk = null;
-        j.pending.sort((a, b) => compareKeys(a.$2, b.$2));
-        break;
-      }
-      final (ptr, treeId, key, value) = w.current;
-      spent += ptr.len;
-      j.pending.add((ptr, userKeyPrefix(treeId, key), value, null));
-    }
-    while (!j.scanned) {
-      if (spent >= budget) return false;
-      if (j.checked == j.pending.length) {
-        j.scanned = true;
-        j.pending.clear();
-        vlog.sealCold();
-        _sizeColdFor(j);
-        break;
-      }
-      final r = j.pending[j.checked++];
-      spent += r.$1.len;
-      if (_isLive(r.$1, r.$2)) j.live.add(r);
-    }
-    // F-248: between steps a compaction resets the sizing; restate it.
-    vlog.nextColdBytes = j.coldLeft;
-    while (j.next < j.live.length) {
-      if (spent >= budget) return false;
-      final (ptr, uk, value, expiryMs) = j.live[j.next++];
-      j.coldLeft -= value.length + 32;
-      if (j.fast
-          ? _applyMoved(ptr, uk, value, expiryMs)
-          : _moveIfLive(ptr, uk, value)) {
-        spent += value.length;
-      }
-    }
-    vlog.sealCold();
-    vlog.nextColdBytes = 0; // F-248: what the job did not use
-    _remoteDone(j);
-    return true;
-  }
-
-  /// F-248: the cold runs [j] opens are sized for its survivors, as Rust's
-  /// `next_cold_bytes` per move job (F-094); 32 bytes per record of framing.
-  /// A full extent per open left each promoted run's rollover ~5 % used:
-  /// P2 6M load, 12.4 GB reserved for 6.2 GB.
-  void _sizeColdFor(_MoveJob j) {
-    var bytes = 0;
-    for (final r in j.live) {
-      bytes += r.$3.length + 32;
-    }
-    j.coldLeft = bytes;
-  }
-
-  /// §6.3 (F-237): sealed hot segments a last-level compaction has passed.
-  final List<int> _promoteDue = [];
-
-  void _queueHotPromotion() {
-    // The control that measures what promotion is worth turns it off.
-    if (!policy.clusteredPromotion) return;
-    for (final v in vlog.segments.values) {
-      if (v.tier == VlogTier.hot &&
-          v.sealed &&
-          v.liveBytes > 0 &&
-          !_promoteDue.contains(v.id) &&
-          _promoting?.runs.first.id != v.id) {
-        _promoteDue.add(v.id);
-      }
-    }
-  }
-
-  /// F-239: the promotion in progress, resumed by each [_promoteStep].
-  _MoveJob? _promoting;
-
-  /// §6.3 (F-237): one step of promotion, about [compactionStepBytes] of a
-  /// due hot segment ([_moveStep]). Promoting inside the last-level merge read
-  /// every value with its own random read, in key order (F-235: a ~17 min
-  /// commit at P2).
-  // ponytail: dormant 1.x maintenance, deleted in N4.
-  // ignore: unused_element
-  void _promoteStep() {
-    // F-241: one move job writes the cold run at a time; interleaved steps
-    // cut each other's runs.
-    if (_spacing != null || _clustering != null) return;
-    var j = _promoting;
-    // F-249: a queued space pass goes first. Promotion is due again the
-    // moment a victim's job ends, so it took the slot back every time and a
-    // pass starved (P2 6M: one pass, 73 MB moved, vlog 2.6x live).
-    if (j == null && _spaceDue.isNotEmpty) return;
-    while (j == null) {
-      if (_promoteDue.isEmpty) return;
-      final v = vlog.segments[_promoteDue.removeLast()];
-      if (v != null && v.tier == VlogTier.hot) j = _MoveJob([v]);
-    }
-    if (!identical(_promoting, j)) _offload(j);
-    _promoting = j;
-    final outer = _collecting;
-    _collecting = true;
-    try {
-      if (_moveStep(j, compactionStepBytes ?? profile.compactionStepBytes)) {
-        _promoting = null;
-        _finishCollection();
-      }
-    } finally {
-      _collecting = outer;
-    }
-  }
-
-  /// §6.8 for `vlog_space_target_pct` (F-150): sealed segments at most half
-  /// live, least live first, until one `vlog_segment_bytes` of live data has
-  /// moved. Each victim's survivors (bounded by its size) are sorted, so its
-  /// output is a clustered run.
-  ///
-  /// F-241: queues the pass; [_spaceStep] runs it. A pass run whole after a
-  /// paced compaction read every victim in full on the writer's thread (580 s
-  /// at P2: the cap is on live bytes moved, not bytes read).
-  void _collectOverSpaceTarget() {
-    if (_spacing != null || _spaceDue.isNotEmpty) return; // one in progress
-    if (vlog.allocatedBytes * 100 <= vlog.liveBytes * spaceBudgetPct) {
-      return;
-    }
-    final victims = vlog.segments.values
-        .where((s) => s.sealed && s.liveBytes * 2 <= s.bytes)
-        .toList()
-      ..sort((a, b) =>
-          (a.liveBytes / (a.bytes == 0 ? 1 : a.bytes))
-              .compareTo(b.liveBytes / (b.bytes == 0 ? 1 : b.bytes)));
-    if (victims.isEmpty) return;
-    _spaceDue.addAll(victims.reversed.map((v) => v.id));
-    _spaceMoved = 0;
-  }
-
-  /// F-241: victims of the queued space pass, least live last (popped first).
-  final List<int> _spaceDue = [];
-
-  /// F-241: the victim being moved, resumed by each [_spaceStep].
-  _MoveJob? _spacing;
-
-  /// Live bytes the space pass in progress has taken.
-  int _spaceMoved = 0;
-
-  /// F-241: about [budget] bytes of the space pass read or written, as
-  /// promotion (F-239); null runs the rest of the pass. A dead victim is not
-  /// read: [_finishCollection]'s reclaim retires it.
-  // ponytail: dormant 1.x maintenance, deleted in N4.
-  // ignore: unused_element
-  void _spaceStep([int? budget]) {
-    // F-241: one move job at a time
-    if (_promoting != null || _clustering != null) return;
-    final outer = _collecting;
-    _collecting = true;
-    try {
-      while (true) {
-        var j = _spacing;
-        if (j == null) {
-          if (_spaceDue.isEmpty) return;
-          final v = vlog.segments[_spaceDue.removeLast()];
-          if (v == null || _promoting?.runs.first.id == v.id) continue;
-          if (v.liveBytes > 0 &&
-              _spaceMoved > 0 &&
-              _spaceMoved + v.liveBytes > vlog.segmentBytes) {
-            _spaceDue.clear();
-            _finishCollection();
-            return;
-          }
-          _spaceMoved += v.liveBytes;
-          if (v.liveBytes > 0) {
-            j = _spacing = _MoveJob([v]);
-            if (budget != null) _offload(j);
-          }
-        }
-        if (j != null) {
-          if (!_moveStep(j, budget ?? 1 << 50)) return;
-          _spacing = null;
-        }
-        if (_spaceDue.isEmpty) {
-          _finishCollection();
-          return;
-        }
-        if (budget != null && j != null) return;
-      }
-    } finally {
-      _collecting = outer;
-    }
-  }
-
-  /// Runs a whole compaction to completion. The bulk path.
-  ///
-  /// Used by [compact], which `spec/12-profiles.md` §4 exempts from the stall
-  /// budget because the application asked for it explicitly. The incremental
-  /// path is [beginCompaction] + [stepCompaction] + [finishCompaction].
-  void _compactInto(List<SegmentRef> inputs, int target,
-      {bool forceRecluster = false}) {
-    final job = beginCompaction(inputs, target, forceRecluster: forceRecluster);
-    if (job == null) return;
-    while (!stepCompaction(job)) {}
-    finishCompaction(job);
-  }
-
-  /// Sets a compaction up without doing any of its work, §5.2.
-  CompactionJob? beginCompaction(List<SegmentRef> inputs, int target,
-      {bool forceRecluster = false}) {
-    if (inputs.isEmpty) return null;
-    final levelled = target == lastLevel;
-    final all = <SegmentRef>[...inputs];
-    final seen = {for (final r in inputs) r.segmentId};
-    if (levelled) {
-      // The last level is disjoint, so the compaction must include every
-      // last-level segment whose range the inputs touch — that is also §5's
-      // condition 3, the one that makes dropping a superseded version legal.
-      //
-      // **The test is on USER keys, and testing it on internal keys is a
-      // silent correctness bug.** An internal key is
-      // `tree_id || CKE(key) || ~seq || op` (§1), so two segments holding
-      // *different versions of the same key* occupy disjoint internal-key
-      // ranges — one holds `~11 … ~5`, the other `~4 … ~1`. An overlap test on
-      // internal keys reports them as non-overlapping, the merge leaves both
-      // in place, and the last level stops being disjoint while every
-      // structural check still passes (`04-segments.md` §3.1.1).
-      final lo = _userLow(_minOf(inputs));
-      final hi = _maxOf(inputs);
-      for (final r in refsAt(lastLevel)) {
-        if (seen.contains(r.segmentId)) continue;
-        if (compareKeys(_userLow(r.minKey), hi) <= 0 &&
-            compareKeys(r.maxKey, lo) >= 0) {
-          all.add(r);
-        }
-      }
-      // §3.1 (F-161): an undersized neighbour joins, or sequential keys
-      // leave a trail of tiny last-level segments that nothing merges.
-      SegmentRef? before, after;
-      for (final r in refsAt(lastLevel)) {
-        if (seen.contains(r.segmentId) || all.contains(r)) continue;
-        if (compareKeys(r.maxKey, lo) < 0 &&
-            (before == null || compareKeys(r.maxKey, before.maxKey) > 0)) {
-          before = r;
-        }
-        if (compareKeys(_userLow(r.minKey), hi) > 0 &&
-            (after == null || compareKeys(r.minKey, after.minKey) < 0)) {
-          after = r;
-        }
-      }
-      final small = (segmentTargetBytes ?? profile.segmentTargetBytes) ~/ 4;
-      for (final r in [before, after]) {
-        if (r != null && r.pages * pageSize < small) all.add(r);
-      }
-    }
-
-    // §6.8 step 1: collection is triggered by whichever bound is breached
-    // first — the space target, or the locality debt. The two have the same
-    // cause (surplus runs) without being the same quantity.
-    // F-236: only on request (conversion). Collection by either bound is now
-    // [collectWhileOverDebt] and [_collectOverSpaceTarget], each bounded; a
-    // recluster rewrote every cold value with the whole last level.
-    final recluster = levelled && forceRecluster;
-    // F-094: a last-level compaction moves at most every live value into one
-    // fresh cold run.
-    // ponytail: 2x + 64 KiB covers the framing a re-encrypted record adds
-    // (keys and tags are not in liveBytes); a run that still overflows rolls
-    // over into a full extent, as Rust's.
-    if (levelled) vlog.nextColdBytes = 2 * vlog.liveBytes + (64 << 10);
-
-    // **The group is decided before the outputs are built, not after.**
-    // `group` is written into each segment's header (§2.1) *and* into its
-    // manifest key (§3.2), and `13-operations.md` §3 rebuilds the manifest by
-    // reading it back out of the headers — so a header that disagrees makes the
-    // rebuild silently re-file two disjoint runs into one group, which then
-    // overlaps and breaks §4's early exit. The verifier of `verify.dart` is
-    // what caught that, which is the rot `13-operations.md` §3 says the check
-    // exists to prevent.
-    // F-189: an in-place merge takes the whole level, so group 0 is free.
-    final inPlace = inputs.every((r) => r.level == target);
-    final group = levelled || inPlace ? 0 : _freeGroup(target);
-
-    // §9: an expired entry may be dropped only when its deadline is older than
-    // the oldest live snapshot's wall-clock floor.
-    final floor = _liveSnapshots.isEmpty
-        ? nowMs
-        : _liveSnapshots
-            .map((s) => s.takenAtMs == 0 ? nowMs : s.takenAtMs)
-            .reduce((a, b) => a < b ? a : b);
-
-    return CompactionJob(
-      inputs: all,
-      target: target,
-      levelled: levelled,
-      group: group,
-      sources: RunCursor.of(this, all),
-      out: _builder(level: target, group: group),
-      // §5's conditions 2 and 3: a version may be dropped only at the last
-      // level, and only once the version superseding it is visible to every
-      // live snapshot.
-      retained: minRetainedSeq,
-      published: visibleSeq,
-      nowMs: floor,
-      recluster: recluster,
-    );
-  }
-
-  /// Merges at most [budgetBytes] and returns true when the job is finished.
-  ///
-  /// §5.2: "A step boundary is any point between two output leaf pages." This
-  /// yields at a **user-key** boundary, which is stricter — two versions of one
-  /// key must not be split across output segments (§3.1) — and is therefore
-  /// always a legal place to stop.
-  bool stepCompaction(CompactionJob job, {int? budgetBytes}) {
-    if (job.exhausted) return true;
-    job.steps++;
-    final startBytes = job.bytesMerged;
-
-    while (true) {
-      // Pick the smallest internal key across the sources. Newest-first is
-      // built into the key: seq is inverted (§1), so the first entry seen for
-      // a user key is the newest version of it.
-      RunCursor? pick;
-      for (final c in job.sources) {
-        if (!c.isValid) continue;
-        if (pick == null || compareKeys(c.key(), pick.key()) < 0) pick = c;
-      }
-      if (pick == null) {
-        job.exhausted = true;
-        return true;
-      }
-
-      final rec = pick.record();
-      final parsed = parseInternalKey(rec.internalKey);
-      final userKey =
-          Uint8List.sublistView(rec.internalKey, 0, rec.internalKey.length - 9);
-      final isNewest = job.lastUserKey == null ||
-          compareKeys(job.lastUserKey!, userKey) != 0;
-
-      if (isNewest) {
-        // The only legal step boundary, checked before anything is consumed.
-        if (budgetBytes != null &&
-            job.bytesMerged - startBytes >= budgetBytes) {
-          return false;
-        }
-        job.lastUserKey = Uint8List.fromList(userKey);
-        job.newestSeq = parsed.seq;
-        // A segment boundary is only legal between user keys: two versions of
-        // one key in two segments of the same disjoint run would break the
-        // "at most one segment per group covers a key" invariant of §3.1.
-        if (job.out.bytes >= (segmentTargetBytes ?? profile.segmentTargetBytes) ||
-            job.out.treeSpanFull(rec.internalKey)) {
-          _rotate(job);
-        }
-        if (job.levelled &&
-            (rec.op == Op.delete ||
-                _isExpired(rec, job.nowMs) && rec.op != Op.rangeDelete) &&
-            rec.seq <= job.retained) {
-          // §5: a tombstone may be dropped when the compaction reaches the
-          // last level **and** its own seq is at or below the oldest live
-          // snapshot's. The second half is not optional: a snapshot older than
-          // the tombstone still sees the versions it hides, so dropping the
-          // tombstone alone would resurrect them for every later reader.
-          if (rec.valueKind == ValueKind.blob) job.deadBlobs.add(rec.value);
-          // F-145: a dropped expired value's record is dead too, or its
-          // segment is never reclaimed (and a conversion never finishes).
-          if (rec.valueKind == ValueKind.vlog) {
-            job.dead.add(VlogPointer.decode(rec.value));
-          }
-        } else {
-          job.out.add(_promote(rec, parsed.treeId, job.dead, job.recluster,
-              levelled: job.levelled));
-        }
-      } else if (job.newestSeq <= job.retained &&
-          // F-033: a RANGE_DELETE is keyed at its start key but is not a
-          // version of it; dropped as "superseded" by a newer put there, it
-          // took every row it covered back with it.
-          rec.op != Op.rangeDelete) {
-        // §5 (F-150): a superseded version may be dropped at any level once
-        // the version that supersedes it is visible to every live snapshot
-        // (condition 2); the newer version shadows everything below it.
-        if (rec.valueKind == ValueKind.vlog) {
-          // §6.7 lets liveness be decremented only when a compaction has
-          // *observed* the value superseded, which is here.
-          job.dead.add(VlogPointer.decode(rec.value));
-        }
-        if (rec.valueKind == ValueKind.blob) job.deadBlobs.add(rec.value);
-      } else {
-        if (job.levelled && job.newestSeq <= job.published) {
-          // Kept only because a snapshot older than the superseding version is
-          // live: without it, §5 would have dropped this entry here.
-          job.pinned += rec.value.length + rec.internalKey.length;
-        }
-        // F-144: a recluster moves pinned versions' values too, or a
-        // conversion under a live snapshot never leaves their segment.
-        job.out.add(job.recluster
-            ? _promote(rec, parsed.treeId, job.dead, true,
-                levelled: job.levelled)
-            : SegEntry(rec.internalKey, rec.valueKind, rec.value,
-                expiryMs: rec.expiryMs));
-      }
-      // F-235: a promoted value was read and rewritten; it is the step's cost.
-      job.bytesMerged +=
-          rec.internalKey.length + rec.value.length + job.dead.takeMoved();
-      pick.next();
-    }
-  }
-
-  void _rotate(CompactionJob job) {
-    if (job.out.entryCount == 0) return;
-    job.outputs.add(place(Segment(job.out.build(), pageSize),
-        level: job.target, group: job.group, admit: false));
-    job.out = _builder(level: job.target, group: job.group);
-  }
-
-  /// Publishes a finished job: retire the inputs, add the outputs, §5 and §5.2.
-  void finishCompaction(CompactionJob job) {
-    _boundsDebt = null;
-    if (!_committing && publisher != null) _publishDue = true;
-    _rotate(job);
-    for (final r in job.inputs) {
-      _retire(r);
-    }
-    for (final r in job.outputs) {
-      manifest.add(r);
-    }
-    _levelCache.remove(job.target);
-    _invalidateCandidateOrder();
-    // F-233: levels by size. Once the last level holds more than
-    // l0_trigger x segment_target_bytes x fanout^last, a new empty last level
-    // opens below it; the old one, disjoint, is a valid one-group tiered
-    // level. Otherwise the level above the last rewrites itself in place
-    // until it is last/fanout, and the last grows with the data.
-    final last = lastLevel;
-    if (job.target == last && levels.levelCount < 16) {
-      var cap = (levels.l0Trigger < 1 ? 1 : levels.l0Trigger) *
-          (segmentTargetBytes ?? profile.segmentTargetBytes);
-      for (var i = 0; i < last; i++) {
-        cap *= levels.fanout < 2 ? 2 : levels.fanout;
-      }
-      if (_bytesOf(refsAt(last)) > cap) {
-        levels = LevelPolicy(
-            l0Trigger: levels.l0Trigger,
-            tierWidth: levels.tierWidth,
-            overlapBound: levels.overlapBound,
-            levelCount: levels.levelCount + 1,
-            fanout: levels.fanout);
-        _invalidateCandidateOrder();
-      }
-    }
-
-    if (job.levelled) pinnedBySnapshots = job.pinned;
-    if (job.recluster) coldCollections++;
-    if (job.levelled) _queueHotPromotion();
-    _emit(StoreEvent(StoreEventKind.compacted,
-        detail: 'level ${job.target}, ${job.outputs.length} segments, '
-            '${job.inputs.length} inputs, ${job.steps} steps'));
-    job.dead.applyTo(vlog);
-    // F-050: 01 §5, "a very large value is reclaimed on its own".
-    for (final b in job.deadBlobs) {
-      final r = ByteReader(b);
-      final start = r.u64(), len = r.u32();
-      store.freeExtent(start, blobPages(start, len));
-    }
-    vlog
-      ..sealCold()
-      ..reclaimEmpty(referenced: referencedVlogSegments);
-
-    // §6.9's bound is a MUST on the *state*, and promotion is what moves it:
-    // every levelled compaction lands a fresh cold generation, so a database
-    // written without anyone ever calling `compact()` accumulates one surplus
-    // run per compaction and ends over the bound with nothing looking. It read
-    // 45 % on a plainly written 400-document database, which §11's invariant
-    // 11 flags and which the writer had no way to see.
-    //
-    // Collection compacts, so the flag is what stops it recursing into itself.
-    // After **every** compaction, not only a levelled one. Promotion into the
-    // cold tier is what creates a generation, and by the time
-    // `finishCompaction` runs the job that did it no longer reports itself as
-    // levelled — so gating on `job.levelled` never fired, and a database
-    // written without anyone calling `compact()` accumulated one surplus run
-    // per compaction and ended at 45 % against a 20 % bound with nothing
-    // looking. Collection compacts, so `_collecting` is what stops the
-    // recursion.
-    if (autoCollect && !_collecting) {
-      _collecting = true;
-      try {
-        // F-243: the debt pass is stepped by the write path.
-        _debtStuck = false;
-        _collectOverSpaceTarget();
-      } finally {
-        _collecting = false;
-      }
-    }
-  }
-
-  /// §6.8's collection runs automatically once §6.9's bound is exceeded.
-  /// Off only for the controls that measure what it is worth.
-  bool autoCollect = true;
-  bool _collecting = false;
-
-  /// The lowest group id not in use at [level].
-  ///
-  /// One compaction's output is one **disjoint run**, so it becomes one group.
-  /// That is range partitioning (§3.1): a lookup consults at most one segment
-  /// per group and there are at most `overlap_bound` groups, which converts an
-  /// unbounded read tail into a bounded one.
   int _bytesOf(List<SegmentRef> refs) =>
       refs.fold(0, (n, r) => n + r.pages * pageSize);
-
-  int _freeGroup(int level) {
-    final used = groupsAt(level);
-    for (var g = 0; g < 256; g++) {
-      if (!used.contains(g)) return g;
-    }
-    throw const LimitException('a tiered level cannot hold 256 groups');
-  }
 
   /// The user-key prefix of a segment bound, for the disjointness test.
   ///
@@ -3064,62 +1980,6 @@ final class Engine {
   /// regardless of when compaction runs.
   static bool _isExpired(SegRecord rec, int nowMs) =>
       rec.expiryMs != null && rec.expiryMs! <= nowMs;
-
-  /// §6.3 — **during a compaction that outputs the last level**, every
-  /// surviving hot-tier value is promoted into a cold segment. The entries
-  /// arrive in internal-key order, so the cold log is key-clustered for free.
-  ///
-  /// The `levelled` gate is the whole mechanism and it was missing. Promoting
-  /// during a tiered merge produces a cold run ordered by that merge rather
-  /// than by key, and — worse — one that collection can never reach:
-  /// [collectWhileOverDebt] reclusters *last-level* segments, and a database
-  /// whose compactions never reached the last level had no last-level segments
-  /// at all. It accumulated one unreachable cold generation per compaction and
-  /// sat at 45 % locality debt against a 20 % bound, with collection running
-  /// and returning immediately every time.
-  SegEntry _promote(
-      SegRecord rec, int treeId, DeadTally dead, bool recluster,
-      {required bool levelled}) {
-    // §6.3 (F-237): hot values are promoted after the job, a segment at a
-    // time ([_promoteStep]); only a recluster (conversion) moves them here.
-    if (!levelled || !recluster) {
-      return SegEntry(rec.internalKey, rec.valueKind, rec.value,
-          expiryMs: rec.expiryMs);
-    }
-    if (rec.valueKind != ValueKind.vlog || !policy.clusteredPromotion) {
-      return SegEntry(rec.internalKey, rec.valueKind, rec.value,
-          expiryMs: rec.expiryMs);
-    }
-    final ptr = VlogPointer.decode(rec.value);
-    // A snapshot's version may point into a collected segment (04 §6.8);
-    // a recluster (conversion) moves it too, while the key still opens it.
-    final seg = vlog.segments[ptr.segmentId] ?? vlog.retired[ptr.segmentId]?.$1;
-    if (seg == null) {
-      return SegEntry(rec.internalKey, rec.valueKind, rec.value,
-          expiryMs: rec.expiryMs);
-    }
-    if (seg.tier == VlogTier.cold && !recluster) {
-      // Already clustered within its own generation, and the log is inside its
-      // space target, so leave it: §6.3's "values are written at most twice".
-      return SegEntry(rec.internalKey, rec.valueKind, rec.value,
-          expiryMs: rec.expiryMs);
-    }
-    final value = vlog.readValue(ptr);
-    final pik = parseInternalKey(rec.internalKey);
-    final cke = pik.cke;
-    final moved = vlog.append(
-      treeId: treeId,
-      ckeKey: Uint8List.fromList(cke),
-      value: value,
-      seq: pik.seq,
-      tier: VlogTier.cold,
-    );
-    dead
-      ..add(ptr)
-      ..moved += value.length;
-    return SegEntry(rec.internalKey, ValueKind.vlog, moved.encode(),
-        expiryMs: rec.expiryMs);
-  }
 
   // -------------------------------------------------------------------------
   // Read path — `spec/04-segments.md` §4
@@ -3431,58 +2291,6 @@ final class Engine {
         _ => Uint8List.fromList(value),
       };
 
-  /// F-044: `spec/01-container.md` §5's BLOB, which another implementation
-  /// writes for a value at or above `blob_threshold` (this one never does).
-  /// Pointer `u64 start_page || u32 byte_len || u32 crc32c`; the payload
-  /// follows the head page's 40-byte header and runs on through header-less
-  /// interior pages, or, encrypted, one §5.4 chunk per page.
-  /// F-055: every value-log segment that a memtable entry or a cell of a live
-  /// segment points into. A full walk, so [ValueLog.reclaimEmpty] runs it
-  /// only when a segment looks empty (ponytail: per-segment reference counts
-  /// if that becomes frequent at scale).
-  Set<int> referencedVlogSegments() {
-    final out = <int>{};
-    for (final p in _memtable.values) {
-      if (p.valueKind == ValueKind.vlog) {
-        out.add(VlogPointer.decode(p.value).segmentId);
-      }
-    }
-    final live = <int>{};
-    for (var l = 0; l <= lastLevel; l++) {
-      for (final r in refsAt(l)) {
-        if (quarantined.containsKey(r.segmentId)) continue;
-        live.add(r.segmentId);
-        out.addAll(_vlogRefs.putIfAbsent(
-            r.segmentId, () => _vlogRefsOf(segment(r))));
-      }
-    }
-    _vlogRefs.removeWhere((id, _) => !live.contains(id));
-    return out;
-  }
-
-  /// F-242: the value-log segments each live key segment's cells name. A
-  /// placed segment never changes and `segment_id` is never reused, so each
-  /// is walked once: walking the whole key index on every reclaim (each
-  /// promoted hot segment, F-237) made a bulk load quadratic.
-  final Map<int, Set<int>> _vlogRefs = {};
-
-  /// Key segments [_vlogRefsOf] has walked (F-242's control).
-  int vlogRefWalks = 0;
-
-  Set<int> _vlogRefsOf(Segment seg) {
-    vlogRefWalks++;
-    final out = <int>{};
-    final c = seg.cursor()..seekFirst();
-    while (c.isValid) {
-      final r = c.record();
-      if (r.valueKind == ValueKind.vlog) {
-        out.add(VlogPointer.decode(r.value).segmentId);
-      }
-      c.next();
-    }
-    return out;
-  }
-
   /// Pages a blob of [len] bytes occupies: the head page's payload follows its
   /// 40-byte header; encrypted, each page holds one §5.4 chunk.
   int blobPages(int start, int len) {
@@ -3735,7 +2543,6 @@ final class Engine {
       keyPageReads: _collectKeyReads(),
       valuePageReads: vlog.valuePageReads,
       valueReads: vlog.valueReads,
-      localityDebt: vlog.localityDebt,
       liveVlogSegments: vlog.liveSegments,
       spaceAmplification: vlog.spaceAmplification,
     );
@@ -3751,7 +2558,6 @@ final class ScanResult {
     required this.keyPageReads,
     required this.valuePageReads,
     required this.valueReads,
-    required this.localityDebt,
     required this.liveVlogSegments,
     required this.spaceAmplification,
   });
@@ -3761,11 +2567,9 @@ final class ScanResult {
   final int keyPageReads;
   final int valuePageReads;
   final int valueReads;
-  final double localityDebt;
 
   /// The number of value-log segments a key-ordered scan interleaves. One is
-  /// perfect clustering; nineteen is what ageing produced before the cold tier
-  /// was collected.
+  /// a scan in one pass.
   final int liveVlogSegments;
 
   final double spaceAmplification;
@@ -3779,8 +2583,7 @@ final class ScanResult {
   @override
   String toString() => 'rows $rows, key pages $keyPageReads, '
       'value pages $valuePageReads, '
-      'v/row ${valueReadsPerScannedRow.toStringAsFixed(3)}, '
-      'debt ${(localityDebt * 100).toStringAsFixed(1)}%';
+      'v/row ${valueReadsPerScannedRow.toStringAsFixed(3)}';
 }
 
 /// A percentile over a sample of `segments_probed_per_lookup`, the metric
@@ -3849,52 +2652,10 @@ final class SmallHistogram {
   }
 }
 
-/// F-239: a value-log segment being moved into the cold tier (§6.3, §6.8).
-/// A value-log record to move: pointer, user key, value, and the expiry
-/// its current cell carries (set when the worker decided liveness).
-typedef _Survivor = (VlogPointer, Uint8List, Uint8List, int?);
-
-final class _MoveJob {
-  _MoveJob(this.runs);
-  /// One segment (promotion, space) or a debt pass's runs (F-243).
-  final List<VlogSegment> runs;
-  int run = 0;
-  Iterator<(VlogPointer, int, Uint8List, Uint8List)>? walk;
-  bool scanned = false;
-  final live = <_Survivor>[];
-
-  /// F-250: the victims' records, read whole and sorted by key, and how
-  /// many of them liveness has been decided for.
-  bool read = false;
-  final pending = <_Survivor>[];
-  int checked = 0;
-
-  /// F-248: cold bytes this job still has to write.
-  int coldLeft = 0;
-  int next = 0;
-
-  /// M9.3: scanned by the worker ([Engine._offload]); [fast] once its
-  /// survivors are here.
-  bool remote = false, fast = false;
-  Object? token;
-
-  /// F-249: step budget spent waiting for the commit that starts the scan.
-  int waited = 0;
-}
-
 /// M9.2: the synchronous write path, for this package's own code (catalog,
 /// indexes, file operations, the maintenance steps). Not exported: the
 /// public API is [Engine]'s async methods.
 extension EngineSync on Engine {
-  /// M9.3: the worker's half, on a read-only view.
-  List<(VlogPointer, Uint8List, Uint8List, int?)>? liveSurvivorsSync(
-          List<int> victimIds) =>
-      _liveSurvivors(victimIds);
-  set offloadScan(
-          Future<List<(VlogPointer, Uint8List, Uint8List, int?)>?> Function(
-                  List<int>)?
-              f) =>
-      _offloadScan = f;
   void putSync(int treeId, CValue key, Uint8List encodedValue,
           {int? expiryMs}) =>
       _putS(treeId, key, encodedValue, expiryMs: expiryMs);

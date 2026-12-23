@@ -324,9 +324,7 @@ void main() {
       // This test used to assert the opposite, that every segment is sealed
       // after a commit, and the assertion was what held the defect in place.
       // Sealing is `spec/04-segments.md` section 6.2's terminal state, so
-      // sealing per commit gives a database one value-log run per commit — the
-      // surplus section 6.9 bounds — and a freshly written 400-document
-      // database read 45 % locality debt against a 20 % bound.
+      // sealing per commit gives a database one value-log run per commit.
       final e = Engine(memtableEntries: 1000, inlineMax: 64);
       for (var i = 0; i < 50; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
@@ -401,7 +399,6 @@ void main() {
       expect(names, contains('l0_segment_count'));
       expect(names, contains('memtable_bytes'));
       expect(names, contains('vlog_space_amplification'));
-      expect(names, contains('locality_debt'));
       expect(e.backpressure.delayMs, 0);
     });
   });

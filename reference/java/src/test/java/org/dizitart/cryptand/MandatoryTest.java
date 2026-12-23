@@ -14,11 +14,9 @@ import org.dizitart.cryptand.ops.Verify;
 import org.dizitart.cryptand.value.Value;
 
 import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -46,7 +44,6 @@ class MandatoryTest {
     private static Engine.Options options() {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
-        o.memtableEntries = 64;
         o.durability = Superblock.Durability.OS;
         return o;
     }
@@ -148,19 +145,17 @@ class MandatoryTest {
     /**
      * "Load a dataset, scan it, apply 10x its size in random updates, then scan
      * again. The second scan MUST cost no more than 1.5x the first, and
-     * {@code value_reads_per_scanned_row} MUST stay below 0.3. It MUST also
-     * assert {@code locality_debt} is within {@code locality_debt_pct}."
+     * {@code value_reads_per_scanned_row} MUST stay below 0.3."
      *
-     * <p>The test enforces four MUSTs whose violation is invisible to every
-     * other check and shows up months later as "the database got slow":
-     * clustered promotion, cold-tier collection, the locality-debt bound, and
-     * value readahead.
+     * <p>The test enforces MUSTs whose violation is invisible to every other
+     * check and shows up months later as "the database got slow": value-log
+     * collection and value readahead.
      */
     /**
      * {@code 11-conformance.md} §6: <strong>the fixture MUST set
      * {@code vlog_min} below its own documents.</strong> Every profile now puts
      * it at a quarter page ({@code 12-profiles.md} §2.5), so a 400-byte value is
-     * inline and none of the four mechanisms this test enforces engages at all.
+     * inline and none of the mechanisms this test enforces engages at all.
      * The literal 400 used to clear {@code desktop}'s old 256 by accident.
      */
     private static Engine.Options separatingOptions() {
@@ -170,7 +165,7 @@ class MandatoryTest {
     }
 
     @Test
-    @DisplayName("aged scan: 10x its size in updates costs no more than 1.5x, debt within bound")
+    @DisplayName("aged scan: 10x its size in updates costs no more than 1.5x")
     void agedScan(@TempDir Path dir) {
         int rows = 600;
         Path f = dir.resolve("a.cryptand");
@@ -393,7 +388,6 @@ class MandatoryTest {
         Files.write(f, raw);
 
         Engine.Options noCompaction = options();
-        noCompaction.backgroundCompaction = false; // the damaged segment stays put
         try (Engine e = Engine.open(f, noCompaction)) {
             // It opened. That is the first half of the requirement.
             int served = 0;
@@ -479,8 +473,6 @@ class MandatoryTest {
         long[] now = {0};
         Engine.Options o = options();
         o.durability = Superblock.Durability.NONE;
-        o.memtableEntries = 100_000;
-        o.backgroundCompaction = false;
         o.clock = () -> now[0];
         Engine e = Engine.create(f, o);
         try {

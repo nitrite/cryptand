@@ -65,7 +65,6 @@ export 'src/cve.dart'
         writeValue;
 export 'src/engine.dart'
     show
-        CompactionJob,
         Engine,
         LevelPolicy,
         LocalityPolicy,
@@ -210,5 +209,5 @@ export 'src/segment.dart'
         userKeyPrefix;
 export 'src/u128.dart' show U128, clz64;
 export 'src/vlog.dart'
-    show HeatClass, ValueLog, VlogPointer, VlogSegment, VlogTier;
+    show ValueLog, VlogPointer, VlogSegment, VlogStream;
 export 'src/value.dart';

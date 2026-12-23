@@ -9,7 +9,7 @@
 //! | a sharded memtable | [`Shared::shards`] |
 //! | reserve-then-`pwrite` value-log appends | [`Store::append_value`] — one `fetch_add` on the open segment's tail, then a positional write into the reserved range |
 //! | the committer off the writer threads | [`Store::spawn_committer`] |
-//! | concurrent compaction on disjoint key ranges | the committer thread's `maybe_compact`, which never blocks a writer |
+//! | concurrent compaction on disjoint key ranges | the committer thread's maintenance loop, which never blocks a writer |
 //!
 //! **There is no single write-ahead log.** The obligation §2.1 places on an
 //! implementation is the normative part, and it is the whole of it: writers are

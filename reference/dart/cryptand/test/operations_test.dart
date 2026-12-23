@@ -161,21 +161,6 @@ void main() {
       }
     });
 
-    test('locality_debt is the run-based definition', () async {
-      // Section 6: "it has to be the run-based definition: the earlier
-      // flag-based one read 0 % on a database whose scans had already degraded
-      // 2.1x."
-      final e = Engine(memtableEntries: 100, inlineMax: 128);
-      for (var i = 0; i < 400; i++) {
-        await e.put(tree, CNitriteId(i % 50), doc(dict, i));
-      }
-      await e.compact();
-      final m = e.metrics();
-      expect(m.localityDebt, e.vlog.localityDebt);
-      expect(m.vlogLiveRuns, greaterThan(0));
-      expect(m.vlogIdealRuns, greaterThan(0));
-    });
-
     test('space amplification is derivable and sane', () async {
       final e = Engine(memtableEntries: 100, inlineMax: 128);
       for (var i = 0; i < 300; i++) {
@@ -196,7 +181,7 @@ void main() {
       final m = e.metrics();
       expect(m.unavailable, contains('unencrypted_pages'));
       expect(m.isAvailable('unencrypted_pages'), isFalse);
-      expect(m.isAvailable('locality_debt'), isTrue);
+      expect(m.isAvailable('vlog_live_runs'), isTrue);
       expect(m.isAvailable('segments_probed_per_lookup_p99'), isTrue);
 
       // The metric section 6 names by name. An engine that has fetched no

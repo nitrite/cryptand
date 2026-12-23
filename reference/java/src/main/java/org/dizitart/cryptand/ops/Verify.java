@@ -600,18 +600,16 @@ public final class Verify {
             // Invariant 8b: a head page and a tree-7 entry that disagree on
             // identity is corruption, not a discrepancy to reconcile.
             // CFF 2.0: tree 7 carries `stream` (head byte 36), not heat or created_seq.
-            if (head.segmentId != s.segmentId || head.tier != s.tier) {
+            if (head.segmentId != s.segmentId || head.stream != s.stream) {
                 findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId
                         + "'s head page and tree-7 entry disagree on immutable identity: head("
-                        + head.segmentId + ", tier " + head.tier + ", heat " + head.heatClass
-                        + ", created " + head.createdSeq + ") tree7(" + s.segmentId + ", tier "
-                        + s.tier + ", heat " + s.heat + ", created " + s.createdSeq + ")"));
+                        + head.segmentId + ", stream " + head.stream
+                        + ", created " + head.createdSeq + ") tree7(" + s.segmentId + ", stream "
+                        + s.stream + ", created " + s.createdSeq + ")"));
             }
             long trueLive = 0;
             long offset = head.dataOffset;
             long end = head.dataOffset + s.bytes;
-            byte[] lastSortKey = null;
-            boolean sorted = true;
             while (offset < end) {
                 VlogSegment.Record rec;
                 int total;
@@ -633,11 +631,6 @@ public final class Verify {
                     report(e, "value-log segment " + s.segmentId + " at " + offset);
                     break;
                 }
-                byte[] sortKey = Ikey.userKey(rec.treeId(), rec.key());
-                if (lastSortKey != null && BtreePage.memcmp(lastSortKey, sortKey) > 0) {
-                    sorted = false;
-                }
-                lastSortKey = sortKey;
                 BtreePage.Leaf live = engine.newestVersion(rec.treeId(), rec.key(), engine.visibleSeq());
                 if (live != null && live.kind() == BtreePage.Kind.VLOG) {
                     VlogPointer lp = VlogPointer.decode(live.value());
@@ -646,12 +639,6 @@ public final class Verify {
                     }
                 }
                 offset += total;
-            }
-            // Invariant 9: a segment marked `clustered` really is in
-            // (tree_id, CKE(key)) order.
-            if (s.clustered && !sorted) {
-                findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId
-                        + " is marked clustered but its records are not in key order"));
             }
             // Invariant 10: live_bytes is conservative. Overstating is always
             // safe - GC merely skips the segment - and understating would have

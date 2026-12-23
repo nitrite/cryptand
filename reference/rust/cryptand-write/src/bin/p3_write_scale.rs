@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 use cryptand_conformance::cke;
 use cryptand_conformance::value::Value;
 use cryptand_write::engine::{Batch, Durability, WriteOptions};
-use cryptand_write::vlog::HeatClass;
 use cryptand_write::WriteEngine;
 
 const VALUE_BYTES: usize = 512;
@@ -64,7 +63,7 @@ fn run(threads: usize, total: usize, overlapping: bool, options: WriteOptions) -
                 let mut b = Batch::default();
                 b.put(16, key(k), value.clone());
                 let at = Instant::now();
-                e.write(&b, HeatClass::First).unwrap();
+                e.write(&b).unwrap();
                 lat.push(at.elapsed());
             }
             lat

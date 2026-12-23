@@ -30,7 +30,6 @@ public final class AllocTrace {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.MOBILE;
         o.durability = Superblock.Durability.OS;
-        o.backgroundCompaction = false;
         try (Engine e = Engine.create(path, o)) {
             e.pager().allocTrace = new ArrayList<>();
             for (int c = 0; c < 60; c++) {

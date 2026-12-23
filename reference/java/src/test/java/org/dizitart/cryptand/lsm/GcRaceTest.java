@@ -3,7 +3,6 @@ package org.dizitart.cryptand.lsm;
 import org.dizitart.cryptand.container.Superblock;
 import org.dizitart.cryptand.key.Cke;
 import org.dizitart.cryptand.value.Value;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -22,7 +21,6 @@ class GcRaceTest {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
         o.vlogMin = 64;
-        o.memtableEntries = 64;
         Engine e = Engine.create(dir.resolve("db.cff"), o);
         // Natural timing almost never hits the window (0 in 134k rewrites); this does.
         Engine.rewriteDelayNanos = 200_000;
@@ -33,7 +31,6 @@ class GcRaceTest {
             while (!done.get()) {
                 e.compact();
                 e.collect();
-                e.clusterIfNeeded();
             }
         });
         gc.start();
@@ -82,7 +79,6 @@ class GcRaceTest {
         o.profile = org.dizitart.cryptand.container.Profile.MOBILE; // 4 MiB segments
         o.durability = Superblock.Durability.NONE;
         o.vlogMin = 64;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(dir.resolve("db.cff"), o);
         int old = 4000; // ~4.09 MB of the open segment's ~4.19 MB
         for (int k = 0; k < old; k++) {
@@ -97,7 +93,7 @@ class GcRaceTest {
         Engine first = e;
         Engine.afterValuesHook = () -> {
             Engine.afterValuesHook = null;
-            gc[0] = new Thread(first::collectIfNeeded);
+            gc[0] = new Thread(first::collect);
             gc[0].start();
             try {
                 gc[0].join(2000); // the fix blocks it on this batch; the bug finishes it here
@@ -133,13 +129,12 @@ class GcRaceTest {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
         o.vlogMin = 64;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(dir.resolve("db.cff"), o);
         Thread[] refresh = new Thread[1];
         Engine first = e;
         Engine.afterValuesHook = () -> {
             Engine.afterValuesHook = null;
-            refresh[0] = new Thread(first::clusterIfNeeded);
+            refresh[0] = new Thread(first::collect);
             refresh[0].start();
             try {
                 refresh[0].join(2000); // the fix blocks it on this batch; the bug finishes it here
@@ -175,8 +170,6 @@ class GcRaceTest {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
         o.vlogMin = 64;
-        o.memtableEntries = 100_000;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(dir.resolve("db.cff"), o);
         e.batch().put(1, key(1, 1), new byte[1000]).commit();
         for (int k = 0; k < 300; k++) { // overflows F-096's first 256 KiB segment: key(1, 1)'s is sealed
@@ -184,7 +177,7 @@ class GcRaceTest {
         }
         e.commitNow(true);
         e.batch().put(1, key(1, 1), new byte[1000]).commit(); // the overwrite, memtable only
-        e.clusterIfNeeded(); // refreshes liveness
+        e.collect();
         e.commitNow(false); // publishes tree 7; the shard is under budget and stays
         e.abandon();
         e = Engine.open(dir.resolve("db.cff"), o);
@@ -204,7 +197,6 @@ class GcRaceTest {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
         o.vlogMin = 64;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(dir.resolve("db.cff"), o);
         try {
             e.batch().put(1, key(1, 1), new byte[1000]).commit();
@@ -227,7 +219,7 @@ class GcRaceTest {
             // A READ_COMMITTED transaction reads here (Transaction.readSeq).
             assertNotNull(e.get(1, key(1, 1), e.visibleSeq(), Engine.CLOCK_ON_DEMAND),
                     "a reader at visibleSeq still sees the value");
-            e.clusterIfNeeded(); // refreshes liveness
+            e.collect();
             long live = 0;
             for (VlogStats st : e.vlog().allStats()) {
                 live += st.liveBytes;
@@ -251,7 +243,6 @@ class GcRaceTest {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
         o.vlogMin = 64;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(dir.resolve("db.cff"), o);
         e.batch().put(1, key(1, 0), new byte[1000]).commit(); // opens the first hot segment
         Thread[] writer = new Thread[1];
@@ -294,8 +285,6 @@ class GcRaceTest {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
         o.vlogMin = 64;
-        o.memtableEntries = 100_000;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(dir.resolve("db.cff"), o);
         e.batch().put(1, key(1, 1), new byte[1000]).commit();
         for (int k = 0; k < 300; k++) { // seals key(1, 1)'s 256 KiB segment
@@ -346,7 +335,6 @@ class GcRaceTest {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
         o.vlogMin = 64;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(dir.resolve("db.cff"), o);
         int keys = 2_000;
         for (int k = 0; k < keys; k++) {
@@ -385,7 +373,6 @@ class GcRaceTest {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
         o.vlogMin = 64;
-        o.backgroundCompaction = false;
         o.clock = () -> clock[0];
         Path path = dir.resolve("db.cff");
         Engine e = Engine.create(path, o);
@@ -418,7 +405,6 @@ class GcRaceTest {
     @Test
     void aDroppedBlobsExtentIsFreed(@TempDir Path dir) {
         Engine.Options o = new Engine.Options();
-        o.backgroundCompaction = false;
         Path path = dir.resolve("db.cff");
         Engine e = Engine.create(path, o);
         e.batch().put(1, key(0, 0), new byte[300_000]).commit(); // above blob_threshold

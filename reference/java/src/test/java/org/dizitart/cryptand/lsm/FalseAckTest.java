@@ -23,7 +23,6 @@ class FalseAckTest {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.DESKTOP;
         o.durability = Superblock.Durability.SYNC;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(path, o);
         try {
             Faults.Plan dead = new Faults.Plan();

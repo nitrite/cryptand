@@ -220,6 +220,9 @@ impl Checkpoints for Engine {
         let Some(c) = self.checkpoint(name)? else {
             return invalid(format!("no checkpoint named \"{name}\""));
         };
+        // F-280: both hold rows written after the checkpoint.
+        self.abandon_running();
+        self.clear_memtable();
         self.catalog.tree.discard_pending();
         self.catalog.by_id.discard_pending();
         self.attributes.tree.discard_pending();

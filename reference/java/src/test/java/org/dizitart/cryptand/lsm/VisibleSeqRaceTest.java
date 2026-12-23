@@ -23,7 +23,6 @@ class VisibleSeqRaceTest {
     void publishNeverMovesVisibleSeqBack(@TempDir Path dir) throws Exception {
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.OS;
-        o.backgroundCompaction = false;
         try (Engine e = Engine.create(dir.resolve("db.cff"), o)) {
             e.batch().put(1, new byte[]{1}, new byte[]{1}).commit();
             AtomicBoolean once = new AtomicBoolean();

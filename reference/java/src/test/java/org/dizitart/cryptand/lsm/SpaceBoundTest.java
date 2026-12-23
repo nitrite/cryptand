@@ -23,9 +23,8 @@ class SpaceBoundTest {
         Engine.Options o = new Engine.Options();
         o.profile = Profile.MOBILE;
         o.durability = Superblock.Durability.NONE; // few commits: many overwrites per loop run
-        o.backgroundCompaction = false;
         Engine e = Engine.create(f, o);
-        e.superblock().localityDebtPct = 0; // maint_pace 0: the loop runs only on overshoot
+        e.superblock().maintPace = 0; // maint_pace 0: the loop runs only on overshoot
         return e;
     }
 

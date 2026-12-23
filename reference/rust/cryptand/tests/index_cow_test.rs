@@ -53,7 +53,6 @@ fn sound(db: &mut Database) {
 fn random_writes_with_early_write_backs_match_brute_force_before_and_after_reopen() {
     let saved = cryptand::rtree::DIRTY_BUDGET.swap(8, Ordering::Relaxed);
     let (t, mut db) = db("rtree-cow", Profile::Desktop);
-    db.engine.memtable_entry_limit = 256;
     let mut rnd = Rng(195);
     let mut live: HashMap<i64, (f64, f64)> = HashMap::new();
     let mut ids: Vec<i64> = Vec::new();
@@ -146,7 +145,6 @@ fn recall(db: &mut Database, ix: &str, live: &HashMap<i64, Vec<f32>>, rnd: &mut 
 fn recall_at_10_against_brute_force_stays_high_through_deletes_and_a_reopen() {
     let saved = cryptand::vector::ADJACENCY_DIRTY_BUDGET.swap(8, Ordering::Relaxed);
     let (t, mut db) = db("vector-graph", Profile::Desktop);
-    db.engine.memtable_entry_limit = 256;
     let dim = 16;
     let mut rnd = Rng(196);
     let mut live: HashMap<i64, Vec<f32>> = HashMap::new();

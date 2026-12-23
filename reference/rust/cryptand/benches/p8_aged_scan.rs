@@ -3,10 +3,6 @@
 //! enforced: "a format whose scan performance silently decays is not
 //! acceptable."
 //!
-//! The four MUSTs this measures — clustered promotion (§6.3), cold-tier
-//! collection (§6.8), the locality-debt bound (§6.9) and value readahead
-//! (§8.1) — are each invisible to every other check.
-//!
 //! Run: `cargo run --release --bin p8_aged_scan [documents] [--only-on]`
 
 #[path = "harness.rs"]
@@ -20,19 +16,12 @@ use cryptand::vlog;
 
 struct Shape {
     name: &'static str,
-    promote: bool,
-    collect: bool,
     readahead: bool,
 }
 
-fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, f64, u64) {
+fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, u64) {
     let b = Bench::new("p8");
     let mut e = Engine::create(&b.path, Profile::Desktop).unwrap();
-    e.memtable_entry_limit = 4_000;
-    // The control has to be able to fail: `compact()` collects when it
-    // finishes, so a "no collection" shape that still called it would measure
-    // the collected database and report that collection changes nothing.
-    e.auto_collect = shape.collect;
     if !shape.readahead {
         // The floor case: a window of one is no window at all.
         e.sb.readahead_window = 1;
@@ -40,20 +29,16 @@ fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, f64, u64) {
     let value = vec![7u8; value_bytes];
     let load = |e: &mut Engine, id: i64| {
         e.put(16, &Value::NitriteId(id), &value).unwrap();
-        if e.memtable_pressure().0 >= 4_000 {
+        if e.memtable_len() >= 4_000 {
             e.flush().unwrap();
-            e.maybe_compact(Some(u64::MAX)).unwrap();
+            e.maintain().unwrap();
         }
     };
     for i in 0..n {
         load(&mut e, i);
     }
     e.flush().unwrap();
-    if shape.promote {
-        e.compact().unwrap();
-    } else {
-        e.maybe_compact(None).unwrap();
-    }
+    e.compact().unwrap();
 
     let r0 = e.pager.reads();
     e.counters.value_reads = 0;
@@ -68,14 +53,8 @@ fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, f64, u64) {
         load(&mut e, id);
     }
     e.flush().unwrap();
-    if shape.promote {
-        e.compact().unwrap();
-    } else {
-        e.maybe_compact(None).unwrap();
-    }
-    if shape.collect {
-        e.collect().unwrap();
-    }
+    e.compact().unwrap();
+    e.collect().unwrap();
 
     let r0 = e.pager.reads();
     e.counters.value_reads = 0;
@@ -87,7 +66,6 @@ fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, f64, u64) {
     (
         second as f64 / first.max(1) as f64,
         e.counters.value_reads as f64 / e.counters.scanned_rows.max(1) as f64,
-        0.0, // CFF 2.0 removed locality debt (04 §6.9)
         vlog::live_runs(&stats),
     )
 }
@@ -96,23 +74,16 @@ fn main() {
     let n = arg(0, 20_000) as i64;
     let only_on = flag("--only-on");
     println!("P8 — {n} documents of 600 B, aged by {}x in random updates\n", 10);
-    println!("{:<48} {:>8} {:>8} {:>8} {:>6}", "shape", "scan", "v/row", "debt %", "runs");
-    let shapes = if only_on {
-        vec![Shape { name: "all four MUSTs in force", promote: true, collect: true, readahead: true }]
-    } else {
-        vec![
-            Shape { name: "all four MUSTs in force", promote: true, collect: true, readahead: true },
-            Shape { name: "  control: promotion but no collection", promote: true, collect: false, readahead: true },
-            Shape { name: "  control: no readahead window", promote: true, collect: true, readahead: false },
-            Shape { name: "  floor: no promotion, no collection", promote: false, collect: false, readahead: false },
-        ]
-    };
+    println!("{:<48} {:>8} {:>8} {:>6}", "shape", "scan", "v/row", "runs");
+    let mut shapes = vec![Shape { name: "readahead window", readahead: true }];
+    if !only_on {
+        shapes.push(Shape { name: "  control: no readahead window", readahead: false });
+    }
     for s in &shapes {
-        let (scan, vrow, debt, runs) = measure(n, 600, s);
-        println!("{:<48} {scan:>7.2}x {vrow:>8.3} {debt:>8.1} {runs:>6}", s.name);
+        let (scan, vrow, runs) = measure(n, 600, s);
+        println!("{:<48} {scan:>7.2}x {vrow:>8.3} {runs:>6}", s.name);
     }
     println!(
-        "\n§6 of `11-conformance.md` bounds the first column at 1.5x and the second at 0.3,\n\
-         and requires `locality_debt` to be within `maint_pace` (20 %) at the end."
+        "\n§6 of `11-conformance.md` bounds the first column at 1.5x and the second at 0.3."
     );
 }

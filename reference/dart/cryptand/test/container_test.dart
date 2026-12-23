@@ -52,7 +52,7 @@ void main() {
         ('live_value_bytes', Sb.liveValueBytes, 8),
         ('profile', Sb.profile, 1),
         ('overlap_bound', Sb.overlapBound, 1),
-        ('locality_debt_pct', Sb.maintPace, 1),
+        ('maint_pace', Sb.maintPace, 1),
         ('filter_bits_upper', Sb.filterBitsUpper, 1),
         ('filter_bits_last', Sb.filterBitsLast, 1),
         ('reserved(221)', 221, 3),

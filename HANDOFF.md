@@ -13,8 +13,9 @@
   | D 57e7371 | 2.266 (1.111) | 0.880 | 6,185,238,528 / 6,164,971,520 | 1012 / 874 | 478 MB |
   | J 60c38ab | 2.261 (1.112) | 0.847 | 6,186,074,112 / 6,165,102,592 | 567 / 562 | 783 MB |
 
-- FINDINGS F-252..F-274 have a status in all three engines.
-- Skipped tests: R 17-18, J 13, D 46; most are "1.x vectors until N5" or 1.x machinery to delete in N4.
+- N4 is done: promotion, tiers, heat classes, locality debt, D's move isolate and the per-language schedulers are gone from all
+  three (net about -4,400 lines). `reference/DIVERGENCE.md` reads "same" in every row. No byte on disk, MUST or vector changed.
+- FINDINGS F-252..F-283 have a status; F-281 and F-283 are open for N5. Tests still skipped are 1.x vectors (N5) or tools.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -48,20 +49,23 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 - Review the rules chosen while you were away (12-23): key rotation and backup (13 §2.1, §5; 5c5515e), start of encrypt()/decrypt()
   (14 §8.3; 49665d3).
+- 04 §5.4 "not available as a target" can be read two ways (F-282). R, J and D now all stop picking there; the text could say so.
 
 ## Next action
 
-1. N4: list the 1.x machinery left in each engine (promotion, tiers, heat, locality debt, D's move isolate, R `publish_if_due` and
-   `memtable_entry_limit`) against `reference/DIVERGENCE.md`, then delete it.
+1. N5: regenerate the 1.x corpus files as 2.0 and re-enable every test skipped "until N5".
 
 Carried to later milestones:
-- N5: re-enable every test disabled "until N5" and R's two interop tests waiting for this merge; CFF 2.0 superblock round trip in J; test D's
+- N5: F-281 (restore leaks pages until a repair), F-283 (does a damaged segment stop J's and D's compaction?); R's two interop tests waiting for this merge; CFF 2.0 superblock round trip in J; test D's
   open check of blobs (F-263); test J's F-258 victim held by a running job; R's value-log record parse mutation is uncaught.
+- N6: `design/` and `adoption/rollout.md` still describe 1.x promotion and `locality_debt`; rewrite them with N6's numbers.
 - N6: G3 by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;
   J's whole-tree rewrites at 40 GB.
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-23: N4 done. The deletion turned up F-279 (J: pinned bytes never counted), F-280 (a checkpoint restore could bring back later rows,
+  all three) and F-282 (D's parallel pick).
 - 12-23: F-278 (D: an encrypted file could refuse to open after a power cut; J's length floor raised). 640 fault seeds green in D.
 - 12-23: CI then found F-277 (J: commit() could return success for a batch whose save failed) and F-276 (D: create ignored vlogSegmentBytes);
   R's Store commits what a failed cycle left (F-275). Dart's fault tests no longer fsync for real: Windows ran past 30 min.
@@ -71,4 +75,3 @@ Carried to later milestones:
   J grows the file ahead (load WA 1.280 -> 1.112), R's pending tail cut (F-274), R's hop runner clock (test tool).
 - 12-23: disk tests on the remote take `mkdir ~/disk.lock` first; an overlapping run spoiled one of R's.
 - 12-22: human rulings: G1 2.3 incompressible at 4 GB; G2 1.5x + 3 segments; `os`/`none` survive a power cut; vectors compare sizes, not positions.
-- 12-08: N0, N1, N2 done; goals reset by the human.

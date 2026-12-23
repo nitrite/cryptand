@@ -438,7 +438,7 @@ fn a_compaction_is_published_after_the_write_it_ended_in() {
             c.insert(&mut db.engine, &doc(n, vec![("v", i32v(n as i32))])).unwrap();
         }
         db.engine.flush().unwrap();
-        db.engine.maybe_compact(None).unwrap(); // nothing here commits
+        db.engine.maintain().unwrap(); // nothing here commits
     }
     n += 1;
     c.insert(&mut db.engine, &doc(n, vec![])).unwrap();

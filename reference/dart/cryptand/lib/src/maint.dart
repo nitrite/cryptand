@@ -304,7 +304,6 @@ final class _GJob implements _Job {
           p.offset == off) {
         final ik = internalKey(treeId, cke, s2, Op.put);
         e._memPut(ik, ValueKind.vlog, to.encode(), cur.expiryMs);
-        e._touch(treeId, cke);
         e.vlog.markDead(p);
       } else {
         e.vlog.markDead(to); // born dead
@@ -376,7 +375,6 @@ extension _Maintain on Engine {
         if (groupsAt(level).length < levels.overlapBound) continue;
         (num, den) = (1, 1);
       }
-      if (claimed.contains(_targetOf(level))) continue;
       if (bestLevel == null ||
           num * bd > bn * den ||
           (num * bd == bn * den && level > bestLevel)) {
@@ -384,7 +382,9 @@ extension _Maintain on Engine {
       }
     }
     if (bestLevel == null) return null;
-    return _job(refsAt(bestLevel), _targetOf(bestLevel));
+    final target = _targetOf(bestLevel);
+    if (claimed.contains(target)) return null; // F-282: as R and J
+    return _job(refsAt(bestLevel), target);
   }
 
   int _targetOf(int level) {
@@ -589,7 +589,7 @@ extension _Maintain on Engine {
           if (v.liveBytes == 0) {
             _flushS(); // 04 §6.8: freeing an empty segment forces step D
             _freeVlog(v);
-            coldCollections++;
+            vlogCollections++;
             continue;
           }
           _running.add(_GJob(this, v));
@@ -611,11 +611,23 @@ extension _Maintain on Engine {
         if (j is _GJob) {
           _flushS(); // 04 §6.8: forced step D before the free
           _freeVlog(j.victim);
-          coldCollections++;
+          vlogCollections++;
         }
       }
     }
     return spent;
+  }
+
+  void _abandonRunning() {
+    for (final j in _running) {
+      if (j is! _CJob) continue;
+      for (final r in j.outputs) {
+        store
+          ..held.remove(r.startPage)
+          ..freeExtent(r.startPage, r.pages);
+      }
+    }
+    _running.clear();
   }
 
   /// 01 §6 shrink steps 1-2 (1769917): run every running job to its end and
@@ -630,7 +642,7 @@ extension _Maintain on Engine {
       if (j is _GJob) {
         _flushS(); // 04 §6.8: forced step D before the free
         _freeVlog(j.victim);
-        coldCollections++;
+        vlogCollections++;
       }
     }
   }
@@ -679,7 +691,7 @@ extension _Maintain on Engine {
       }
       _flushS(); // 04 §6.8: forced step D in the commit that frees
       _freeVlog(v);
-      coldCollections++;
+      vlogCollections++;
       _maintCommit();
     }
   }
@@ -695,7 +707,7 @@ extension _Maintain on Engine {
       if (v.liveBytes == 0) {
         _flushS(); // 04 §6.8: freeing an empty segment forces step D
         _freeVlog(v);
-        coldCollections++;
+        vlogCollections++;
         _maintCommit();
         continue;
       }
@@ -705,7 +717,7 @@ extension _Maintain on Engine {
       }
       _flushS(); // 04 §6.8: forced step D before the free
       _freeVlog(v);
-      coldCollections++;
+      vlogCollections++;
       _maintCommit();
     }
   }
@@ -823,6 +835,16 @@ extension EngineConvert on Engine {
     for (final v in victims) {
       _freeVlog(v); // a snapshot's pinned versions keep reading it (retired)
     }
+    _maintCommit();
+  }
+
+  /// Tests: one compaction job of [refs] into [target], run to its end.
+  void mergeSync(List<SegmentRef> refs, int target) {
+    final j = _Maintain(this)._job(refs, target);
+    while (!j.done) {
+      j.step(1 << 62);
+    }
+    j.publish();
     _maintCommit();
   }
 

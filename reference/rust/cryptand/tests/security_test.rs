@@ -344,11 +344,10 @@ fn structure_aware_fuzzing_never_crashes_hangs_or_over_allocates() {
     let t = TempDb::new("fuzz");
     {
         let mut e = Engine::create(&t.path, Profile::Desktop).unwrap();
-        e.memtable_entry_limit = 60;
         for i in 0..300i64 {
             e.put(T, &Value::NitriteId(i), &vec![(i % 251) as u8; if i % 10 == 0 { 700 } else { 40 }])
                 .unwrap();
-            if e.memtable_pressure().0 >= 60 {
+            if e.memtable_len() >= 60 {
                 e.flush().unwrap();
             }
         }

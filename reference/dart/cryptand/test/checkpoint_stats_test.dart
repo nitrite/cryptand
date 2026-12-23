@@ -78,6 +78,39 @@ void main() {
       expect(nextSegBefore, greaterThan(0));
     });
 
+    test('F-280: a restore drops the memtable and the running jobs', () async {
+      // Section 1: everything written after the checkpoint is unreachable.
+      final e = Engine(memtableEntries: 1000, segmentTargetBytes: 64 << 10)
+        ..compactionStepBytes = 8 << 10;
+      final before = Uint8List.fromList('before'.codeUnits);
+      for (var i = 0; i < 1000; i++) {
+        await e.put(tree, CNitriteId(i), before);
+      }
+      await e.createCheckpoint('v1', nowMs: 1000);
+      var n = 0;
+      while (!e.hasUnpublishedOutputs) {
+        expect(n, lessThan(200000), reason: 'no commit landed inside a job');
+        for (var j = 0; j < 100; j++) {
+          await e.put(tree, CNitriteId(n++), Uint8List(60));
+        }
+        await e.commit(durability: Durability.os);
+      }
+      await e.put(tree, const CNitriteId(1), Uint8List(9));
+      e.restore('v1');
+      void check() {
+        expect(e.scanTree(tree).length, 1000);
+        expect(e.get(tree, const CNitriteId(1)), before);
+      }
+
+      check();
+      await e.put(tree, const CNitriteId(2), before);
+      await e.commit();
+      check();
+      await e.compact();
+      check();
+      expect(e.verifyStructure().isSound, isTrue);
+    });
+
     test('a restore does not delete the other checkpoints', () async {
       final e = await seeded(n: 50);
       await e.createCheckpoint('a', nowMs: 1000);
@@ -141,22 +174,14 @@ void main() {
         await e.put(tree, CNitriteId(i % 20), doc(dict, i));
       }
       await e.flush();
-      // The fixture needs *dead* bytes, and only a compaction that reaches the
-      // last level produces them: it is what drops superseded versions and
-      // promotes the survivors, leaving the hot run's 380 older records dead
-      // but not yet reclaimed. Without it `allocated - live` is 0 and the
-      // limit has nothing to refuse — the test used to pass because promotion
-      // ran on every compaction, which `spec/04-segments.md` §6.3 confines to
-      // the last level.
+      // The limit needs *dead* bytes. `compact()` reclaims them, so they come
+      // from a second round of overwrites.
       await e.compact();
-      // F-237: `compact()` now promotes and reclaims the hot run, so the dead
-      // bytes come from a second round of overwrites that a compaction has
-      // observed superseded, still in the open hot run.
       for (var i = 0; i < 400; i++) {
         await e.put(tree, CNitriteId(i % 20), doc(dict, i));
       }
       await e.flush();
-      e.drainCompaction();
+      e.maybeCompact();
       expect(e.checkpointWouldPin(), greaterThan(0),
           reason: 'a limit test needs something to be over the limit');
       expect(() => e.createCheckpoint('big', nowMs: 1000),

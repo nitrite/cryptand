@@ -466,7 +466,6 @@ impl Collection {
             cve::encode_with_dict(doc, &|n| dict.get(n).copied())
         };
         e.put(self.tree, &Value::NitriteId(id), &bytes)?;
-        e.publish_if_due()?;
         Ok(id)
     }
 
@@ -492,7 +491,7 @@ impl Collection {
             self.maintain(e, id, None, Some(&previous))?;
         }
         e.remove(self.tree, &Value::NitriteId(id))?;
-        e.publish_if_due()
+        Ok(())
     }
 
     /// Whether the engine holds a spatial or vector index of this collection.
@@ -548,7 +547,7 @@ impl Collection {
             }
         }
         e.remove_range(self.tree, &Value::NitriteId(i64::MIN), &Value::NitriteId(i64::MAX))?;
-        e.publish_if_due()
+        Ok(())
     }
 
     pub fn scan(&self, e: &mut Engine) -> Result<Vec<Value>> {

@@ -29,7 +29,6 @@ class ReopenSeqTest {
         Path path = dir.resolve("db.cff");
         Engine.Options o = new Engine.Options();
         o.durability = Superblock.Durability.NONE;
-        o.backgroundCompaction = false;
         Engine e = Engine.create(path, o);
         e.batch().put(1, key(0), new byte[8]).commit();
         e.commitNow();
@@ -64,7 +63,6 @@ class ReopenSeqTest {
 
         Engine.Options s = new Engine.Options();
         s.durability = Superblock.Durability.SYNC;
-        s.backgroundCompaction = false;
         try (Engine r = Engine.open(path, s)) {
             assertTimeoutPreemptively(Duration.ofSeconds(10),
                     () -> r.batch().put(1, key(2), new byte[8]).commit());

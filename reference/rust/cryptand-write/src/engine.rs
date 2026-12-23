@@ -11,7 +11,7 @@ use std::time::Duration;
 use cryptand_conformance::hash::cfh64;
 
 use crate::prefix::Watermark;
-use crate::vlog::{encode_record, HeatClass, Reservation, VlogSegment, HEAT_CLASSES};
+use crate::vlog::{encode_record, Reservation, VlogSegment};
 use crate::{Error, Result, Seq};
 
 /// §7. The mode is what the implementation **performed**, never what was asked.
@@ -133,28 +133,16 @@ struct Shared {
 pub struct WriteEngine {
     shared: Arc<Shared>,
     shards: Arc<Vec<Mutex<BTreeMap<Vec<u8>, Entry>>>>,
-    vlogs: Vec<Arc<VlogSegment>>,
+    vlog: Arc<VlogSegment>,
     committer: Option<JoinHandle<()>>,
 }
 
 impl WriteEngine {
     pub fn create(file: File, options: WriteOptions) -> Result<WriteEngine> {
         let file = Arc::new(file);
-        // §6.2 / §2.1: open segments are bounded by the number of heat classes,
-        // not by the number of writers, so write-path memory is O(1) in
-        // concurrency.
-        let mut vlogs = Vec::new();
-        for (i, heat) in HEAT_CLASSES.iter().enumerate() {
-            let base = i as u64 * (options.vlog_capacity + crate::vlog::DATA_OFFSET);
-            vlogs.push(VlogSegment::create(
-                file.clone(),
-                base,
-                options.vlog_capacity,
-                i as u64 + 1,
-                *heat,
-                0,
-            )?);
-        }
+        // §6.1 / §2.1: the write stream has one open segment however many
+        // writers there are, so write-path memory is O(1) in concurrency.
+        let vlog = VlogSegment::create(file.clone(), 0, options.vlog_capacity, 1, 0)?;
         let shards = Arc::new(
             (0..options.memtable_shards).map(|_| Mutex::new(BTreeMap::new())).collect::<Vec<_>>(),
         );
@@ -169,8 +157,8 @@ impl WriteEngine {
             options,
             metrics: Metrics::default(),
         });
-        let committer = spawn_committer(shared.clone(), vlogs.clone());
-        Ok(WriteEngine { shared, shards, vlogs, committer: Some(committer) })
+        let committer = spawn_committer(shared.clone(), vlog.clone());
+        Ok(WriteEngine { shared, shards, vlog, committer: Some(committer) })
     }
 
     pub fn options(&self) -> &WriteOptions {
@@ -189,12 +177,12 @@ impl WriteEngine {
         self.shared.next_seq.load(Ordering::Acquire)
     }
 
-    pub fn vlog(&self, heat: HeatClass) -> &Arc<VlogSegment> {
-        &self.vlogs[heat as usize]
+    pub fn vlog(&self) -> &Arc<VlogSegment> {
+        &self.vlog
     }
 
     /// The writer of §2, step by step. Returns the batch's `[seq_base, end)`.
-    pub fn write(&self, batch: &Batch, heat: HeatClass) -> Result<(Seq, Seq)> {
+    pub fn write(&self, batch: &Batch) -> Result<(Seq, Seq)> {
         if batch.is_empty() {
             let v = self.visible_seq();
             return Ok((v, v));
@@ -206,7 +194,7 @@ impl WriteEngine {
         // 3. values -- one reservation and one pwrite for the whole batch
         //    (§6.2: "A writer SHOULD coalesce all of one batch's records into a
         //    single reservation and a single pwrite").
-        let vlog = &self.vlogs[heat as usize];
+        let vlog = &self.vlog;
         let mut blob = Vec::new();
         let mut placed: Vec<(usize, u64, u64)> = Vec::new(); // (op index, rel offset, len)
         for (i, (tree_id, key, value)) in batch.ops.iter().enumerate() {
@@ -293,11 +281,7 @@ impl WriteEngine {
             None | Some(Entry { value: Stored::Tombstone, .. }) => None,
             Some(Entry { value: Stored::Inline(v), .. }) => Some(v),
             Some(Entry { value: Stored::Vlog { segment_id, offset, .. }, .. }) => {
-                let seg = self
-                    .vlogs
-                    .iter()
-                    .find(|s| s.segment_id == segment_id)
-                    .ok_or(Error::SegmentFull)?;
+                let seg = (self.vlog.segment_id == segment_id).then_some(&self.vlog).ok_or(Error::SegmentFull)?;
                 Some(seg.read_record(offset)?.2)
             }
         })
@@ -330,7 +314,7 @@ impl Drop for WriteEngine {
 
 /// The committer of §2: one thread, off the writer threads, amortizing its
 /// barriers over a whole commit group.
-fn spawn_committer(shared: Arc<Shared>, vlogs: Vec<Arc<VlogSegment>>) -> JoinHandle<()> {
+fn spawn_committer(shared: Arc<Shared>, vlog: Arc<VlogSegment>) -> JoinHandle<()> {
     std::thread::spawn(move || loop {
         // A. collect
         let batches = {
@@ -366,7 +350,7 @@ fn spawn_committer(shared: Arc<Shared>, vlogs: Vec<Arc<VlogSegment>>) -> JoinHan
         // range here completed its pwrite before it was enqueued, and the
         // barrier above precedes this publish, so a published seq never names
         // bytes that are not on the device.
-        debug_assert!(vlogs.iter().all(|v| v.durable_bytes() <= v.reserved_bytes()));
+        debug_assert!(vlog.durable_bytes() <= vlog.reserved_bytes());
         {
             let mut v = shared.visible.lock().unwrap();
             for (start, end) in &batches {

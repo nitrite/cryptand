@@ -100,7 +100,7 @@ class ContainerConformanceTest {
         assertEquals(p.filterBitsUpper(), sb.filterBitsUpper);
         assertEquals(p.filterBitsLast(), sb.filterBitsLast);
         assertEquals(p.vlogSpaceTargetPct(), sb.vlogSpaceTargetPct);
-        assertEquals(p.localityDebtPct(), sb.localityDebtPct);
+        assertEquals(p.maintPace(), sb.maintPace);
         assertEquals(p.readaheadWindow(), sb.readaheadWindow);
         assertEquals(p.segmentTargetBytes(), sb.segmentTargetBytes);
         assertEquals(p.vlogSegmentBytes(), sb.vlogSegmentBytes);

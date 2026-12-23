@@ -10,6 +10,9 @@
 ///   >  0.3 — with clustered promotion, the locality-debt bound and readahead
 ///   >  in force; and >= 6x with all three disabled."
 ///
+/// CFF 2.0 removed promotion and the debt bound; what is left to switch off
+/// is readahead.
+///
 /// It is also `spec/11-conformance.md` §6's mandatory aged-scan test:
 /// "load a dataset, scan it, apply 10x its size in random updates, then scan
 /// again."
@@ -43,7 +46,7 @@ class Lcg {
   int below(int n) => (next() >>> 1) % n;
 }
 
-Future<({ScanResult fresh, ScanResult aged, int vlogSegments, double debt})> run(
+Future<({ScanResult fresh, ScanResult aged, int vlogSegments})> run(
     LocalityPolicy policy) async {
   final dict = benchDict();
   final e = Engine(
@@ -81,8 +84,7 @@ Future<({ScanResult fresh, ScanResult aged, int vlogSegments, double debt})> run
   return (
     fresh: fresh,
     aged: aged,
-    vlogSegments: e.vlog.segments.length,
-    debt: e.vlog.localityDebt
+    vlogSegments: e.vlog.segments.length
   );
 }
 
@@ -120,31 +122,16 @@ void main(List<String> args) async {
       w));
   print(row(['---', '---', '---', '---', '---', '---'], w));
 
-  await report('all three on', const LocalityPolicy());
+  await report('readahead on', const LocalityPolicy());
   if (onlyOn) return;
   await report('no readahead', const LocalityPolicy(readahead: false));
-  await report('no promotion',
-      const LocalityPolicy(clusteredPromotion: false));
-  await report('none (P8 floor case)', LocalityPolicy.none);
 
   print('');
   final on = await run(const LocalityPolicy());
-  final noProm = await run(const LocalityPolicy(clusteredPromotion: false));
   final off = await run(LocalityPolicy.none);
   final onRatio = ratio(on.aged.totalPageReads, on.fresh.totalPageReads);
-  final promRatio = ratio(noProm.aged.totalPageReads, noProm.fresh.totalPageReads);
   print('P8 predicts: aged/fresh <= 1.5x and v/row < 0.3 with the mechanisms on.');
   print('');
-  print('Each bound gets the control of the mechanism it depends on. aged/fresh');
-  print('is about PROMOTION, so its control turns promotion off and leaves');
-  print('readahead on. v/row is about READAHEAD, whose second half is section');
-  print("8.1's coalescing; turning everything off degrades the fresh scan by the");
-  print('same factor as the aged one, so the ratio reads ~1.00x there and says');
-  print('nothing. Measuring both against `none` hid that behind one number.');
-  print('');
-  print('  with:            ${fmt(onRatio)}x, v/row ${fmt(on.aged.valueReadsPerScannedRow, 3)}, '
-      'locality debt ${fmt(on.debt * 100, 1)}%');
-  print('  no promotion:    ${fmt(promRatio)}x  <- the ratio control');
+  print('  with:            ${fmt(onRatio)}x, v/row ${fmt(on.aged.valueReadsPerScannedRow, 3)}');
   print('  no readahead:    v/row ${fmt(off.aged.valueReadsPerScannedRow, 3)}  <- the v/row control');
-  print('  ratio between them: ${fmt(promRatio / onRatio)}x');
 }

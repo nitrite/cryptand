@@ -1,12 +1,7 @@
 /// The value log, `spec/04-segments.md` section 6.
 ///
-/// Two tiers, and the whole point of the second one:
-///
-///   > "Promotion happens during last-level compaction, which already walks
-///   >  keys in sorted order. Appending each surviving value to the cold log as
-///   >  it passes therefore produces a key-clustered cold log *by
-///   >  construction* -- the ordering is free, because the sort had to happen
-///   >  anyway."
+/// One log, two append streams: WRITE for the write path, SURVIVOR for what
+/// garbage collection (§6.8) moves.
 ///
 /// Records are laid out over real pages and read through a bounded page cache,
 /// because that is the only way `value_reads_per_scanned_row` -- the metric
@@ -15,11 +10,9 @@
 /// vacuously true.
 library;
 
-import 'dart:math' show max;
 import 'dart:typed_data';
 
 import 'bytes.dart';
-import 'cke.dart';
 import 'container.dart';
 import 'cow.dart';
 import 'crc32c.dart';
@@ -44,27 +37,14 @@ final class VlogCrypto {
   int allocate() => _allocate();
 }
 
-/// Value-log append streams, section 6.1 (CFF 2.0): head byte 36.
-/// `hot`/`cold` are the 1.x names, kept until N4 deletes the tiers.
-class VlogTier {
+/// Value-log append streams, section 6.1: head byte 36.
+class VlogStream {
   static const int write = 0;
   static const int survivor = 1;
-  static const int hot = write;
-  static const int cold = survivor;
 }
 
 /// Section 6.2 `rflags` bit 0.
 const int rflagCompressed = 1;
-
-/// Heat classes, section 6.6. The format records the class; the classifier is
-/// the implementation's.
-class HeatClass {
-  /// First write of this key that this writer has seen. Correct, and merely
-  /// slower, for a writer with no heat information.
-  static const int first = 0;
-  static const int warm = 1;
-  static const int hot = 2;
-}
 
 /// One decoded value-log record (section 6.2); [value] is decompressed.
 typedef VlogRecord = ({int treeId, int seq, Uint8List key, Uint8List value});
@@ -105,8 +85,7 @@ final class VlogSegment {
   /// the head page, so every append is one positioned write into the file.
   VlogSegment({
     required this.id,
-    required this.tier,
-    required this.heatClass,
+    required this.stream,
     required this.pageSize,
     required this.capacity,
     this.createdSeq = 0,
@@ -152,7 +131,7 @@ final class VlogSegment {
     final createdSeq = r.u64();
     final capacity = r.u64();
     final off = r.u32();
-    final tier = r.u8(); // stream
+    final stream = r.u8();
     r.u8(); // reserved (1.x heat_class)
     final codec = r.u8();
     final encrypted = r.u8() == 1; // byte 39
@@ -163,8 +142,7 @@ final class VlogSegment {
     }
     final s = VlogSegment._raw(
         id: id,
-        tier: tier,
-        heatClass: 0,
+        stream: stream,
         pageSize: store.pageSize,
         capacity: capacity,
         createdSeq: createdSeq,
@@ -198,8 +176,7 @@ final class VlogSegment {
 
   VlogSegment._raw({
     required this.id,
-    required this.tier,
-    required this.heatClass,
+    required this.stream,
     required this.pageSize,
     required this.capacity,
     required this.createdSeq,
@@ -211,8 +188,7 @@ final class VlogSegment {
   static const int dataOffset = 104;
 
   final int id;
-  final int tier;
-  final int heatClass;
+  final int stream;
   final int pageSize;
   final int capacity;
   final int createdSeq;
@@ -239,9 +215,6 @@ final class VlogSegment {
   int bytes = 0;
   int records = 0;
   bool sealed = false;
-  bool clustered = false;
-  Uint8List? minKey;
-  Uint8List? maxKey;
   int liveBytes = 0;
   int liveRecords = 0;
 
@@ -252,9 +225,6 @@ final class VlogSegment {
 
   /// First page of the extent in [store]; set at construction.
   int startPage = 0;
-
-  Uint8List? _lastKey;
-  bool _orderHolds = true;
 
   /// Head byte 39 (F-076): fixed at creation; every mode switch seals the
   /// open segments first, so a segment never mixes framings.
@@ -275,7 +245,7 @@ final class VlogSegment {
       ..u64(createdSeq)
       ..u64(capacity)
       ..u32(dataOffset)
-      ..u8(tier) // stream
+      ..u8(stream)
       ..u8(0) // reserved
       ..u8(encrypted ? 0 : codec)
       ..u8(encrypted ? 1 : 0)
@@ -410,7 +380,7 @@ final class VlogSegment {
       ..setRange(head.length, head.length + body.length, body.view);
     ByteData.view(rec.buffer).setUint32(total - 4, crc, Endian.little);
     final k = writeKind;
-    writeKind = tier == VlogTier.survivor ? 'vlog-gc' : 'vlog-write';
+    writeKind = stream == VlogStream.survivor ? 'vlog-gc' : 'vlog-write';
     store.writeAt(_base + offset, rec);
     writeKind = k;
 
@@ -420,20 +390,11 @@ final class VlogSegment {
     liveRaw += raw;
     liveRecords++;
 
-    // Section 6.2: KEY_CLUSTERED asserts non-decreasing (tree_id, CKE(key)).
-    if (_lastKey != null && compareKeys(_lastKey!, ckeKey) > 0) {
-      _orderHolds = false;
-    }
-    _lastKey = Uint8List.fromList(ckeKey);
-    minKey ??= Uint8List.fromList(ckeKey);
-    maxKey = Uint8List.fromList(ckeKey);
-
     return VlogPointer(id, offset, total);
   }
 
-  /// Seals the segment. Sets `clustered` **only when the ordering actually
-  /// holds** (section 6.3).
-  void seal({required bool claimClustered, required int seq}) {
+  /// Seals the segment.
+  void seal({required int seq}) {
     sealed = true;
     sealedSeq = seq; // 04 §6.7: next_seq when sealed
     // 04 §6.2 (CFF 2.0): the whole pages past data_offset + bytes are freed
@@ -444,7 +405,6 @@ final class VlogSegment {
       if (startPage >= 2) store.freeTrimmed(startPage + keep, have - keep, startPage);
       _pages = keep;
     }
-    clustered = claimClustered && _orderHolds;
   }
 
   /// Reads a record body. [pageOf] is called for every page the read touches,
@@ -606,7 +566,7 @@ final class VlogSegment {
     return (rflags: rflags, stored: stored, rawLen: raw);
   }
 
-  /// Iterates every record in order, for garbage collection, promotion and
+  /// Iterates every record in order, for garbage collection and
   /// verification. F-237: reads the extent in [scanChunk] pieces, not two
   /// reads per record.
   Iterable<(VlogPointer, int, Uint8List, Uint8List)> scan(
@@ -712,9 +672,7 @@ final class ValueLog {
     if (next > _nextId) _nextId = next;
   }
 
-  /// One open segment per (tier, heat class). Section 6.2: "the number of open
-  /// value-log segments is bounded by the number of **heat classes**, *not* by
-  /// the number of writer threads".
+  /// The open segment of each stream (section 6.1).
   final Map<int, VlogSegment> _open = {};
 
   // --- instrumentation -----------------------------------------------------
@@ -723,14 +681,10 @@ final class ValueLog {
 
   /// Every byte ever appended, including bytes since reclaimed. This is the
   /// value-side write amplification of `design/performance-model.md` §3.1,
-  /// and the price a cold-tier collection charges.
+  /// and the price a collection charges.
   int totalBytesAppended = 0;
   int totalRecordsAppended = 0;
 
-  /// Bytes appended by a promotion or a collection, rather than by the write
-  /// path. §6.3 says a value is written "at most twice"; this counts the
-  /// times that is not true.
-  int promotedBytes = 0;
   final _Lru _cache = _Lru();
 
   void resetCounters() {
@@ -741,31 +695,26 @@ final class ValueLog {
   void clearCache() => _cache.clear();
 
 
-  /// F-094: bytes the next fresh cold segment is sized for; 0 is a full one.
-  int nextColdBytes = 0;
-
-  VlogSegment _segmentFor(int tier, int heat, int need) {
+  VlogSegment _segmentFor(int stream, int need) {
     // 04 §6.2 (CFF 2.0): one open segment per stream; a full one is sealed and
     // a new one opened at vlog_segment_bytes in whole pages, or the record's
     // own size if larger. ponytail: extent = ceil(vlog_segment_bytes /
     // page_size) pages (Rust provisional F, shared notes).
-    final k = tier;
-    var seg = _open[k];
+    var seg = _open[stream];
     // A segment never mixes framings (04 §6.2): a mode switch while it is
     // open seals it, whoever appends next.
     final enc = crypto != null && !writePlain;
     if (seg != null && seg.remaining >= need && seg.encrypted == enc) {
       return seg;
     }
-    if (seg != null) seg.seal(claimClustered: false, seq: nextSeq());
+    if (seg != null) seg.seal(seq: nextSeq());
     var pages = (segmentBytes + pageSize - 1) ~/ pageSize;
     if (pages * pageSize - VlogSegment.dataOffset < need) {
       pages = (need + VlogSegment.dataOffset + pageSize - 1) ~/ pageSize;
     }
     seg = VlogSegment(
       id: _nextId++,
-      tier: tier,
-      heatClass: 0,
+      stream: stream,
       pageSize: pageSize,
       capacity: pages * pageSize - VlogSegment.dataOffset,
       createdSeq: nextSeq(),
@@ -774,7 +723,7 @@ final class ValueLog {
       store: store,
     );
     segments[seg.id] = seg;
-    _open[k] = seg;
+    _open[stream] = seg;
     return seg;
   }
 
@@ -797,7 +746,7 @@ final class ValueLog {
       rflags = 0;
     }
     final need = VlogSegment.framedLen(ckeKey.length, stored.length, enc);
-    final seg = _segmentFor(VlogTier.survivor, 0, need);
+    final seg = _segmentFor(VlogStream.survivor, need);
     final ptr = seg.append(treeId, ckeKey, stored,
         seq: seq, crypto: enc ? crypto : null, rflags: enc ? 0 : rflags,
         rawLen: rawLen);
@@ -806,7 +755,6 @@ final class ValueLog {
     }
     totalBytesAppended += ptr.len;
     totalRecordsAppended++;
-    promotedBytes += ptr.len;
     return ptr;
   }
 
@@ -816,8 +764,6 @@ final class ValueLog {
     required Uint8List ckeKey,
     required Uint8List value,
     required int seq,
-    int tier = VlogTier.hot,
-    int heat = HeatClass.first,
   }) {
     // An encrypted record carries a clear counter and a Poly1305 tag on top
             // of the framing (section 5.3).
@@ -827,7 +773,7 @@ final class ValueLog {
     var rflags = 0;
     if (!enc && valueCodec == Codec.lz4) (stored, rflags) = VlogSegment.storedForm(value);
     final need = VlogSegment.framedLen(ckeKey.length, stored.length, enc);
-    final seg = _segmentFor(tier, heat, need);
+    final seg = _segmentFor(VlogStream.write, need);
     final ptr = enc || seg.codec == valueCodec
         ? seg.append(treeId, ckeKey, enc ? value : stored,
             seq: seq,
@@ -840,7 +786,6 @@ final class ValueLog {
     }
     totalBytesAppended += ptr.len;
     totalRecordsAppended++;
-    if (tier == VlogTier.cold) promotedBytes += ptr.len;
     return ptr;
   }
 
@@ -851,30 +796,13 @@ final class ValueLog {
   /// It deliberately does **not** seal: see [sealOpen].
   void flushTails() {}
 
-  /// Seals the open **cold** run only.
-  ///
-  /// Section 6.3 clusters a *generation*: a last-level compaction promotes one
-  /// generation into one key-ordered run, so the run has to close when that
-  /// compaction ends or the next generation appends into it and the run loses
-  /// its ordering. The hot run is untouched — sealing it here retires the
-  /// write path's tail on every compaction and manufactures the surplus runs
-  /// section 6.9 bounds.
-  void sealCold() {
-    for (final k in _open.keys.toList()) {
-      final seg = _open[k]!;
-      if (seg.tier != VlogTier.cold) continue;
-      seg.seal(claimClustered: true, seq: nextSeq());
-      _open.remove(k);
-    }
-  }
-
   /// Seals every open segment. `spec/14-security.md` section 4.3 makes this
   /// mandatory on open; here it is what a close does. **Not** the commit path:
   /// sealing per commit yields one value-log run per commit, which is the
   /// surplus `spec/04-segments.md` section 6.9 bounds.
   void sealOpen() {
     for (final e in _open.entries) {
-      e.value.seal(claimClustered: e.value.tier == VlogTier.cold, seq: nextSeq());
+      e.value.seal(seq: nextSeq());
     }
     _open.clear();
   }
@@ -885,7 +813,7 @@ final class ValueLog {
   /// because the two are worth different things, and only by separating them
   /// can P8's control actually fail.
   ///
-  /// It could not before. Over a clustered cold run the entries already arrive
+  /// It could not before. Over a SURVIVOR segment the entries already arrive
   /// in value order, so sorting a window is a no-op and disabling it changed
   /// nothing: `no readahead` measured exactly the same 0.100 v/row as
   /// `all three on`. A control that cannot fail measures nothing.
@@ -906,87 +834,7 @@ final class ValueLog {
     return value;
   }
 
-  /// Section 6.9's `locality_debt` **as it was originally defined**: live bytes
-  /// in segments without the clustered flag, over total live value bytes.
-  ///
-  /// The reference implementation found this measures the wrong thing. After
-  /// ageing, a database can hold nineteen cold segments each of which is
-  /// perfectly sorted internally — so this reads **0 %** — while a key-ordered
-  /// scan interleaves all nineteen and costs 2.1x a fresh scan. Individually
-  /// sorted runs are not the same property as *one* sorted run.
-  /// [scanFragmentation] is what actually predicts scan decay, and
-  /// `spec/04-segments.md` §6.9 now defines the bound in terms of it.
-  double get clusteredFlagDebt {
-    var live = 0, unclustered = 0;
-    for (final s in segments.values) {
-      live += s.liveBytes;
-      if (!s.clustered) unclustered += s.liveBytes;
-    }
-    return live == 0 ? 0 : unclustered / live;
-  }
-
-  /// `locality_debt` as `spec/04-segments.md` §6.9 now defines it: **the
-  /// fraction of live value bytes sitting in surplus runs**.
-  ///
-  /// A key-ordered scan over separated values costs one sequential pass per
-  /// run it has to interleave. The minimum number of runs is set by how much
-  /// live data there is and how large a segment may be; anything beyond that
-  /// minimum is surplus, and the bytes in it are what a scan pays extra for.
-  ///
-  /// So: sort the live segments by live bytes, descending; the first
-  /// `ceil(liveBytes / segmentBytes)` of them are the runs the data genuinely
-  /// needs; every byte in the rest is debt.
-  ///
-  /// This replaces the original definition, which counted only segments
-  /// *lacking the clustered flag* and therefore read 0 % on a database whose
-  /// scans had already degraded 2.1x — see [clusteredFlagDebt].
-  double get localityDebt {
-    final total =
-        segments.values.fold<int>(0, (a, s) => a + (s.liveRecords > 0 ? s.liveBytes : 0));
-    if (total == 0) return 0;
-    // **Cold-tier runs only.** A hot run is the write path's tail: it holds
-    // everything written since the last last-level compaction, it is
-    // unclustered by construction (section 6.3 clusters a generation when it
-    // is *promoted*), and neither remedy section 6.9 names can act on it.
-    // Counting it made a healthy database with one clustered cold run and a
-    // live tail read 40 %, which collecting could not move — a bound whose
-    // remedies cannot reach the bytes it counts is not a bound.
-    final live = segments.values
-        .where((s) => s.liveRecords > 0 && s.tier == VlogTier.cold)
-        .toList()
-      ..sort((a, b) => b.liveBytes.compareTo(a.liveBytes));
-    if (live.isEmpty) return 0;
-    final cold = live.fold<int>(0, (a, s) => a + s.liveBytes);
-    // F-209: a run holds whole records, so count runs at what they can pack.
-    var recordMax = 1;
-    for (final s in live) {
-      final r = s.records < 1 ? 1 : s.records;
-      recordMax = max(recordMax, (s.bytes + r - 1) ~/ r);
-    }
-    final runCapacity = max(recordMax, segmentBytes ~/ recordMax * recordMax);
-    final ideal =
-        ((cold + runCapacity - 1) ~/ runCapacity).clamp(1, live.length);
-    var surplus = 0;
-    for (var i = ideal; i < live.length; i++) {
-      surplus += live[i].liveBytes;
-    }
-    // Bytes in a cold run that is not key-clustered are surplus whatever the
-    // count, since a scan cannot read them sequentially at all.
-    for (var i = 0; i < ideal; i++) {
-      if (!live[i].clustered) surplus += live[i].liveBytes;
-    }
-    final debt = surplus / total;
-    return debt > 1 ? 1 : debt;
-  }
-
-  /// The minimum number of runs this much live data needs.
-  int get idealSegments {
-    final total = liveBytes;
-    if (total == 0) return 0;
-    return (total + segmentBytes - 1) ~/ segmentBytes;
-  }
-
-  /// Live cold segments, the number a key-ordered scan interleaves.
+  /// Live segments, the number a key-ordered scan interleaves.
   int get liveSegments =>
       segments.values.where((s) => s.liveRecords > 0).length;
 
@@ -1022,43 +870,10 @@ final class ValueLog {
     if (s.liveRecords < 0) s.liveRecords = 0;
   }
 
-  /// [markDead] for [records] records of [bytes] in all, in segment [id].
-  void markDeadBytes(int id, int bytes, int records) {
-    final s = segments[id];
-    if (s == null) return;
-    s.liveBytes = s.liveBytes - bytes < 0 ? 0 : s.liveBytes - bytes;
-    s.liveRecords = s.liveRecords - records < 0 ? 0 : s.liveRecords - records;
-  }
-
   /// Returns a dropped segment's file extent to the page space. Set by the
   /// engine, which owns the store; a log with no file under it has no extents.
   void Function(int startPage, int pages)? freeExtent;
 
-  /// Drops segments with no live bytes. The cheap half of section 6.8.
-  ///
-  /// F-055: a counter at zero is not proof. Counters a file brings from
-  /// another writer may already exclude superseded records that this engine
-  /// then decrements again when compaction drops them, so a segment some cell
-  /// still points into reads as empty. [referenced] (the segment ids any cell
-  /// names) is asked only when a segment looks empty.
-  int reclaimEmpty({Set<int> Function()? referenced}) {
-    var dead = segments.values
-        .where((s) => s.sealed && s.liveRecords <= 0)
-        .map((s) => s.id)
-        .toList();
-    if (dead.isNotEmpty && referenced != null) {
-      final keep = referenced();
-      dead = dead.where((id) => !keep.contains(id)).toList();
-    }
-    for (final id in dead) {
-      final s = segments.remove(id)!;
-      // A segment a file placed keeps its extent there, and nothing else
-      // frees it: without this the file leaked the whole preallocated extent
-      // of every segment collected after a reopen.
-      freeExtent?.call(s.startPage, s.pageCount);
-    }
-    return dead.length;
-  }
 }
 
 /// A tiny LRU used only to make page-read counting realistic.
@@ -1079,29 +894,4 @@ class _Lru {
   }
 
   void clear() => _m.clear();
-}
-
-/// F-236: what a compaction observed dead, summed per segment, so memory is
-/// O(segments touched) rather than O(records dropped).
-class DeadTally {
-  final Map<int, List<int>> _bySegment = {};
-
-  /// Value bytes promoted since the last [takeMoved] (F-235: step cost).
-  int moved = 0;
-
-  void add(VlogPointer p) {
-    final t = _bySegment.putIfAbsent(p.segmentId, () => [0, 0]);
-    t[0] += p.len;
-    t[1]++;
-  }
-
-  int takeMoved() {
-    final m = moved;
-    moved = 0;
-    return m;
-  }
-
-  void applyTo(ValueLog vlog) {
-    _bySegment.forEach((id, t) => vlog.markDeadBytes(id, t[0], t[1]));
-  }
 }

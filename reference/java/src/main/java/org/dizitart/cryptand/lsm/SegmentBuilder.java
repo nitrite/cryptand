@@ -26,18 +26,12 @@ import java.util.TreeMap;
  * <p>§5.2 makes interruptibility a MUST rather than a nicety: wherever the
  * database shares its execution context with a UI, a compaction that runs to
  * completion before yielding drops frames, and a dropped frame is visible in a
- * way a throughput difference is not. {@link #onStep} is called between two
- * output leaf pages — the only step boundary the format defines — once
+ * way a throughput difference is not. The caller stops between two entries once
  * {@code compaction_step_bytes} have accumulated. Because the output is built
  * bottom-up from a sorted stream, the partially built segment is just a prefix:
  * abandoning it costs the work done and nothing else, and no reader can see it.
  */
 public final class SegmentBuilder {
-
-    /** Called between output leaf pages, at most {@code stepBytes} apart. */
-    public interface Step {
-        void yieldNow();
-    }
 
     private final Pager pager;
     private final SegmentMeta meta = new SegmentMeta();
@@ -93,10 +87,6 @@ public final class SegmentBuilder {
     private long vlogBytes;
     private int flags;
 
-    private Step onStep;
-    private long stepBytes = Long.MAX_VALUE;
-    private long sinceStep;
-
     public SegmentBuilder(Pager pager, long segmentId, int level, int group, int filterBitsPerKey) {
         this.pager = pager;
         this.payloadSize = pager.payloadSize();
@@ -104,13 +94,6 @@ public final class SegmentBuilder {
         meta.level = level;
         meta.group = group;
         meta.filterBitsPerKey = filterBitsPerKey;
-    }
-
-    /** Sets the §5.2 step bound. Without one the builder runs to completion. */
-    public SegmentBuilder yieldEvery(long bytes, Step step) {
-        this.stepBytes = bytes;
-        this.onStep = step;
-        return this;
     }
 
     public long entryCount() {
@@ -269,11 +252,6 @@ public final class SegmentBuilder {
         batchPrefix = 0;
         batchBytes = 0;
 
-        sinceStep += pager.pageSize();
-        if (onStep != null && sinceStep >= stepBytes) {
-            sinceStep = 0;
-            onStep.yieldNow();
-        }
     }
 
     /**

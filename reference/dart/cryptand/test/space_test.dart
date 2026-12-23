@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
+import 'package:cryptand/src/engine.dart' show EngineConvert;
 import 'package:test/test.dart';
 
 void main() {
@@ -364,6 +365,34 @@ void main() {
     await back.close();
   });
 
+  test('F-282: a due level whose target is claimed ends the pick', () async {
+    // 04 §5.4, as Rust and Java. Levels 0, 2 and 3 are due: 3 -> 4 is picked
+    // first, then 2 -> 3 is best but 3 is claimed, so 0 -> 1 is not taken.
+    final e = Engine(
+        levels: const LevelPolicy(levelCount: 5, overlapBound: 2, l0Trigger: 2))
+      ..compactionJobs = 2
+      ..compactionStepBytes = 1
+      ..maintPace = 0;
+    Future<void> run(int level) async {
+      for (var i = 0; i < 50; i++) {
+        await e.put(17, CNitriteId(i), Uint8List(50));
+      }
+      await e.flush();
+      if (level > 0) e.mergeSync(e.refsAt(0), level);
+    }
+
+    for (final level in [3, 3, 2, 2, 0, 0]) {
+      await run(level);
+    }
+    expect([for (var l = 0; l < 5; l++) e.groupsAt(l).length], [1, 0, 2, 2, 0]);
+    expect(e.refsAt(0).length, 2);
+    await e.commit(durability: Durability.os); // drops the setup's credit
+    e.maintPace = 1;
+    await e.put(17, const CNitriteId(1), Uint8List(50));
+    await e.commit(durability: Durability.os); // no flush: level 0 stays at 2
+    expect(e.runningJobs, 1);
+  });
+
   test('F-182: a commit inside a compaction job leaks no pages', () async {
     // 01 §6 (CFF 2.0): a placed but unpublished output is listed free in
     // tree 1 from the next commit, so no persisted superblock leaks it.
@@ -420,252 +449,6 @@ void main() {
         if (x.startPage == p) x.commitId
     ];
     expect(tags, [published]);
-  });
-
-  test(
-      skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4',
-      'F-236: one debt pass merges a bounded set of cold runs', () async {
-    // Before the fix a debt pass reclustered the whole last level, rewriting
-    // every cold value: here 32 generations of 1 MiB in one pass.
-    final e = Engine(valueCodec: 0)..autoCollect = false;
-    const gens = 32;
-    for (var g = 0; g < gens; g++) {
-      for (var i = 0; i < 256; i++) {
-        await e.put(16, CNitriteId(i * gens + g),
-            Uint8List(4096)..fillRange(0, 4096, g));
-      }
-      await e.compact();
-    }
-    final seg = e.vlog.segmentBytes;
-    final before = e.vlog.segments.keys.toSet();
-    final debt0 = e.vlog.localityDebt;
-    e.collectWhileOverDebt(maxPasses: 1);
-    final moved = e.vlog.segments.values
-        .where((s) => !before.contains(s.id))
-        .fold<int>(0, (a, s) => a + s.bytes);
-    expect(debt0 * 100, greaterThan(e.localityDebtPct), reason: 'no debt');
-    expect(moved, greaterThan(0), reason: 'nothing collected');
-    expect(moved, lessThanOrEqualTo(2 * seg), reason: 'one pass moved $moved');
-    for (var p = 0;
-        p < 64 && e.vlog.localityDebt * 100 > e.localityDebtPct;
-        p++) {
-      e.collectWhileOverDebt(maxPasses: 1);
-    }
-    expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct));
-    for (var k = 0; k < gens * 256; k++) {
-      expect(e.get(16, CNitriteId(k)),
-          Uint8List(4096)..fillRange(0, 4096, k % gens),
-          reason: 'key $k');
-    }
-  });
-
-  test('F-237: promotion reads the hot log sequentially', () async {
-    // Before the fix the last-level merge promoted each hot value with its
-    // own read, in key order (F-235: a ~17 min commit at P2). Keys go in
-    // scrambled so the hot log is not already key-ordered.
-    final e = Engine(valueCodec: 0)..autoCollect = false;
-    const n = 4000;
-    Uint8List v(int k) => Uint8List(4096)..fillRange(0, 4096, k % 251);
-    for (var i = 0; i < n; i++) {
-      final k = (i * 7919) % n;
-      await e.put(16, CNitriteId(k), v(k));
-    }
-    final before = e.store.readCalls;
-    await e.compact();
-    final reads = e.store.readCalls - before;
-    expect(reads, lessThan(n ~/ 4), reason: '$reads reads to promote $n');
-    expect(
-        e.vlog.segments.values
-            .where((s) => s.tier == VlogTier.hot)
-            .fold<int>(0, (a, s) => a + s.liveBytes),
-        0,
-        reason: 'hot values left after compact()');
-    for (var k = 0; k < n; k++) {
-      expect(e.get(16, CNitriteId(k)), v(k), reason: 'key $k');
-    }
-  },
-      skip:
-          '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
-
-  test(
-      skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4',
-      'F-239: one promotion step moves at most a step budget', () async {
-    // Before the fix one step moved a whole hot segment (64 MiB on desktop,
-    // 1 MiB here): 16 step budgets in a single foreground flush.
-    // Two levels: every L0 compaction is a last-level one.
-    final e = Engine(
-        valueCodec: 0,
-        memtableEntries: 500,
-        vlogSegmentBytes: 1 << 20,
-        levels: const LevelPolicy(levelCount: 2))
-      ..autoCollect = false
-      ..compactionStepBytes = 64 << 10;
-    int cold() => e.vlog.segments.values
-        .where((s) => s.tier == VlogTier.cold)
-        .fold<int>(0, (a, s) => a + s.bytes);
-    const n = 1000;
-    var worst = 0, total = 0;
-    Future<void> measure(Future<Object?> Function() f) async {
-      final c = cold();
-      await f();
-      final d = cold() - c;
-      if (d > worst) worst = d;
-      if (d > 0) total += d;
-    }
-
-    for (var round = 0; round < 8; round++) {
-      for (var i = 0; i < n; i++) {
-        final k = (i * 7919) % n;
-        await measure(() => e.put(
-            16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round)));
-      }
-      await measure(e.commit);
-    }
-    final step = e.stepBytes;
-    expect(total, greaterThan(2 * step), reason: 'nothing promoted');
-    expect(worst, lessThanOrEqualTo(step + 8192),
-        reason: 'one step promoted $worst B, budget $step');
-    for (var k = 0; k < n; k++) {
-      expect(e.get(16, CNitriteId(k)), Uint8List(4096)..fillRange(0, 4096, 7),
-          reason: 'key $k');
-    }
-    expect(e.verifyStructure().isSound, isTrue);
-  });
-
-  test('F-241: one space-target step reads at most a step budget', () async {
-    // Before the fix a paced compaction ran the whole space pass on the
-    // writer's thread: every near-dead victim read in full (580 s at P2).
-    // Promotion on: it and the space pass take turns (one move job at a time).
-    final e = Engine(
-        valueCodec: 0,
-        memtableEntries: 500,
-        vlogSegmentBytes: 1 << 20,
-        levels: const LevelPolicy(levelCount: 2))
-      ..compactionStepBytes = 64 << 10;
-    const n = 1000;
-    var worst = 0, total = 0;
-    Future<void> measure(Future<Object?> Function() f) async {
-      final r = e.store.readCalls;
-      await f();
-      final d = e.store.readCalls - r;
-      if (d > worst) worst = d;
-      total += d;
-    }
-
-    // Each round rewrites two keys in three, so old segments end part live:
-    // victims that must be read, not just retired.
-    final last = List.filled(n, 0);
-    for (var round = 0; round < 8; round++) {
-      for (var i = 0; i < n; i++) {
-        final k = (i * 7919) % n;
-        if (k % 3 == round % 3 && round > 0) continue;
-        last[k] = round;
-        await measure(() => e.put(
-            16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round)));
-      }
-      await measure(e.commit);
-    }
-    // A 64 KiB step reads at most one 256 KiB scan chunk, plus a record cut
-    // by the chunk end; a promotion ending in a call lets the space pass
-    // start in the same call.
-    expect(total, greaterThan(8), reason: 'nothing collected');
-    expect(worst, lessThanOrEqualTo(4),
-        reason: 'one step issued $worst value-log reads');
-    expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct * 2),
-        reason: 'interleaved moves fragmented the cold tier');
-    await e.compact();
-    expect(e.vlog.allocatedBytes * 100,
-        lessThanOrEqualTo(e.vlog.liveBytes * e.spaceBudgetPct * 2),
-        reason: 'space not reclaimed');
-    for (var k = 0; k < n; k++) {
-      expect(e.get(16, CNitriteId(k)),
-          Uint8List(4096)..fillRange(0, 4096, last[k]),
-          reason: 'key $k');
-    }
-    expect(e.verifyStructure().isSound, isTrue);
-  },
-      skip:
-          '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
-
-  test('F-243: one debt step reads at most a step budget', () async {
-    // Before the fix a paced compaction ran up to four whole debt passes
-    // (each up to one vlog_segment_bytes of cold runs) on the writer's
-    // thread: a 17 s commit at P2. Space target off, so only debt moves; a
-    // 5 % bound, since this workload holds it near 9 %.
-    final e = Engine(
-        valueCodec: 0,
-        memtableEntries: 500,
-        vlogSegmentBytes: 1 << 20,
-        spaceBudgetPct: 1 << 20,
-        localityDebtPct: 5,
-        levels: const LevelPolicy(levelCount: 2))
-      ..compactionStepBytes = 64 << 10;
-    const n = 1000;
-    var worst = 0;
-    Future<void> measure(Future<Object?> Function() f) async {
-      final r = e.store.readCalls;
-      await f();
-      final d = e.store.readCalls - r;
-      if (d > worst) worst = d;
-    }
-
-    final last = List.filled(n, 0);
-    for (var round = 0; round < 8; round++) {
-      for (var i = 0; i < n; i++) {
-        final k = (i * 7919) % n;
-        if (k % 3 == round % 3 && round > 0) continue;
-        last[k] = round;
-        await measure(() => e.put(
-            16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round)));
-      }
-      await measure(e.commit);
-    }
-    expect(e.coldCollections, greaterThan(0), reason: 'no debt pass ran');
-    expect(worst, lessThanOrEqualTo(4),
-        reason: 'one step issued $worst value-log reads');
-    await e.compact();
-    expect(e.vlog.localityDebt * 100, lessThanOrEqualTo(e.localityDebtPct),
-        reason: 'debt bound not restored by compact');
-    for (var k = 0; k < n; k++) {
-      expect(e.get(16, CNitriteId(k)),
-          Uint8List(4096)..fillRange(0, 4096, last[k]),
-          reason: 'key $k');
-    }
-    expect(e.verifyStructure().isSound, isTrue);
-  },
-      skip:
-          '1.x promotion/locality debt: removed in CFF 2.0 (04 §6.3, §6.9), deleted in N4');
-
-  test(
-      skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4',
-      'F-242: reclaim walks each key segment once', () async {
-    // Before the fix every reclaim with an empty value-log segment walked the
-    // whole key index, and promotion (F-237) empties one per hot segment: a
-    // bulk load got slower as it grew.
-    final e = Engine(
-        valueCodec: 0,
-        memtableEntries: 500,
-        vlogSegmentBytes: 1 << 20,
-        levels: const LevelPolicy(levelCount: 2))
-      ..compactionStepBytes = 64 << 10;
-    const n = 4000;
-    for (var round = 0; round < 3; round++) {
-      for (var i = 0; i < n; i++) {
-        final k = (i * 7919) % n;
-        await e.put(
-            16, CNitriteId(k), Uint8List(4096)..fillRange(0, 4096, round));
-      }
-      await e.commit();
-    }
-    // Every key segment ever made, at most once each.
-    expect(e.vlogRefWalks, greaterThan(0), reason: 'no reclaim ran');
-    expect(e.vlogRefWalks, lessThanOrEqualTo(e.nextSegmentId),
-        reason: '${e.vlogRefWalks} walks for ${e.nextSegmentId - 1} segments');
-    for (var k = 0; k < n; k++) {
-      expect(e.get(16, CNitriteId(k)), Uint8List(4096)..fillRange(0, 4096, 2),
-          reason: 'key $k');
-    }
-    expect(e.verifyStructure().isSound, isTrue);
   });
 
   test(

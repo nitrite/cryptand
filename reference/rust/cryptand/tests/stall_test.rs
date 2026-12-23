@@ -32,16 +32,15 @@ const T: u32 = 16;
 #[test]
 fn no_foreground_operation_exceeds_the_mobile_stall_budget() {
     let (_t, mut e) = engine("stall", Profile::Mobile);
-    e.memtable_entry_limit = 200;
     let budget = e.profile.max_foreground_stall_ms as u128;
     assert_eq!(budget, 8, "mobile's budget is half a 60 Hz frame");
     // Warm the segment-builder path: a cold first flush is compile and cache
     // cost, not the property under test.
     for i in 0..600i64 {
         e.put(T, &Value::NitriteId(1_000_000 + i), b"warm").unwrap();
-        if e.memtable_pressure().0 >= 200 {
+        if e.memtable_len() >= 200 {
             e.flush().unwrap();
-            e.maybe_compact(None).unwrap();
+            e.maintain().unwrap();
         }
     }
     let mut worst = 0u128;
@@ -51,10 +50,10 @@ fn no_foreground_operation_exceeds_the_mobile_stall_budget() {
         let before = e.pager.bytes_written_device;
         let t0 = std::time::Instant::now();
         e.put(T, &Value::NitriteId(i), b"x").unwrap();
-        if e.memtable_pressure().0 >= 200 {
+        if e.memtable_len() >= 200 {
             e.flush().unwrap();
             // §5.2's bounded, interruptible step -- the whole point.
-            e.maybe_compact(None).unwrap();
+            e.maintain().unwrap();
         }
         let ms = t0.elapsed().as_millis();
         worst = worst.max(ms);

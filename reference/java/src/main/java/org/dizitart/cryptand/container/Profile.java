@@ -63,7 +63,7 @@ public enum Profile {
     private final int filterBitsUpper;
     private final int filterBitsLast;
     private final int vlogSpaceTargetPct;
-    private final int localityDebtPct;
+    private final int maintPace;
     private final int readaheadWindow;
     private final int maxForegroundStallMs;
     /**
@@ -79,7 +79,7 @@ public enum Profile {
     Profile(int id, int pageSize, int memtableShards, int vlogMin, int blobThreshold,
             int l0Trigger, int fanout, int tierWidth, int overlapBound,
             int segmentTargetBytes, int vlogSegmentBytes, int filterBitsUpper,
-            int filterBitsLast, int vlogSpaceTargetPct, int localityDebtPct,
+            int filterBitsLast, int vlogSpaceTargetPct, int maintPace,
             int readaheadWindow, int maxForegroundStallMs, int pageCacheBytes) {
         this.id = id;
         this.pageSize = pageSize;
@@ -95,7 +95,7 @@ public enum Profile {
         this.filterBitsUpper = filterBitsUpper;
         this.filterBitsLast = filterBitsLast;
         this.vlogSpaceTargetPct = vlogSpaceTargetPct;
-        this.localityDebtPct = localityDebtPct;
+        this.maintPace = maintPace;
         this.readaheadWindow = readaheadWindow;
         this.maxForegroundStallMs = maxForegroundStallMs;
         this.pageCacheBytes = pageCacheBytes;
@@ -183,8 +183,8 @@ public enum Profile {
         return vlogSpaceTargetPct;
     }
 
-    public int localityDebtPct() {
-        return localityDebtPct;
+    public int maintPace() {
+        return maintPace;
     }
 
     public int readaheadWindow() {
