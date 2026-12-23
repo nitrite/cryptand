@@ -64,6 +64,10 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-23 09:10: R 534e9a9 checked here: debug and release suites pass (`--features harness` is needed for the interop binary), its 12 vectors agree.
+  R P2 4 GB `os`, whole disk: random 2.265 (load 1.114), peak 6,186,074,112, 439 s; JSON 0.847, peak 6,165,102,592, 265 s: G1, G2 pass.
+  (R's first random run, 2.580, shared the disk with a D run and does not count; disk tests on the remote now take `~/disk.lock`.)
+  D is done at 132f736 (F-267 checked, test only). Left before the merge: J (finishDecrypt seal, load WA 1.280, both P2 runs); R's sync counts and FINDINGS rows.
 - 12-23 08:45: D d9e3d05 verified here (787 passed, 46 skipped, analyze clean, 12 vectors against the scratch-fixed R).
   J traced its G1 miss to load-phase syncs and asked to change 01 §6 allocation or accept 2.319. Both declined: with the same allocation
   order R loads at WA 1.110 (J 1.280, D 1.111; load limit 1.2). J compares its syncs with R's; if R skips required syncs, all WA figures are reopened.
