@@ -885,6 +885,9 @@ struct PendingPage {
     /// descent misses keys that are physically present.
     min_real: Option<Vec<u8>>,
     max_real: Option<Vec<u8>>,
+    /// `(prefix, n)`: how many cells' suffixes need a 2-byte `suffix_len` at
+    /// that prefix, cached because the prefix only shrinks as cells arrive.
+    long: (usize, usize),
 }
 
 impl PendingPage {
@@ -898,20 +901,31 @@ impl PendingPage {
             subtree_entries: 0,
             min_real: None,
             max_real: None,
+            long: (usize::MAX, 0),
         }
     }
 
-    fn size_with(&self, extra_key: usize, extra_payload: usize, new_prefix: usize) -> usize {
+    /// The **exact** payload bytes (04 §2.2) of this page with one more cell
+    /// of `extra_key` key bytes and `extra_payload` payload bytes, at prefix
+    /// `new_prefix`: 04 §2.3's greedy fill is normative in CFF 2.0.
+    fn size_with(&mut self, extra_key: usize, extra_payload: usize, new_prefix: usize) -> usize {
         let n = self.keys.len() + 1;
         let total_key = self.sum_key_len + extra_key;
         let total_payload = self.sum_payload_len + extra_payload;
         let suffix_bytes = total_key - n * new_prefix;
-        // Worst-case uvar for suffix_len; keys are capped at 4 KiB so it is
-        // 1-2 bytes, and using the bound keeps the fill decision O(1).
-        16 + new_prefix + n * 2 + suffix_bytes + n * 2 + total_payload
+        // A suffix is under a page, so its uvar is 1 byte below 128, else 2.
+        if self.long.0 != new_prefix {
+            let c = self.keys.iter().filter(|k| k.len() - new_prefix >= 128).count();
+            self.long = (new_prefix, c);
+        }
+        let long = self.long.1 + usize::from(extra_key - new_prefix >= 128);
+        16 + new_prefix + n * 2 + suffix_bytes + n + long + total_payload
     }
 
     fn push(&mut self, k: Vec<u8>, payload: Vec<u8>) {
+        if self.long.0 != usize::MAX && k.len() >= self.long.0 + 128 {
+            self.long.1 += 1;
+        }
         self.sum_key_len += k.len();
         self.sum_payload_len += payload.len();
         if self.is_leaf {
@@ -934,6 +948,7 @@ pub struct SegmentBuilder {
     pub commit_id: u64,
     payload_size: usize,
     pages: Vec<Vec<u8>>,
+    leaf_pages: u64,
     leaf: Option<PendingPage>,
     pending: std::collections::BTreeMap<usize, PendingPage>,
     prev_last: std::collections::BTreeMap<usize, Vec<u8>>,
@@ -985,6 +1000,7 @@ impl SegmentBuilder {
             filter_bits_per_key: filter_bits,
             payload_size: page_size - PAGE_HEADER_BYTES - tag_reserve,
             pages: Vec::new(),
+            leaf_pages: 0,
             leaf: None,
             pending: Default::default(),
             prev_last: Default::default(),
@@ -1015,9 +1031,10 @@ impl SegmentBuilder {
         self.pages.len() + 1
     }
 
-    /// Bytes built so far, the open leaf excluded: what §3.1's cap measures.
+    /// 04 §5.4: finished leaf pages × page_size (open leaf, internal,
+    /// filter and header pages not counted): what the output split measures.
     pub fn bytes(&self) -> u64 {
-        (self.page_count() * self.page_size) as u64
+        self.leaf_pages * self.page_size as u64
     }
 
     /// The user key of the last entry added.
@@ -1103,7 +1120,7 @@ impl SegmentBuilder {
         self.entry_count += 1;
 
         let payload = encode_cell_payload(&e)?;
-        let need_flush = match &self.leaf {
+        let need_flush = match &mut self.leaf {
             None => false,
             Some(leaf) => {
                 let np = common_prefix(&leaf.keys[0], &k);
@@ -1145,6 +1162,7 @@ impl SegmentBuilder {
             self.commit_id,
         )?;
         self.pages.push(page);
+        self.leaf_pages += p.is_leaf as u64;
         Ok(self.pages.len() as u64) // page 0 is the segment header
     }
 
@@ -1172,7 +1190,7 @@ impl SegmentBuilder {
         payload.extend_from_slice(&child_page.to_le_bytes());
         payload.extend_from_slice(&child_entries.to_le_bytes());
 
-        if let Some(page) = self.pending.get(&level) {
+        if let Some(page) = self.pending.get_mut(&level) {
             let np = common_prefix(&page.keys[0], &sep);
             if page.size_with(sep.len(), payload.len(), np) > self.payload_size {
                 let full = self.pending.remove(&level).unwrap();

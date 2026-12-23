@@ -14,7 +14,7 @@ const T: u32 = 16;
 const KEY: [u8; 32] = [9u8; 32];
 
 fn value(i: i64) -> Vec<u8> {
-    // Every seventh crosses `vlog_min`, so the value log has records too.
+    // Every seventh crosses `inline_max`, so the value log has records too.
     let len = if i % 7 == 0 { 3000 } else { 40 };
     let mut v = format!("value-{i}-").into_bytes();
     v.resize(len, b'x');
@@ -300,7 +300,8 @@ fn converts_under_live_snapshot() {
     }
     e.encrypt(&KEY, 0, 0, 0, 0).unwrap();
     while e.convert_step().unwrap() == Step::More {}
-    assert!(e.fully_encrypted().unwrap());
+    // 14 §8.3: the snapshot's pinned plaintext keeps CONVERTING until released.
+    assert!(!e.fully_encrypted().unwrap());
     for i in 0..300 {
         assert_eq!(e.get_at(T, &Value::NitriteId(i), Some(&snap)).unwrap(), Some(value(i)), "encrypted, snapshot: key {i}");
     }

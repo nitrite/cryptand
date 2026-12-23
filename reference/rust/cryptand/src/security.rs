@@ -460,12 +460,15 @@ impl KeyRing {
     }
 
     /// §5.3 — `aad = u64le(vlog_segment_id) || u64le(record_offset) ||
-    /// u32le(tree_id)`, plaintext `key_len || key || value_len || value`.
-    pub fn vlog_aad(segment_id: u64, record_offset: u64, tree_id: u32) -> Vec<u8> {
-        let mut a = Vec::with_capacity(20);
+    /// u32le(tree_id) || u64le(seq) || u8(rflags)` (CFF 2.0), plaintext
+    /// `key_len || key || value_len || value`.
+    pub fn vlog_aad(segment_id: u64, record_offset: u64, tree_id: u32, seq: u64, rflags: u8) -> Vec<u8> {
+        let mut a = Vec::with_capacity(29);
         a.extend_from_slice(&segment_id.to_le_bytes());
         a.extend_from_slice(&record_offset.to_le_bytes());
         a.extend_from_slice(&tree_id.to_le_bytes());
+        a.extend_from_slice(&seq.to_le_bytes());
+        a.push(rflags);
         a
     }
 
@@ -474,6 +477,8 @@ impl KeyRing {
         segment_id: u64,
         record_offset: u64,
         tree_id: u32,
+        seq: u64,
+        rflags: u8,
         counter: u64,
         key: &[u8],
         value: &[u8],
@@ -487,7 +492,7 @@ impl KeyRing {
         XChaCha20Poly1305::new(&self.vlog_key.into())
             .encrypt(
                 &n.into(),
-                Payload { msg: &pt, aad: &KeyRing::vlog_aad(segment_id, record_offset, tree_id) },
+                Payload { msg: &pt, aad: &KeyRing::vlog_aad(segment_id, record_offset, tree_id, seq, rflags) },
             )
             .map_err(|_| Error::Corrupt("value-log record encryption failed".into()))
     }
@@ -503,14 +508,19 @@ impl KeyRing {
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let (len, n) = crate::varint::get_uvar(stored)?;
         let body = &stored[n..n + len as usize];
-        // `nonce` (8) then `tree_id` (4) are in the clear; the trailing 4 are
-        // the CRC over the stored bytes.
-        let ct = &body[12..body.len() - 4];
+        // `nonce` (8), `tree_id` (4), `seq` (8), `rflags` (1) are in the
+        // clear; the trailing 4 are the CRC over the stored bytes.
+        if body.len() < 25 {
+            return Err(Error::Corrupt("encrypted value-log record too short".into()));
+        }
+        let seq = u64::from_le_bytes(body[12..20].try_into().unwrap());
+        let rflags = body[20];
+        let ct = &body[21..body.len() - 4];
         let nn = nonce(domain::VLOG, counter, segment_id, record_offset)?;
         let pt = XChaCha20Poly1305::new(&self.vlog_key.into())
             .decrypt(
                 &nn.into(),
-                Payload { msg: ct, aad: &KeyRing::vlog_aad(segment_id, record_offset, tree_id) },
+                Payload { msg: ct, aad: &KeyRing::vlog_aad(segment_id, record_offset, tree_id, seq, rflags) },
             )
             .map_err(|_| Error::Tamper("value-log record AEAD tag mismatch".into()))?;
         let (klen, kn) = crate::varint::get_uvar(&pt)?;

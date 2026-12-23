@@ -83,7 +83,9 @@ impl Transaction {
             self.reads.push(user_prefix(tree, &crate::cke::encode(key)?));
         }
         if self.isolation == Isolation::ReadCommitted {
-            self.snapshot = engine.snapshot()?;
+            // The snapshot replaced stops pinning retention.
+            let fresh = engine.snapshot()?;
+            engine.release(&std::mem::replace(&mut self.snapshot, fresh));
         }
         // A buffered write of the same key is visible to its own transaction.
         for w in self.writes.iter().rev() {
@@ -165,11 +167,10 @@ impl Transaction {
                 },
             }
         }
-        engine.flush()?;
+        // CFF 2.0 (10 §2, §6.2): the commit forces step D only in sync/full,
+        // and runs the maintenance loop itself.
         let id = engine.commit(durability)?;
         engine.release(&self.snapshot);
-        // F-080: as `Database::commit` -- one bounded compaction step.
-        let _ = engine.maybe_compact(None);
         self.committed = true;
         // After the writes, not before: this transaction's own writes have to
         // be recorded for any *other* live transaction to conflict against.
@@ -238,15 +239,13 @@ pub fn bounds_of(engine: &mut Engine) -> Result<Vec<Bound>> {
         // F-189: runs (groups used), not segments: a run is many capped segments.
         worst_tier = worst_tier.max(engine.groups_at(level)?.len() as f64);
     }
-    let (mem, mem_limit) = engine.memtable_pressure();
-    let debt = engine.locality_debt() * 100.0;
-    let debt_pct = engine.sb.locality_debt_pct as f64;
+    // 10 §6.1 memtable bytes against the profile's total budget.
+    let (mem, mem_limit) = (engine.memtable_cell_bytes() as usize, engine.profile.memtable_bytes);
     let tier_width = engine.policy.tier_width.max(1) as f64;
-    let vlog_live: u64 = engine.vlog_stats.values().map(|s| s.live_bytes).sum();
-    let vlog_alloc: u64 =
-        engine.vlog_stats.values().map(|s| s.pages as u64 * engine.page_size() as u64).sum();
-    let amp = if vlog_live == 0 { 100.0 } else { vlog_alloc as f64 * 100.0 / vlog_live as f64 };
-    let target = engine.sb.vlog_space_target_pct as f64;
+    // 10 §6 space row (ab1db49): used bytes, from the collection trigger's
+    // level to `space_bound` (04 §6.7).
+    let (used, _) = engine.space_used_and_live();
+    let (trigger, bound) = engine.space_levels();
     Ok(vec![
         Bound { name: "l0_segments", current: l0, soft: l0_trigger, hard: l0_trigger * 4.0 },
         Bound { name: "tier_segments", current: worst_tier, soft: tier_width, hard: tier_width * 2.0 },
@@ -256,7 +255,28 @@ pub fn bounds_of(engine: &mut Engine) -> Result<Vec<Bound>> {
             soft: mem_limit as f64,
             hard: mem_limit as f64 * 2.0,
         },
-        Bound { name: "vlog_space", current: amp, soft: target, hard: target * 2.0 },
-        Bound { name: "locality_debt", current: debt, soft: debt_pct, hard: debt_pct * 2.0 },
+        Bound { name: "file_space", current: used as f64, soft: trigger as f64, hard: bound as f64 },
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::Profile;
+
+    /// A read-committed transaction re-snapshots at every read; the snapshot
+    /// it replaces must stop pinning retention.
+    #[test]
+    fn read_committed_reads_do_not_leak_snapshots() {
+        let mut e = Engine::create_in_memory(Profile::Desktop).unwrap();
+        e.put(16, &Value::NitriteId(1), b"a").unwrap();
+        e.commit(Durability::Sync).unwrap();
+        let mut t = Transaction::begin(&mut e, Isolation::ReadCommitted).unwrap();
+        for _ in 0..5 {
+            t.get(&mut e, 16, &Value::NitriteId(1)).unwrap();
+        }
+        assert_eq!(e.live_snapshots.len(), 1, "one pin per transaction");
+        t.rollback(&mut e);
+        assert!(e.live_snapshots.is_empty());
+    }
 }

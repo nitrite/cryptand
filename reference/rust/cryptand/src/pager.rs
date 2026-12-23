@@ -72,10 +72,62 @@ impl PageCrypto {
     }
 }
 
+/// The free extents, `(commit_id, start_page) -> pages`, with a second index
+/// by end page so 01 §6's tail check on every commit is one lookup, not a
+/// walk of the list.
+#[derive(Default)]
+struct FreeMap {
+    map: BTreeMap<(u64, u64), u32>,
+    by_end: std::collections::BTreeSet<(u64, u64, u64)>,
+}
+
+impl FreeMap {
+    fn insert(&mut self, k: (u64, u64), n: u32) -> Option<u32> {
+        let old = self.remove(&k);
+        self.map.insert(k, n);
+        self.by_end.insert((k.1 + n as u64, k.0, k.1));
+        old
+    }
+    fn remove(&mut self, k: &(u64, u64)) -> Option<u32> {
+        let n = self.map.remove(k)?;
+        self.by_end.remove(&(k.1 + n as u64, k.0, k.1));
+        Some(n)
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.by_end.clear();
+    }
+    fn range<R: std::ops::RangeBounds<(u64, u64)>>(&self, r: R) -> std::collections::btree_map::Range<'_, (u64, u64), u32> {
+        self.map.range(r)
+    }
+    fn values(&self) -> std::collections::btree_map::Values<'_, (u64, u64), u32> {
+        self.map.values()
+    }
+    fn iter(&self) -> std::collections::btree_map::Iter<'_, (u64, u64), u32> {
+        self.map.iter()
+    }
+    /// Extents ending exactly at `end`, as `(commit_id, start_page)`.
+    fn ending_at(&self, end: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.by_end.range((end, 0, 0)..=(end, u64::MAX, u64::MAX)).map(|&(_, c, s)| (c, s))
+    }
+}
+
+/// `written_by_kind` indexes: tree pages (copy-on-write) and anything
+/// untagged, user value-log appends, collection moves, flushes, compaction
+/// outputs, superblocks.
+pub const WK_COW: usize = 0;
+pub const WK_VLOG: usize = 1;
+pub const WK_GC: usize = 2;
+pub const WK_FLUSH: usize = 3;
+pub const WK_COMPACT: usize = 4;
+pub const WK_SB: usize = 5;
+
 pub struct Pager {
     /// While set, every extent `alloc_extent` hands out, so an edit that
     /// fails part-way can give back what it took (M2.3).
     pub alloc_log: Option<Vec<(u64, u32)>>,
+    /// Harness: every extent allocated, `(start, pages)`, in order.
+    pub alloc_trace: Option<Vec<(u64, u32)>>,
     file: Option<File>,
     pub path: Option<PathBuf>,
     /// The in-memory mode the tests and the vector generator use. A `Pager`
@@ -84,13 +136,36 @@ pub struct Pager {
     memory: Vec<u8>,
     pub page_size: usize,
     pub page_count: u64,
-    free: BTreeMap<(u64, u64), u32>,
+    free: FreeMap,
     pub min_retained_commit: u64,
+    /// `page_count` of the superblock in slot A and slot B (0: none valid).
+    /// 01 §6: the file is never cut below either.
+    pub slot_pages: [u64; 2],
+    /// Each slot's `commit_id` and whether it was synced (01 §1).
+    pub slot_ids: [u64; 2],
+    pub slot_synced: [bool; 2],
+    /// The slot the newest superblock was written to or read from.
+    pub last_slot: usize,
+    /// 10 §7: bytes written to the file since `S`, superblocks excluded.
+    pub written_since_s: u64,
+    /// Superblocks written synced (tests: 10 §7's window).
+    pub synced_superblocks: u64,
+    /// fsync-family calls made (`sync_data` / `sync_all`).
+    pub sync_calls: u64,
+    /// Tests: `(b'f', carrying commit, start)` per value-log free,
+    /// `(b's', commit_id, synced)` per superblock, `(b'a', start, pages)` per allocation.
+    pub events: Option<Vec<(u8, u64, u64)>>,
+    /// 09 §6: a vector region was written since the last superblock; region
+    /// bytes have no checksum, so the commit that publishes them is synced.
+    pub region_written: bool,
     pub page_reads: u64,
     /// Reads issued by `read_at`, each one syscall (F-237's control).
     pub read_calls: u64,
     pub page_writes: u64,
     pub bytes_written_device: u64,
+    /// Device bytes by what wrote them (`WK_*`), for P2's split.
+    pub written_by_kind: [u64; 6],
+    pub write_kind: usize,
     /// Extents preallocated in one grow, so segment extents stay physically
     /// contiguous (§6: "preallocating in large chunks is strongly recommended").
     pub grow_chunk_pages: u64,
@@ -137,7 +212,14 @@ pub struct Pager {
     /// reusable at once (commit 0, as an ENOSPC orphan) instead of after two
     /// commits: copy-on-write trees rewrote the same hot pages into fresh ones
     /// all window, 14 GB of file for a 10^6 vector index.
-    unpublished: std::collections::HashMap<u64, u32>,
+    unpublished: BTreeMap<u64, u32>,
+    /// 01 §6 (ceff981): unpublished extents something was written to. Freed,
+    /// they wait for a synced superblock like any other: §2.2 needs every
+    /// place written at most once between two synced superblocks.
+    unpublished_written: std::collections::HashSet<u64>,
+    /// The floor the engine asked for; `min_retained_commit` is it capped
+    /// below `S` (01 §6, nothing S references is reused).
+    floor_asked: u64,
 }
 
 impl Pager {
@@ -206,17 +288,29 @@ impl Pager {
     fn new_common(page_size: usize) -> Pager {
         Pager {
             alloc_log: None,
+            alloc_trace: None,
             file: None,
             path: None,
             memory: Vec::new(),
             page_size,
             page_count: 0,
-            free: BTreeMap::new(),
+            free: FreeMap::default(),
             min_retained_commit: 0,
+            slot_pages: [0; 2],
+            slot_ids: [0; 2],
+            slot_synced: [false; 2],
+            last_slot: 1,
+            written_since_s: 0,
+            synced_superblocks: 0,
+            sync_calls: 0,
+            events: None,
+            region_written: false,
             page_reads: 0,
             read_calls: 0,
             page_writes: 0,
             bytes_written_device: 0,
+            written_by_kind: [0; 6],
+            write_kind: WK_COW,
             grow_chunk_pages: 64,
             locked: false,
             page_codec: 0,
@@ -231,7 +325,9 @@ impl Pager {
             read_nonce: 0,
             lazy_reads: Default::default(),
             reader: None,
-            unpublished: std::collections::HashMap::new(),
+            unpublished: BTreeMap::new(),
+            unpublished_written: Default::default(),
+            floor_asked: 0,
         }
     }
 
@@ -280,6 +376,21 @@ impl Pager {
         }
     }
 
+    /// Pages in free extents, reclaimable or not (04 §6.7 `used`).
+    pub fn free_pages(&self) -> u64 {
+        self.free.values().map(|&n| n as u64).sum()
+    }
+
+    /// Extents freed at `from` or later now wait for `to`: a nonce raise
+    /// published a superblock that still names them (F-266).
+    pub fn restamp_free(&mut self, from: u64, to: u64) {
+        let moved: Vec<_> = self.free.range((from, 0)..).map(|(&k, &n)| (k, n)).collect();
+        for (k, n) in moved {
+            self.free.remove(&k);
+            self.free.insert((to.max(k.0), k.1), n);
+        }
+    }
+
     pub fn free_list(&self) -> Vec<FreeExtent> {
         self.free
             .iter()
@@ -293,6 +404,12 @@ impl Pager {
     pub fn alloc_extent(&mut self, pages: u32) -> Result<u64> {
         let start = self.alloc_extent_unlogged(pages)?;
         self.unpublished.insert(start, pages);
+        if let Some(t) = self.alloc_trace.as_mut() {
+            t.push((start, pages));
+        }
+        if let Some(t) = self.events.as_mut() {
+            t.push((b'a', start, pages as u64));
+        }
         if let Some(log) = self.alloc_log.as_mut() {
             log.push((start, pages));
         }
@@ -369,7 +486,8 @@ impl Pager {
         if start_page < 2 || pages == 0 || start_page >= self.page_count {
             return;
         }
-        let commit_id = if self.unpublished.remove(&start_page) == Some(pages) { 0 } else { commit_id };
+        let written = self.unpublished_written.remove(&start_page);
+        let commit_id = if self.unpublished.remove(&start_page) == Some(pages) && !written { 0 } else { commit_id };
         self.free.insert((commit_id, start_page), pages);
     }
 
@@ -381,6 +499,20 @@ impl Pager {
     /// A superblock naming everything allocated so far is durable.
     pub fn published(&mut self) {
         self.unpublished.clear();
+        self.unpublished_written.clear();
+    }
+
+    /// 01 §6: an extent freed after `S` waits for a later synced superblock,
+    /// whatever the retention floor says. Freed extents carry the last
+    /// published id, so that is `commit_id < S.commit_id`.
+    pub fn floor_asked(&self) -> u64 {
+        self.floor_asked
+    }
+
+    pub fn set_floor(&mut self, floor: u64) {
+        self.floor_asked = floor;
+        let s = self.s_slot().map_or(0, |i| self.slot_ids[i]);
+        self.min_retained_commit = floor.min(s.saturating_sub(1));
     }
 
     /// F-080: `pages` pages for tree 1 from the low end of the lowest-addressed
@@ -436,6 +568,24 @@ impl Pager {
         }
         for (s, e, c) in merged {
             self.free.insert((c, s), (e - s) as u32);
+        }
+    }
+
+    /// 01 §6 tail truncation: while the extent ending at `page_count` is free
+    /// and reclaimable, lower `page_count` past it. Returns whether it moved.
+    pub fn cut_free_tail(&mut self) -> bool {
+        let mut moved = false;
+        loop {
+            let end = self.page_count;
+            let min = self.min_retained_commit;
+            let tail = self.free.ending_at(end).find(|&(c, _)| c <= min).map(|(_, s)| s);
+            match tail {
+                Some(start) => {
+                    self.cut_at(start);
+                    moved = true;
+                }
+                None => return moved,
+            }
         }
     }
 
@@ -539,7 +689,19 @@ impl Pager {
     }
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if !self.unpublished.is_empty() {
+            let page = offset / self.page_size as u64;
+            if let Some((&s, &n)) = self.unpublished.range(..=page).next_back() {
+                if page < s + n as u64 {
+                    self.unpublished_written.insert(s);
+                }
+            }
+        }
         self.bytes_written_device += data.len() as u64;
+        if self.write_kind != WK_SB {
+            self.written_since_s += data.len() as u64;
+        }
+        self.written_by_kind[self.write_kind] += data.len() as u64;
         match &mut self.file {
             Some(f) => {
                 #[cfg(feature = "faults")]
@@ -1074,6 +1236,7 @@ impl Pager {
         buf: &[u8],
         encrypted: bool,
     ) -> Result<()> {
+        self.region_written = true;
         let base = head_page * self.page_size as u64 + data_offset;
         if !encrypted {
             return self.write_at(base + plain_off, buf);
@@ -1149,8 +1312,22 @@ impl Pager {
     // Superblock slots — §1: A if commit_id is odd, B if even
     // ---------------------------------------------------------------------
 
-    pub fn slot_offset(&self, commit_id: u64) -> u64 {
-        if commit_id % 2 == 1 {
+    /// 01 §1 (CFF 2.0): the slot holding `S`, the newest synced superblock.
+    pub fn s_slot(&self) -> Option<usize> {
+        (0..2).filter(|&i| self.slot_synced[i]).max_by_key(|&i| self.slot_ids[i])
+    }
+
+    /// A commit writes the slot that does not hold `S`: synced commits
+    /// alternate, unsynced ones overwrite the same slot.
+    pub fn write_slot(&self) -> usize {
+        match self.s_slot() {
+            Some(s) => 1 - s,
+            None => (self.slot_ids[1] < self.slot_ids[0]) as usize,
+        }
+    }
+
+    pub fn slot_offset_of(&self, slot: usize) -> u64 {
+        if slot == 0 {
             0
         } else {
             self.page_size as u64
@@ -1177,6 +1354,9 @@ impl Pager {
         if let (Some(p), Durability::Sync | Durability::Full) = (&self.path, requested) {
             crate::fault::before_sync(p)?;
         }
+        if matches!(requested, Durability::Sync | Durability::Full) {
+            self.sync_calls += 1;
+        }
         Ok(match requested {
             Durability::None | Durability::Os => requested,
             Durability::Sync => {
@@ -1201,7 +1381,10 @@ impl Pager {
     /// `10-transactions.md` §4: an implementation MAY truncate to `page_count`
     /// on open; it MUST NOT require truncation to be correct.
     pub fn truncate_to_page_count(&mut self) -> Result<()> {
-        let bytes = self.page_count * self.page_size as u64;
+        // 01 §6: never below either slot's page_count — a torn newest slot
+        // falls back to the other, whose free tree names pages up to its own.
+        let pages = self.page_count.max(self.slot_pages[0]).max(self.slot_pages[1]);
+        let bytes = pages * self.page_size as u64;
         match &mut self.file {
             Some(f) => {
                 #[cfg(feature = "faults")]

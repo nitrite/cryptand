@@ -37,11 +37,11 @@ pub fn check_key_len(key: &[u8], page_size: usize) -> Result<()> {
 }
 
 /// `00-conventions.md` §8 and `01-container.md` §2: a writer MUST reject a
-/// `vlog_min` above the cap; a reader MUST treat such a file as corrupt.
-pub fn check_vlog_min(vlog_min: u32, page_size: usize) -> Result<()> {
-    if vlog_min as usize > page_size / 4 {
+/// `inline_max` above the cap; a reader MUST treat such a file as corrupt.
+pub fn check_inline_max(inline_max: u32, page_size: usize) -> Result<()> {
+    if inline_max as usize > page_size / 4 {
         return invalid(format!(
-            "vlog_min {vlog_min} exceeds page_size / 4 = {}",
+            "inline_max {inline_max} exceeds page_size / 4 = {}",
             page_size / 4
         ));
     }

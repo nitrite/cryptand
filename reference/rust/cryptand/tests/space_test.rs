@@ -2,7 +2,6 @@
 
 mod support;
 use support::*;
-use cryptand::verify::EngineVerify;
 
 use cryptand::container::{Durability, Profile};
 use cryptand::database::Database;
@@ -35,7 +34,12 @@ fn f150_overwriting_the_same_values_does_not_grow_the_file() {
         assert_eq!(d.engine.get(16, &Value::NitriteId(i)).unwrap().unwrap(), vec![99u8; 4096]);
     }
     assert!(len <= at_50 + at_50 / 10, "still growing: {at_50} at cycle 50, {len} at 100");
-    assert!(len < 16 << 20, "file {len} bytes for 1 MiB live");
+    // CFF 2.0 (04 §6.2): an open value-log extent is vlog_segment_bytes
+    // (64 MiB on desktop) and a sealed tail is freed, so one extent's worth
+    // of free space may sit inside the file. Close writes a second synced
+    // superblock before its cut (10 §10 step 4), so the other slot no longer
+    // holds one more extent.
+    assert!(len < (64 << 20) + (16 << 20), "file {len} bytes for 1 MiB live");
 }
 
 #[test]
@@ -177,6 +181,9 @@ fn f173_compact_and_shrink_rearm_per_extent() {
     let t = TempDb::new("f173");
     let mut e = Engine::create_encrypted(&t.path, Profile::Desktop, &[7u8; 32], 0, 0, 0, 0).unwrap();
     e.profile.segment_target_bytes = 64 << 10;
+    e.sb.segment_target_bytes = 64 << 10;
+    e.profile.compaction_step_bytes = 8 << 10;
+    e.profile.memtable_bytes = 128 << 10;
     e.nonce_headroom = 64;
     let drain = |e: &mut Engine| {
         e.allocate_nonce().unwrap();
@@ -207,14 +214,21 @@ fn f182_a_commit_inside_a_compaction_job_leaks_no_pages() {
     use cryptand::verify::{Class, EngineVerify};
     let (t, mut e) = engine("f182", Profile::Desktop);
     e.profile.segment_target_bytes = 64 << 10;
-    e.memtable_entry_limit = 2_000;
+    e.sb.segment_target_bytes = 64 << 10;
+    e.profile.compaction_step_bytes = 8 << 10;
+    e.profile.memtable_bytes = 128 << 10;
     let (mut mid_job, mut leaks) = (0, 0);
+    // CFF 2.0: jobs run after commits (10 §6.2) and stay running across them,
+    // so commit often and check the commits that land inside a job.
     for i in 0..100_000i64 {
-        e.put(16, &Value::NitriteId(i), &[7u8; 256]).unwrap();
-        if e.unpublished_outputs() && mid_job < 20 && i % 500 == 0 {
-            mid_job += 1;
-            e.commit(Durability::Sync).unwrap();
-            leaks += e.verify().unwrap().of(Class::Leak).len();
+        e.put(16, &Value::NitriteId(i), &[7u8; 60]).unwrap();
+        if i % 100 == 99 {
+            let inside = e.unpublished_outputs();
+            e.commit(Durability::Os).unwrap();
+            if inside && mid_job < 20 {
+                mid_job += 1;
+                leaks += e.verify().unwrap().of(Class::Leak).len();
+            }
         }
     }
     e.close(true).unwrap();
@@ -328,162 +342,97 @@ fn f221_copy_on_write_pages_carry_the_commit_that_wrote_them() {
     assert!(zero.is_empty(), "trees with commit_id 0 pages: {zero:?} ({seen:?})");
 }
 
-#[test]
-fn f236_one_space_collection_moves_at_most_one_segment_of_survivors() {
-    // Before the fix one pass took every half-dead segment and held all their
-    // survivors in memory (7.8 GB at P2): here ~6 segments' worth in one go.
-    let (_t, mut e) = engine("f236", Profile::Mobile);
-    e.auto_collect = false;
-    let seg = e.profile.vlog_segment_bytes as u64;
-    let n = (8 * seg / 4096) as i64;
-    for i in 0..n {
-        e.put(16, &Value::NitriteId(i), &vec![1u8; 4096]).unwrap();
-    }
-    e.flush().unwrap();
-    for i in (0..n).filter(|i| i % 4 != 0) {
-        e.put(16, &Value::NitriteId(i), &vec![2u8; 4096]).unwrap();
-    }
-    e.flush().unwrap();
-    e.compact().unwrap();
-    let before = e.counters.write_amp_gc;
-    e.collect_over_space_target().unwrap();
-    let moved = e.counters.write_amp_gc - before;
-    assert!(moved > 0, "nothing collected; the test measures nothing");
-    assert!(moved <= 2 * seg, "one pass moved {moved} bytes, segment is {seg}");
-    for i in 0..n {
-        let want = if i % 4 == 0 { 1u8 } else { 2u8 };
-        assert_eq!(e.get(16, &Value::NitriteId(i)).unwrap().unwrap(), vec![want; 4096]);
+
+/// Random 8 KiB values, so LZ4 cannot shrink them.
+fn noise(x: &mut u64, v: &mut [u8]) {
+    for b in v.iter_mut() {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *b = *x as u8;
     }
 }
 
+/// `maint_pace = 0`: each commit earns no credit, so the loop takes one
+/// step per commit while each commit writes ~3 MB of overwrites. Only the
+/// wait at `space_bound` (04 §6.7) holds `used`. Returns the worst
+/// `used − space_bound` seen after a commit, and the engine.
+fn starve(name: &str, snapshot: bool) -> (i64, u64, TempDb, cryptand::engine::Engine) {
+    let (t, mut e) = engine(name, Profile::Mobile);
+    e.sb.maint_pace = 0;
+    let snap = snapshot.then(|| {
+        e.put(16, &Value::NitriteId(-1), &[1u8; 9000]).unwrap();
+        e.commit(Durability::Sync).unwrap();
+        e.snapshot().unwrap()
+    });
+    let (mut x, mut v) = (0x9E37_79B9_7F4A_7C15u64, vec![0u8; 8192]);
+    let (mut worst, mut max_file) = (i64::MIN, 0u64);
+    for n in 0..12_000i64 {
+        noise(&mut x, &mut v);
+        // Every 50th write is a new key, so no segment dies whole (a whole
+        // dead segment is freed without a step) and collection must scan.
+        let k = if n % 50 == 0 { 1_000_000 + n } else { n % 64 };
+        e.put(16, &Value::NitriteId(k), &v).unwrap();
+        if n % 400 == 399 {
+            e.commit(Durability::Os).unwrap();
+            let (used, _) = e.space_used_and_live();
+            worst = worst.max(used as i64 - e.space_levels().1 as i64);
+            max_file = max_file.max(e.pager.page_count * e.pager.page_size as u64);
+        }
+    }
+    for i in 0..64 {
+        assert!(e.get(16, &Value::NitriteId(i)).unwrap().is_some());
+    }
+    if let Some(s) = snap {
+        assert_eq!(e.get_at(16, &Value::NitriteId(-1), Some(&s)).unwrap().unwrap().len(), 9000);
+        e.release(&s);
+    }
+    (worst, max_file, t, e)
+}
+
 #[test]
-fn f236_one_debt_pass_merges_a_bounded_set_of_cold_runs() {
-    // Before the fix `collect()` merged every cold run at once, holding each
-    // survivor in memory: here 32 generations of 1 MiB in one pass.
-    use cryptand::verify::EngineVerify;
-    let (_t, mut e) = engine("f236-debt", Profile::Mobile);
-    e.auto_collect = false;
-    let seg = e.sb.vlog_segment_bytes as u64;
-    let gens = 32i64;
-    for g in 0..gens {
-        for i in 0..256i64 {
-            let k = i * gens + g; // interleaved, so every run spans the key space
-            e.put(16, &Value::NitriteId(k), &vec![g as u8; 4096]).unwrap();
-        }
-        e.flush().unwrap();
-        e.compact().unwrap();
-    }
-    let total = gens as u64 * 256 * 4096;
-    let before = e.counters.write_amp_gc;
-    e.collect().unwrap();
-    let moved = e.counters.write_amp_gc - before;
-    assert!(moved > 0, "collect() did nothing; the test measures nothing");
-    assert!(moved < total / 2 && moved <= 2 * seg, "one pass moved {moved} of {total} bytes");
-    for _ in 0..64 {
-        if e.locality_debt() * 100.0 <= e.sb.locality_debt_pct as f64 {
-            break;
-        }
-        e.collect().unwrap();
-    }
-    assert!(e.locality_debt() * 100.0 <= e.sb.locality_debt_pct as f64, "debt {}", e.locality_debt());
-    for k in 0..gens * 256 {
-        assert_eq!(e.get(16, &Value::NitriteId(k)).unwrap().unwrap(), vec![(k % gens) as u8; 4096], "key {k}");
-    }
+fn a_starved_writer_waits_at_space_bound() {
+    let (worst, _, _t, mut e) = starve("starve", false);
+    assert!(e.counters.space_waits > 0, "the writer never waited");
+    assert!(worst <= 0, "used {worst} B over space_bound after a commit");
+    // 13 §6 metric and verifier invariant 11 agree with the engine.
+    use cryptand::metrics::Metrics;
+    use cryptand::verify::{Class, EngineVerify};
+    let m = e.metrics().unwrap();
+    let (u, _) = e.space_used_and_live();
+    assert_eq!(m["space_used"], cryptand::metrics::Metric::Count(u));
+    assert_eq!(m["space_bound"], cryptand::metrics::Metric::Count(e.space_levels().1));
     assert!(e.verify().unwrap().ok());
 }
 
 #[test]
-fn f237_promotion_reads_the_hot_log_sequentially() {
-    // Before the fix the last-level merge promoted each hot value with its own
-    // read, in key order (F-235: a ~17 min commit at P2). Keys are written in
-    // a scrambled order so the hot log is not already key-ordered.
-    let (_t, mut e) = engine("f237", Profile::Desktop);
-    e.auto_collect = false;
-    let n = 4000i64;
-    for i in 0..n {
-        let k = (i * 7919) % n;
-        e.put(16, &Value::NitriteId(k), &vec![(k % 251) as u8; 4096]).unwrap();
-    }
-    let before = e.pager.read_calls;
-    e.compact().unwrap();
-    let reads = e.pager.read_calls - before;
-    assert!(reads < n as u64 / 4, "{reads} reads to promote {n} values");
-    let hot: u64 = e.vlog_stats.values().filter(|s| s.tier == 0 && !s.retired()).map(|s| s.live_bytes).sum();
-    assert_eq!(hot, 0, "hot values left after compact()");
-    for k in 0..n {
-        assert_eq!(e.get(16, &Value::NitriteId(k)).unwrap().unwrap(), vec![(k % 251) as u8; 4096]);
-    }
+fn space_pinned_by_a_snapshot_is_not_used_and_does_not_stall_the_writer() {
+    // 16841d6: the snapshot pins every extent freed after it. The file
+    // outgrows the bound, `used` does not, and the writes complete.
+    let (worst, max_file, _t, e) = starve("starve-snap", true);
+    let bound = e.space_levels().1;
+    assert!(max_file > bound, "the snapshot pinned nothing: file {max_file} <= bound {bound}");
+    assert!(worst <= 0, "used {worst} B over space_bound after a commit");
 }
 
 #[test]
-fn f239_one_step_promotes_at_most_a_step_budget() {
-    // Before the fix one promotion step moved a whole hot segment (64 MiB on
-    // desktop, 4 MiB here): 16 step budgets in a single foreground call.
-    let (_t, mut e) = engine("f239", Profile::Mobile);
-    e.auto_collect = false;
-    let step = e.profile.compaction_step_bytes as u64;
-    let n = 4000i64;
-    let (mut worst, mut total) = (0u64, 0u64);
-    let mut measure = |e: &mut cryptand::engine::Engine, f: &mut dyn FnMut(&mut cryptand::engine::Engine)| {
-        let g = e.counters.write_amp_gc;
-        f(e);
-        let d = e.counters.write_amp_gc - g;
-        worst = worst.max(d);
-        total += d;
-    };
-    for round in 0..8u8 {
-        for i in 0..n {
-            let k = (i * 7919) % n;
-            measure(&mut e, &mut |e| { e.put(16, &Value::NitriteId(k), &vec![round; 4096]).unwrap(); });
-        }
-        measure(&mut e, &mut |e| { e.commit(Durability::Sync).unwrap(); });
-    }
-    assert!(total > 2 * step, "nothing promoted: {total}");
-    assert!(worst <= step + 8192, "one step promoted {worst} B, budget {step}");
-    for k in 0..n {
-        assert!(e.get(16, &Value::NitriteId(k)).unwrap().unwrap() == vec![7u8; 4096], "key {k}");
+fn over_the_bound_with_a_victim_is_a_warning_and_the_next_commit_collects() {
+    // 04 §6.7: the check is before a commit's batch. Rust appends values at
+    // put, so ~98 MB of uncommitted overwrites sit over the bound with
+    // eligible victims. Verifier invariant 11 calls that a warning, never
+    // corruption (16841d6); the commit then waits and brings `used` under.
+    use cryptand::verify::{Class, EngineVerify};
+    let (_t, mut e) = engine("over-bound", Profile::Mobile);
+    let (mut x, mut v) = (7u64, vec![0u8; 8192]);
+    for n in 0..12_000i64 {
+        noise(&mut x, &mut v);
+        e.put(16, &Value::NitriteId(n % 64), &v).unwrap();
     }
     let r = e.verify().unwrap();
-    assert!(r.ok(), "{:?}", r.findings);
-}
-
-#[test]
-fn f241_one_space_target_step_moves_at_most_a_step_budget() {
-    // Before the fix a paced compaction ran the whole space pass on the
-    // writer's thread: every near-dead victim read in full and up to one
-    // `vlog_segment_bytes` moved in one call (580 s for Dart at P2).
-    let (_t, mut e) = engine("f241", Profile::Mobile);
-    let step = e.profile.compaction_step_bytes as u64;
-    let n = 4000i64;
-    let (mut worst, mut total) = (0u64, 0u64);
-    let mut measure = |e: &mut cryptand::engine::Engine, f: &mut dyn FnMut(&mut cryptand::engine::Engine)| {
-        let g = e.counters.write_amp_gc;
-        f(e);
-        let d = e.counters.write_amp_gc - g;
-        worst = worst.max(d);
-        total += d;
-    };
-    // Each round rewrites two keys in three, so old segments end part live:
-    // victims that must be read, not just retired.
-    let mut last = vec![0u8; n as usize];
-    for round in 0..8u8 {
-        for i in 0..n {
-            let k = (i * 7919) % n;
-            if round > 0 && k % 3 == (round % 3) as i64 {
-                continue;
-            }
-            last[k as usize] = round;
-            measure(&mut e, &mut |e| { e.put(16, &Value::NitriteId(k), &vec![round; 4096]).unwrap(); });
-        }
-        measure(&mut e, &mut |e| { e.commit(Durability::Sync).unwrap(); });
-    }
-    // Promotion and the space pass each take one step per call.
-    assert!(total > 4 * step, "nothing collected: {total}");
-    assert!(worst <= 2 * (step + 8192), "one call moved {worst} B, step budget {step}");
-    e.compact().unwrap();
-    for k in 0..n {
-        assert!(e.get(16, &Value::NitriteId(k)).unwrap().unwrap() == vec![last[k as usize]; 4096], "key {k}");
-    }
-    let r = e.verify().unwrap();
-    assert!(r.ok(), "{:?}", r.findings);
+    assert!(r.of(Class::Corruption).is_empty() && r.of(Class::Leak).is_empty());
+    assert!(r.of(Class::Warning).iter().any(|f| f.what.contains("space_bound")), "{:?}", r.findings);
+    e.commit(Durability::Sync).unwrap();
+    assert_eq!(e.counters.space_waits, 1);
+    assert!(e.space_used_and_live().0 <= e.space_levels().1);
+    assert!(e.verify().unwrap().ok());
 }

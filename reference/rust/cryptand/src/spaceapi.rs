@@ -18,7 +18,6 @@ pub enum Step {
 pub trait SpaceApi {
     fn compact_step(&mut self) -> Result<Step>;
     fn collect_pass(&mut self) -> Result<Step>;
-    fn cluster_pass(&mut self) -> Result<Step>;
     fn shrink(&mut self) -> Result<u64>;
     fn reprofile(&mut self, to: crate::container::Profile) -> Result<()>;
     fn set_profile(&mut self, to: crate::container::Profile) -> Result<()>;
@@ -33,23 +32,10 @@ impl SpaceApi for Engine {
         Ok(if before == after && self.pick_compaction()?.is_none() { Step::Done } else { Step::More })
     }
 
+    /// 04 §6.8 collection, run by the maintenance loop to completion.
     fn collect_pass(&mut self) -> Result<Step> {
         self.collect()?;
-        Ok(if self.locality_debt() * 100.0 <= self.sb.locality_debt_pct as f64 {
-            Step::Done
-        } else {
-            Step::More
-        })
-    }
-
-    /// §5's `cluster()` — drive `locality_debt` back under its bound.
-    fn cluster_pass(&mut self) -> Result<Step> {
-        self.collect_while_over_debt(1)?;
-        Ok(if self.locality_debt() * 100.0 <= self.sb.locality_debt_pct as f64 {
-            Step::Done
-        } else {
-            Step::More
-        })
+        Ok(Step::Done)
     }
 
     /// `01-container.md` §6 — relocate live extents downward and truncate.

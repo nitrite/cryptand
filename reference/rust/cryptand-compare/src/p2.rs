@@ -5,6 +5,7 @@
 //! overwrites, one barrier (no fsync) every 100k ops. Device bytes come from
 //! the kernel (Darwin: whole-disk IOBlockStorageDriver bytes, box idle; Linux:
 //! `/proc/self/io` write_bytes), not the file size. ENGINE: cryptand|fjall|rocksdb.
+//! `P2_COMPRESSIBLE=1` makes each value a random quarter repeated.
 
 use std::time::Instant;
 
@@ -49,8 +50,50 @@ fn key(i: u64) -> Vec<u8> {
     cryptand::cke::encode(&Value::NitriteId((1_767_225_600_000i64 * 4_194_304) + (i as i64) * 4096 + 1)).unwrap()
 }
 
+const WORDS: [&str; 32] = [
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima",
+    "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey",
+    "xray", "yankee", "zulu", "red", "green", "blue", "amber", "silver", "violet",
+];
+
+/// P2_JSON=1, G1's compressible corpus, the same bytes as Dart's tool/p2
+/// (0ed3bf0): a JSON-like document cut to `len` bytes; LZ4 stores 0.593 of
+/// it at 1000 B. Per item, five xorshift draws a, b, c, e, f: sku = low 32
+/// bits of a as 8 hex, qty = b % 100, price = (c % 1000).((c >> 32) % 100,
+/// 2 digits), tag = WORDS[e % 32], note = WORDS[f % 32] WORDS[(f >> 32) % 32].
+fn json_doc(i: u64, rev: u64, len: usize, buf: &mut Vec<u8>) {
+    use std::fmt::Write;
+    let mut s = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ rev.wrapping_mul(0xD1B5_4A32_D192_ED03)) | 1;
+    let mut r = || {
+        s = next(s);
+        s
+    };
+    let mut d = String::with_capacity(len + 200);
+    write!(d, "{{\"_id\":{i},\"rev\":{rev},\"items\":[").unwrap();
+    while d.len() < len {
+        let (a, b, c, e, f) = (r(), r(), r(), r(), r());
+        write!(
+            d,
+            "{{\"sku\":\"{:08x}\",\"qty\":{},\"price\":{}.{:02},\"tag\":\"{}\",\"note\":\"{} {}\"}},",
+            a as u32,
+            b % 100,
+            c % 1000,
+            (c >> 32) % 100,
+            WORDS[(e % 32) as usize],
+            WORDS[(f % 32) as usize],
+            WORDS[((f >> 32) % 32) as usize]
+        )
+        .unwrap();
+    }
+    buf.clear();
+    buf.extend_from_slice(&d.as_bytes()[..len]);
+}
+
 /// Incompressible bytes, different per (key, revision).
 fn value(i: u64, rev: u64, len: usize, buf: &mut Vec<u8>) {
+    if std::env::var_os("P2_JSON").is_some() {
+        return json_doc(i, rev, len, buf);
+    }
     buf.clear();
     let mut s = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ rev.wrapping_mul(0xD1B5_4A32_D192_ED03)) | 1;
     while buf.len() < len {
@@ -58,12 +101,23 @@ fn value(i: u64, rev: u64, len: usize, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&s.to_le_bytes());
     }
     buf.truncate(len);
+    // P2_COMPRESSIBLE=1: a random quarter, repeated, so LZ4 stores ~1/4 (G1's
+    // compressible corpus).
+    if std::env::var_os("P2_COMPRESSIBLE").is_some() {
+        let q = (len / 4).max(1);
+        for j in q..len {
+            buf[j] = buf[j % q];
+        }
+    }
 }
 
 trait Kv {
     fn put(&mut self, k: &[u8], i: u64, v: &[u8]);
     fn barrier(&mut self);
     fn stats(&self) -> String {
+        String::new()
+    }
+    fn free_report(&self) -> String {
         String::new()
     }
 }
@@ -75,7 +129,7 @@ impl Kv for C {
         self.0.put(TREE, &k, v).unwrap();
     }
     fn barrier(&mut self) {
-        self.0.flush().unwrap();
+        // os: no step D here; the engine flushes when the memtable is over budget.
         self.0.commit(Durability::Os).unwrap();
         for ev in self.0.events.drain(..) {
             if let cryptand::engine::StoreEvent::Compacted { from, to, bytes } = ev {
@@ -89,7 +143,81 @@ impl Kv for C {
         let c = &self.0.counters;
         let f = std::fs::metadata(&self.1).map(|m| m.len()).unwrap_or(0);
         let lv: String = self.2.iter().map(|((a, b), (n, by))| format!(" L{a}->L{b}:{n}/{}MB", by >> 20)).collect();
-        format!(" vlog={} keyidx={} gc={} file={f}{lv}", c.write_amp_value, c.write_amp_key_index, c.write_amp_gc)
+        let w = &self.0.pager.written_by_kind;
+        let (used, live) = self.0.space_used_and_live();
+        let ps = self.0.pager.page_size as u64;
+        let free = self.0.pager.free_pages() * ps;
+        // G2: is the free space reusable now, or waiting for a superblock?
+        let min = self.0.pager.min_retained_commit;
+        let (reusable, waiting) = self.0.pager.free_list().iter().fold((0, 0), |(r, w), x| {
+            if x.commit_id <= min { (r + x.pages as u64 * ps, w) } else { (r, w + x.pages as u64 * ps) }
+        });
+        let pages = self.0.pager.page_count * ps;
+        let free_extents = self.0.pager.free_list().len();
+        // G3: what the process holds now, against what the engine accounts.
+        let rss_kb: u64 = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        format!(
+            " vlog={} keyidx={} gc={} file={f}{lv} | dev_vlog_user={} dev_gc={} dev_flush={} dev_compaction={} dev_cow={} dev_superblock={} used={used} free={free} free_reusable={reusable} free_waiting={waiting} free_extents={free_extents} pages_bytes={pages} L={live} rss_mb={} cache_mb={} memtable_mb={} syncs={} synced_sb={}",
+            c.write_amp_value, c.write_amp_key_index, c.write_amp_gc, w[1], w[2], w[3], w[4], w[0], w[5],
+            rss_kb >> 10, self.0.page_cache_resident_bytes() >> 20, self.0.memtable_cell_bytes() >> 20,
+            self.0.pager.sync_calls, self.0.pager.synced_superblocks
+        )
+    }
+    fn free_report(&self) -> String {
+        self.free_histogram()
+    }
+}
+
+impl C {
+    /// G2, in Dart's tool/p2 format: free extents in power-of-two size
+    /// buckets, reclaimable share, free pages in the last 10% of page_count,
+    /// what ends at page_count, and the space figures.
+    fn free_histogram(&self) -> String {
+        let e = &self.0;
+        let p = &e.pager;
+        let (end, min) = (p.page_count, p.min_retained_commit);
+        let ps = p.page_size as u64;
+        let mut hist = std::collections::BTreeMap::<u32, (u64, u64)>::new();
+        let (mut total, mut reclaimable, mut last10) = (0u64, 0u64, 0u64);
+        let mut tail = None;
+        for x in p.free_list() {
+            let n = x.pages as u64;
+            let h = hist.entry(63 - n.leading_zeros()).or_default();
+            h.0 += 1;
+            h.1 += n;
+            total += n;
+            if x.commit_id <= min {
+                reclaimable += n;
+            }
+            let lo = x.start_page.max(end - end / 10);
+            last10 += (x.start_page + n).saturating_sub(lo);
+            if x.start_page + n == end {
+                tail = Some(format!("free extent {n} pages, {}", if x.commit_id <= min { "reclaimable" } else { "pinned" }));
+            }
+        }
+        let tail = tail.unwrap_or_else(|| match e.vlog_stats.iter().find(|(_, v)| v.start_page + v.pages as u64 == end) {
+            Some((id, v)) => format!("vlog segment {id} ({} pages, {})", v.pages, if v.sealed { "sealed" } else { "open" }),
+            None => "other".into(),
+        });
+        let mut out: String = hist
+            .iter()
+            .map(|(b, (c, n))| format!("free_hist pages=[{},{}) count={c} pages_total={n}\n", 1u64 << b, 1u64 << (b + 1)))
+            .collect();
+        let (used, live) = e.space_used_and_live();
+        let raw = live - e.sb.live_key_bytes;
+        out += &format!(
+            "free_total={total} reclaimable={reclaimable} in_last_10pct={last10} page_count={end} tail=\"{tail}\"\nL={live} live_raw={raw} live_key_bytes={} used={used} space_bound={} free={}",
+            e.sb.live_key_bytes,
+            e.space_levels().1,
+            total * ps
+        );
+        out
     }
 }
 
@@ -129,10 +257,10 @@ fn main() {
             if let Ok(f) = std::env::var("P2_FANOUT") {
                 e.policy.fanout = f.parse().unwrap();
             }
-            // Experiment knob: P2_VLOG_MIN sets this database's stored vlog_min (spec cap page/4).
-            if let Ok(m) = std::env::var("P2_VLOG_MIN") {
-                e.sb.vlog_min = m.parse().unwrap();
-                cryptand::limits::check_vlog_min(e.sb.vlog_min, e.sb.page_size()).unwrap();
+            // Experiment knob: P2_INLINE_MAX sets this database's stored inline_max (spec cap page/4).
+            if let Ok(m) = std::env::var("P2_INLINE_MAX") {
+                e.sb.inline_max = m.parse().unwrap();
+                cryptand::limits::check_inline_max(e.sb.inline_max, e.sb.page_size()).unwrap();
             }
             Box::new(C(e, path.join("db.cff"), Default::default()))
         }
@@ -206,6 +334,7 @@ fn main() {
     }
     db.barrier();
     report(&*db, "final", n + total, logical, &t);
+    println!("{}", db.free_report());
     drop(db);
     let dev = device_written(true) - dev0;
     println!(

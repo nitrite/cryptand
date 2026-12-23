@@ -424,9 +424,8 @@ fn an_empty_array_has_no_entries_and_an_unresolved_traversal_is_null() {
     assert_eq!(index::entry_values(&keys[0]).unwrap().0, vec![Value::Null]);
 }
 
-/// F-194. Between a host's commits a compaction's frees were never reusable,
-/// so every output grew the file. A finished compaction is now published by
-/// the next whole collection write.
+/// F-194, as ruled in 83b9c5c: a publish inside the maintenance loop writes
+/// no superblock; the host's next commit carries it.
 #[test]
 fn a_compaction_is_published_after_the_write_it_ended_in() {
     let (_t, mut db) = db("f194", Profile::Desktop);
@@ -434,9 +433,6 @@ fn a_compaction_is_published_after_the_write_it_ended_in() {
     let start = db.engine.sb.commit_id;
     let mut n = 0i64;
     for _ in 0..12 {
-        if db.engine.sb.commit_id != start {
-            break;
-        }
         for _ in 0..50 {
             n += 1;
             c.insert(&mut db.engine, &doc(n, vec![("v", i32v(n as i32))])).unwrap();
@@ -446,7 +442,9 @@ fn a_compaction_is_published_after_the_write_it_ended_in() {
     }
     n += 1;
     c.insert(&mut db.engine, &doc(n, vec![])).unwrap();
-    assert!(db.engine.sb.commit_id > start, "no host commit, yet a superblock names the compaction");
+    assert_eq!(db.engine.sb.commit_id, start, "a loop publish wrote a superblock");
+    db.commit(Durability::Sync).unwrap();
+    assert!(db.engine.sb.commit_id > start);
     for i in 1..=n {
         assert!(c.get(&mut db.engine, i).unwrap().is_some());
     }

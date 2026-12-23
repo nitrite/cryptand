@@ -20,12 +20,9 @@ use std::process::{Command, Output};
 
 /// The binary Cargo just built, beside this test's own executable.
 fn bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test exe");
-    p.pop(); // deps/
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("cryptand")
+    // Cargo builds the binary for integration tests and names it here; the
+    // path next to the test exe moved with cargo 1.100's build-dir layout.
+    PathBuf::from(env!("CARGO_BIN_EXE_cryptand"))
 }
 
 /// Held while a test holds a database open in this process, and around each
@@ -77,7 +74,7 @@ fn populated(dir: &Path, name: &str) -> PathBuf {
                 ("_id".into(), Value::NitriteId(i)),
                 ("city".into(), Value::Str(if i % 2 == 0 { "delhi" } else { "kolkata" }.into())),
                 ("age".into(), Value::int(NumType::I64, (20 + i % 50) as i128)),
-                // Past `vlog_min` on desktop (256 B), so the value log is
+                // Past `inline_max` on desktop (256 B), so the value log is
                 // exercised too and `dump`'s liveness section has something to
                 // report.
                 ("bio".into(), Value::Str("x".repeat(400))),
@@ -192,7 +189,7 @@ fn verify_reports_a_clean_database_and_says_what_it_checked() {
     let dir = tmp("verify");
     let path = populated(&dir, "db.cryptand");
     let o = run(&["verify", path.to_str().unwrap()]);
-    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    assert!(o.status.success(), "stderr: {} stdout: {}", stderr(&o), stdout(&o));
     let out = stdout(&o);
     assert!(out.contains("segments"), "{out}");
     assert!(out.contains("entries"), "{out}");

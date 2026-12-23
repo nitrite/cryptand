@@ -81,10 +81,10 @@ fn editing_the_superblock_is_reported_as_tampering_not_corruption() {
 #[test]
 fn a_flipped_ciphertext_byte_fails_its_tag_not_merely_its_checksum() {
     let (t, mut e) = encrypted("tamper-page");
-    // Above `vlog_min`, so the value is a value-log record and the tag under
+    // Above `inline_max`, so the value is a value-log record and the tag under
     // test is the record's. Sized off the superblock rather than off a literal
     // — the cut-off is a quarter page now (`12-profiles.md` §2.5).
-    let big = vec![5u8; e.sb.vlog_min as usize + 512];
+    let big = vec![5u8; e.sb.inline_max as usize + 512];
     e.put(T, &Value::NitriteId(1), &big).unwrap();
     e.close(true).unwrap();
 
@@ -122,8 +122,8 @@ fn no_nonce_is_ever_issued_twice_across_repeated_crashes() {
         e.sb.set_feature(feature::CIPHER, true);
         e.keys = Some(KeyRing::from_master(master, e.sb.database_uuid, 0));
         e.commit(Durability::Sync).unwrap();
-        // Above `vlog_min` — see the note in `operations_test`.
-        let big = vec![1u8; e.sb.vlog_min as usize + 512];
+        // Above `inline_max` — see the note in `operations_test`.
+        let big = vec![1u8; e.sb.inline_max as usize + 512];
         for i in 0..40i64 {
             e.put(T, &Value::NitriteId(i), &big).unwrap();
         }
@@ -138,7 +138,7 @@ fn no_nonce_is_ever_issued_twice_across_repeated_crashes() {
     for round in 1..4i64 {
         let mut e = Engine::open(&t.path, Some(&raw_key)).unwrap();
         floors.push(e.sb.next_nonce);
-        let big = vec![2u8; e.sb.vlog_min as usize + 512];
+        let big = vec![2u8; e.sb.inline_max as usize + 512];
         for i in 0..40i64 {
             e.put(T, &Value::NitriteId(round * 1000 + i), &big).unwrap();
         }
@@ -161,7 +161,7 @@ fn no_nonce_is_ever_issued_twice_across_repeated_crashes() {
             let at = s.start_page * 8192 + cryptand::vlog::DATA_OFFSET as u64 + off;
             let want = ((s.bytes - off) as usize).min(1 << 16);
             let raw = e.pager.read_at(at, want).unwrap();
-            let rec = cryptand::vlog::decode_record(&raw, true).unwrap();
+            let rec = cryptand::vlog::decode_record(e.vlog_seed_of(s.segment_id).unwrap(), &raw, true).unwrap();
             let nonce = rec.nonce.unwrap();
             assert!(seen.insert(nonce), "value-log nonce {nonce} was issued twice");
             off += rec.total_len as u64;
@@ -479,7 +479,7 @@ fn structure_aware_fuzzing_never_crashes_hangs_or_over_allocates() {
 #[test]
 fn no_inline_value_or_key_survives_in_the_clear() {
     let (t, mut e) = encrypted("cleartext");
-    // Below `vlog_min` (256 B on desktop), so these never reach the value log:
+    // Below `inline_max` (256 B on desktop), so these never reach the value log:
     // they live in a segment leaf cell, which is page payload.
     for i in 0..80i64 {
         e.put(T, &Value::Str(format!("KEYNEEDLE-{i:04}")), b"VALUENEEDLE").unwrap();
@@ -716,9 +716,9 @@ fn the_nonce_floor_publish_never_rewrites_the_live_slot() {
     e.put(16, &Value::NitriteId(1), b"x").unwrap();
     e.close(true).unwrap();
     let live = e.sb.commit_id;
+    // 01 §1 (CFF 2.0): the slot is chosen by S, not by commit_id parity.
+    let at = e.pager.last_slot * e.pager.page_size;
     drop(e);
-    let ps = 8192usize;
-    let at = if live % 2 == 1 { 0 } else { ps };
     let before = std::fs::read(&t.path).unwrap()[at..at + 4096].to_vec();
     let e = Engine::open(&t.path, Some(&[5u8; 32])).unwrap();
     assert!(e.sb.commit_id > live, "the floor publish should be a new commit");
@@ -743,7 +743,7 @@ fn a_value_log_segment_from_a_crashed_session_is_sealed_not_reappended() {
     let t = TempDb::new("reappend");
     let key = [4u8; 32];
     let mut e = Engine::create_encrypted(&t.path, Profile::Desktop, &key, 0, 0, 0, 0).unwrap();
-    let big = vec![1u8; e.sb.vlog_min as usize + 512];
+    let big = vec![1u8; e.sb.inline_max as usize + 512];
     e.put(T, &Value::NitriteId(1), &big).unwrap();
     e.flush().unwrap();
     e.commit(Durability::Sync).unwrap();
@@ -801,7 +801,7 @@ fn nonce_exhaustion_is_an_error_never_a_wrap() {
         e.commit(Durability::Sync).unwrap();
     }
     let mut e = Engine::open(&t.path, Some(&raw_key)).unwrap();
-    let big = vec![9u8; e.sb.vlog_min as usize + 512];
+    let big = vec![9u8; e.sb.inline_max as usize + 512];
     let mut r = Ok(());
     for i in 0..64i64 {
         r = e.put(T, &Value::NitriteId(i), &big).and_then(|_| e.flush()).map(|_| ());

@@ -10,7 +10,7 @@
 use cryptand::cke;
 use cryptand::container::{Durability, Profile};
 use cryptand::engine::{Engine, Snapshot};
-use cryptand::txn::{Isolation, Transaction};
+use cryptand::txn::Transaction;
 use cryptand::Value;
 use serde_json::Value as J;
 use sha2::{Digest, Sha256};
@@ -135,11 +135,28 @@ impl Run {
         }
     }
 
+    /// 10 §6.1: a writer that waits at the space row's hard bound is outside
+    /// trace determinism, so a vector that waits, or is over the bound, fails.
+    fn hard_bound(&mut self) -> Result<(), String> {
+        if self.e.counters.space_waits > 0 {
+            return Err("a writer waited at the hard space bound".into());
+        }
+        let (used, live) = self.e.space_used_and_live();
+        let (_, bound) = self.e.space_levels();
+        if used > bound {
+            return Err(format!("writer at the hard space bound: used={used} bound={bound} live={live}"));
+        }
+        Ok(())
+    }
+
     fn step(&mut self, j: &J) -> Result<(), String> {
         let at = |s: &Self| j["at"].as_u64().map(|id| s.snaps.get(&id).cloned().ok_or(INVALID));
         let bound = |f: &str| j[f].as_str().map(unhex);
         match j["op"].as_str().ok_or("no op")? {
-            "put" | "del" => self.apply_write(j, None)?,
+            "put" | "del" => {
+                self.apply_write(j, None)?;
+                self.hard_bound()?;
+            }
             "range_del" => {
                 let t = j["t"].as_u64().unwrap() as u32;
                 let (lo, hi) = (bound("lo").unwrap(), bound("hi").unwrap());
@@ -149,11 +166,12 @@ impl Run {
                     .map_err(|e| format!("range_del: {e}"))?;
             }
             "batch" => {
-                let mut tx = Transaction::begin(&mut self.e, Isolation::Snapshot).unwrap();
+                // A write batch, as Java's Engine.Batch and Dart's: staged into
+                // the memtable, not an engine commit (no maintenance runs).
                 for w in j["ops"].as_array().unwrap() {
-                    self.apply_write(w, Some(&mut tx))?;
+                    self.apply_write(w, None)?;
                 }
-                tx.commit(&mut self.e, Durability::None).map_err(|e| format!("batch commit: {e}"))?;
+                self.hard_bound()?;
             }
             "get" => {
                 let t = j["t"].as_u64().unwrap() as u32;
@@ -198,7 +216,7 @@ impl Run {
                     "sync" => Durability::Sync,
                     _ => Durability::Full,
                 };
-                self.e.flush().map_err(|e| format!("flush: {e}"))?;
+                // 10 §2: the engine forces step D for sync/full only.
                 self.e.commit(d).map_err(|e| format!("commit: {e}"))?;
             }
             "checkpoint" => {
@@ -238,7 +256,7 @@ impl Run {
                 use cryptand::backup::{Backup, BackupMode};
                 let dest = self.path.with_extension("bak");
                 let _ = std::fs::remove_file(&dest);
-                let mode = if self.encrypted { BackupMode::CiphertextCopy } else { BackupMode::Plain };
+                let mode = if self.e.sb.cipher != 0 { BackupMode::CiphertextCopy } else { BackupMode::Plain };
                 self.e.backup(&dest, mode).map_err(|e| format!("backup: {e}"))?;
             }
             "erase" if self.encrypted => {
@@ -251,10 +269,9 @@ impl Run {
                 if !self.snaps.is_empty() {
                     return Err(INVALID.into());
                 }
-                self.e.flush().map_err(|e| format!("reopen flush: {e}"))?;
                 self.e.commit(Durability::Sync).map_err(|e| format!("reopen commit: {e}"))?;
                 self.e.close(true).map_err(|e| format!("close: {e}"))?;
-                let key = self.encrypted.then_some(&KEY[..]);
+                let key = (self.e.sb.cipher != 0).then_some(&KEY[..]);
                 self.e = Engine::open(&self.path, key).map_err(|e| format!("open: {e}"))?;
                 self.e.now_ms = Some(self.clock);
                 self.digest_check()?;
@@ -296,16 +313,29 @@ const TRACED: [&str; 6] = ["commit", "checkpoint", "compact", "gc", "shrink", "r
 
 /// One trace line (`conformance/trace/README.md`): the manifest in tree-6 order, then the
 /// value-log segments not yet retired, by id.
-fn layout(e: &mut Engine, line: usize) -> Result<String, String> {
+/// `"layout":1` adds `:PAGES` to each item (extent size; positions are not normative).
+fn layout(e: &mut Engine, line: usize, placed: bool) -> Result<String, String> {
     let mut s = format!("@{line} lsm");
     for r in e.manifest.all(&mut e.pager).map_err(|x| format!("manifest: {x}"))? {
         s += &format!(" {}:{}.{}:{}-{}:{}", r.segment_id, r.level, r.group, hexs(&r.min_key), hexs(&r.max_key), r.entries);
+        if placed {
+            s += &format!(":{}", r.pages);
+        }
     }
     s += " vlog";
     for (id, v) in e.vlog_stats.iter().filter(|(_, v)| !v.retired()) {
         s += &format!(" {id}:{}:{}", v.bytes, v.live_bytes);
+        if placed {
+            s += &format!(":{}", v.pages);
+        }
     }
     Ok(s)
+}
+
+/// The header options that change how a log replays (`"half"`); `"layout"`
+/// only changes what a trace prints.
+fn header_opts(h: &J) {
+    gen::HALF.store(h["half"] == 1, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> Result<String, String> {
@@ -314,6 +344,8 @@ fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> 
     if h["oplog"] != 1 {
         return Err("line 1: not an oplog v1".into());
     }
+    header_opts(&h);
+    let placed = h["layout"] == 1;
     let profile = match h["profile"].as_str().unwrap_or("desktop") {
         "mobile" => Profile::Mobile,
         "tablet" => Profile::Tablet,
@@ -331,6 +363,10 @@ fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> 
     .map_err(|e| format!("create: {e}"))?;
     let trees = h["trees"].as_u64().unwrap_or(1) as u32;
     let seen_visible = e.visible_seq;
+    let mut e = e;
+    // The model's clock starts at 0; the engine's must too, or maintenance
+    // (which drops expired rows) reads the wall clock until the first ttl_advance.
+    e.now_ms = Some(0);
     let mut r = Run { path: path.clone(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false };
     let out = (|| {
         for (n, l) in lines.enumerate() {
@@ -338,7 +374,7 @@ fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> 
             r.step(&j).map_err(|e| format!("line {}: {} — {e}", n + 2, j["op"]))?;
             if let Some(t) = trace.as_deref_mut() {
                 if TRACED.contains(&j["op"].as_str().unwrap_or("")) {
-                    t.push(layout(&mut r.e, n + 2)?);
+                    t.push(layout(&mut r.e, n + 2, placed)?);
                 }
             }
             if r.erased {
@@ -380,6 +416,7 @@ fn model_apply(m: &mut Model, clock: &mut u64, j: &J) {
 fn hop(log: &str, db: &Path, from: usize, to: usize) -> Result<String, String> {
     let lines: Vec<&str> = log.lines().collect();
     let h: J = serde_json::from_str(lines[0]).map_err(|e| format!("line 1: {e}"))?;
+    header_opts(&h);
     let profile = match h["profile"].as_str().unwrap_or("desktop") {
         "mobile" => Profile::Mobile,
         "tablet" => Profile::Tablet,
@@ -401,6 +438,10 @@ fn hop(log: &str, db: &Path, from: usize, to: usize) -> Result<String, String> {
     e.now_ms = Some(clock);
     let trees = h["trees"].as_u64().unwrap_or(1) as u32;
     let seen_visible = e.visible_seq;
+    let mut e = e;
+    // The model's clock starts at 0; the engine's must too, or maintenance
+    // (which drops expired rows) reads the wall clock until the first ttl_advance.
+    e.now_ms = Some(0);
     let mut r = Run { path: db.to_path_buf(), encrypted, e, committed: model.clone(), model, snaps: HashMap::new(), clock, trees, seen_visible, erased: false };
     let out = (|| {
         r.digest_check().map_err(|e| format!("at open: {e}"))?;
@@ -418,6 +459,7 @@ fn hop(log: &str, db: &Path, from: usize, to: usize) -> Result<String, String> {
 
 fn header(log: &str) -> Result<(Profile, bool, u32), String> {
     let h: J = serde_json::from_str(log.lines().next().ok_or("empty log")?).map_err(|e| format!("line 1: {e}"))?;
+    header_opts(&h);
     let profile = match h["profile"].as_str().unwrap_or("desktop") {
         "mobile" => Profile::Mobile,
         "tablet" => Profile::Tablet,
@@ -445,6 +487,10 @@ fn torture_child(log: &str, db: &Path) -> Result<(), String> {
         .map_err(|e| format!("create: {e}"))?;
     println!("created"); // before this, a kill may leave a file that is not yet a database
     let seen_visible = e.visible_seq;
+    let mut e = e;
+    // The model's clock starts at 0; the engine's must too, or maintenance
+    // (which drops expired rows) reads the wall clock until the first ttl_advance.
+    e.now_ms = Some(0);
     let mut r = Run { path: db.to_path_buf(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false };
     for (n, l) in log.lines().enumerate().skip(1) {
         let j: J = serde_json::from_str(l).map_err(|e| format!("line {}: {e}", n + 1))?;
@@ -490,6 +536,10 @@ fn torture_check(log: &str, db: &Path, ack: usize) -> Result<usize, String> {
     }
     let (mut model, mut clock) = (Model::new(), 0);
     let seen_visible = e.visible_seq;
+    let mut e = e;
+    // The model's clock starts at 0; the engine's must too, or maintenance
+    // (which drops expired rows) reads the wall clock until the first ttl_advance.
+    e.now_ms = Some(0);
     let mut r = Run { path: db.to_path_buf(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false };
     let mut last_err = String::new();
     for p in 1..=lines.len() {

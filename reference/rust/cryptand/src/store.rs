@@ -59,7 +59,7 @@ pub struct Shared {
     /// Read once at open. §2.2 forbids a database-wide lock on the write path,
     /// and taking the engine lock per `put` merely to read a superblock field
     /// would be exactly that.
-    pub vlog_min: u32,
+    pub inline_max: u32,
 }
 
 impl Shared {
@@ -100,7 +100,7 @@ impl Store {
             woken: Condvar::new(),
             stop: AtomicBool::new(false),
             commits: AtomicU64::new(0),
-            vlog_min: engine.sb.vlog_min,
+            inline_max: engine.sb.inline_max,
         });
         Ok(Store { shared, engine: Arc::new(Mutex::new(engine)), committer: None, durability: Durability::Sync })
     }
@@ -128,7 +128,7 @@ impl Store {
         self.shared.issued.fetch_add(rows.len() as u64, Ordering::SeqCst);
         for (i, (cke_key, value)) in encoded.into_iter().enumerate() {
             let seq = base + i as u64;
-            let entry = self.value_entry(tree, &cke_key, value)?;
+            let entry = self.value_entry(tree, seq, &cke_key, value)?;
             let ik = internal_key(tree, &cke_key, seq, op::PUT);
             self.insert(ik, entry);
         }
@@ -145,7 +145,7 @@ impl Store {
         let entry = if op_code == op::DELETE {
             MemEntry { value_kind: value_kind::EMPTY, value: Vec::new(), expiry_ms: None }
         } else {
-            self.value_entry(tree, &cke_key, value)?
+            self.value_entry(tree, seq, &cke_key, value)?
         };
         // Step 5: publish into shard h(key) % shards.
         let ik = internal_key(tree, &cke_key, seq, op_code);
@@ -156,11 +156,11 @@ impl Store {
         Ok(seq)
     }
 
-    /// §2 step 3 — values at or above `vlog_min` are reserved and written
+    /// §2 step 3 — values at or above `inline_max` are reserved and written
     /// directly; the writer keeps a 16-byte pointer. The engine lock is taken
     /// only for the reservation bookkeeping, never for the value bytes.
-    fn value_entry(&self, tree: u32, cke_key: &[u8], value: &[u8]) -> Result<MemEntry> {
-        if !crate::vlog::separate(value.len(), self.shared.vlog_min, false) {
+    fn value_entry(&self, tree: u32, seq: u64, cke_key: &[u8], value: &[u8]) -> Result<MemEntry> {
+        if !crate::vlog::separate(value.len(), self.shared.inline_max, false) {
             return Ok(MemEntry {
                 value_kind: value_kind::INLINE,
                 value: value.to_vec(),
@@ -168,14 +168,14 @@ impl Store {
             });
         }
         let mut e = self.engine.lock().unwrap();
-        let p = e.append_value(tree, cke_key, value, crate::vlog::Heat::First)?;
+        let p = e.append_value(tree, seq, cke_key, value)?;
         Ok(MemEntry { value_kind: value_kind::VLOG, value: p.encode().to_vec(), expiry_ms: None })
     }
 
     fn insert(&self, ik: Vec<u8>, e: MemEntry) {
         let s = self.shared.shard_of(user_part(&ik));
         let mut shard = self.shared.shards[s].lock().unwrap();
-        shard.bytes += ik.len() + e.value.len() + 16;
+        shard.bytes += ik.len() + crate::maint::cell_len(&e);
         shard.rows.insert(ik, e);
     }
 
@@ -203,6 +203,7 @@ impl Store {
         let complete = self.shared.landed.load(Ordering::SeqCst) >= issued;
         let mut e = self.engine.lock().unwrap();
         e.next_seq = e.next_seq.max(self.shared.next_seq.load(Ordering::SeqCst));
+        drained.sort_by_key(|(ik, _)| crate::segment::parse_internal_key(ik).map(|k| k.seq).unwrap_or(0));
         for (ik, v) in drained {
             e.adopt(ik, v);
         }
@@ -243,6 +244,7 @@ impl Store {
                 let complete = shared.landed.load(Ordering::SeqCst) >= issued;
                 let Ok(mut e) = engine.lock() else { break };
                 e.next_seq = e.next_seq.max(shared.next_seq.load(Ordering::SeqCst));
+                drained.sort_by_key(|(ik, _)| crate::segment::parse_internal_key(ik).map(|k| k.seq).unwrap_or(0));
                 for (ik, v) in drained {
                     e.adopt(ik, v);
                 }
@@ -257,9 +259,7 @@ impl Store {
                 }
                 shared.visible_seq.store(e.visible_seq, Ordering::SeqCst);
                 shared.commits.fetch_add(1, Ordering::SeqCst);
-                // Compaction runs here, concurrently with writes and never
-                // behind the write path.
-                let _ = e.maybe_compact(None);
+                // The commit above ran the maintenance loop (10 §6.2).
                 drop(e);
                 shared.woken.notify_all();
             }
@@ -345,7 +345,12 @@ impl Store {
 
 impl Engine {
     /// Takes one already-sequenced row from a `Store` shard.
+    /// 10 §2 step A': the committer applies drained rows **in seq order**,
+    /// moving the counters exactly as the single-writer path does.
     pub fn adopt(&mut self, ik: Vec<u8>, e: MemEntry) {
+        if let Err(err) = self.account_adopted(&ik, &e) {
+            debug_assert!(false, "counter accounting failed: {err}");
+        }
         self.adopt_entry(ik, e);
     }
 }

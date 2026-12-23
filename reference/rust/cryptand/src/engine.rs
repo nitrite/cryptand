@@ -30,41 +30,10 @@ use crate::segment::{
 };
 use crate::value::{NumType, Value};
 use crate::vlog::{
-    self, encode_record, Heat, Tier, VlogHead, VlogPointer, VlogRecord, VlogStats, DATA_OFFSET,
+    self, Heat, Tier, VlogHead, VlogPointer, VlogRecord, VlogStats, DATA_OFFSET,
 };
 
 /// One memtable entry, before it becomes a segment cell.
-/// F-096: a heat class's first hot segment; each next one doubles, up to `vlog_segment_bytes`.
-const FIRST_HOT_BYTES: u64 = 256 << 10;
-/// F-236: a debt pass merges at most this many cold runs ...
-const DEBT_PASS_RUNS: usize = 16;
-/// ... holding at most this many `vlog_segment_bytes` of live data.
-const DEBT_PASS_SEGMENTS: u64 = 1;
-/// F-236: a value-log walk reads its segment in pieces of this size.
-const VLOG_WALK_CHUNK: u64 = 256 << 10;
-
-/// F-236: a sequential reader over one value-log segment (`Engine::walk_next`).
-struct VlogWalk {
-    id: u64,
-    base: u64,
-    end: u64,
-    pos: u64,
-    buf: Vec<u8>,
-    buf_at: u64,
-    encrypted: bool,
-}
-
-/// A value-log segment being moved into the cold tier (§6.3, §6.8).
-struct MoveJob {
-    id: u64,
-    walk: VlogWalk,
-    scanned: bool,
-    /// Live records as `(u32be(tree) || CKE(key), value, pointer)`.
-    survivors: Vec<(Vec<u8>, Vec<u8>, VlogPointer)>,
-    next: usize,
-    written: Vec<u64>,
-}
-
 #[derive(Clone, Debug)]
 pub struct MemEntry {
     pub value_kind: u8,
@@ -184,6 +153,8 @@ pub enum StoreEvent {
     Commit { commit_id: u64, visible_seq: u64 },
     Flushed { segment_id: u64, entries: u64 },
     Compacted { from: u8, to: u8, bytes: u64 },
+    /// 04 §6.8: a value-log segment freed by collection.
+    Collected { segment_id: u64 },
     Backpressure { delay_ms: u64, bound: String },
     Closing,
     Closed,
@@ -214,6 +185,9 @@ impl LevelPolicy {
 /// §5.2 — a compaction job, decomposable into steps of at most
 /// `compaction_step_bytes`, between which it can yield.
 pub struct CompactionJob {
+    /// 01 §6 (ceff981): the S its outputs began under. Named after a later
+    /// synced superblock, they must be named by a synced one.
+    begun_s: u64,
     pub inputs: Vec<SegmentRef>,
     pub target_level: u8,
     pub target_group: u8,
@@ -228,11 +202,16 @@ pub struct CompactionJob {
     floor_seen: bool,
     builder: Option<SegmentBuilder>,
     /// F-147: placed as each one fills; only the ref is kept, not the bytes.
-    outputs: Vec<SegmentRef>,
+    pub(crate) outputs: Vec<SegmentRef>,
     cap_bytes: u64,
     pub bytes_written: u64,
     /// F-050: BLOB pointers of dropped entries, freed when the job publishes.
     dead_blobs: Vec<Vec<u8>>,
+    /// 04 §5.4: segment ids reserved at pick time, used in order.
+    pub ids: Vec<u64>,
+    next_id: usize,
+    /// 10 §6.2: every input consumed and the last output placed.
+    pub done: bool,
 }
 
 /// F-147: disjoint input segments merged as one source, read one segment at
@@ -292,6 +271,8 @@ impl CompactionJob {
 /// value, so a counter that is not measured is simply absent here.
 #[derive(Clone, Debug, Default)]
 pub struct Counters {
+    /// Times a writer waited at `space_bound` (04 §6.7, 10 §6).
+    pub space_waits: u64,
     pub bytes_written_logical: u64,
     pub bytes_written_device: u64,
     pub write_amp_value: u64,
@@ -343,7 +324,7 @@ pub struct Engine {
 
     /// §2 step 5's shards: writers to different shards never meet.
     memtable: Vec<BTreeMap<crate::compare::MemKey, MemEntry>>,
-    memtable_bytes: usize,
+    pub(crate) memtable_bytes: usize,
     pub memtable_entry_limit: usize,
     /// Nonces `arm` reserves per unit of work ([`Engine::NONCE_HEADROOM`]);
     /// tests lower it to make one unit outrun it (F-172).
@@ -375,7 +356,7 @@ pub struct Engine {
     /// Decoded tree 6 by level, valid for `manifest_cache_epoch`.
     /// When set, this handle may not write, and it performed no write when it
     /// opened. See [`Engine::open_read_only`].
-    read_only: bool,
+    pub(crate) read_only: bool,
     /// `13-operations.md` §8: this handle's side of the lock sidecar.
     mp: Option<crate::multiproc::Attached>,
     /// Range deletes currently in the memtable. See `insert_mem`.
@@ -405,25 +386,27 @@ pub struct Engine {
     /// Value-log segments: open ones by heat class, and every one's stats.
     pub vlog_open: BTreeMap<u8, u64>,
     pub vlog_cold_open: Option<u64>,
-    /// F-096: bytes the next fresh hot segment of each heat class asks for.
-    next_hot_bytes: BTreeMap<u8, u64>,
-    /// F-094: record bytes the next fresh cold segment is sized for; 0 is a full extent.
-    next_cold_bytes: u64,
     pub vlog_stats: BTreeMap<u64, VlogStats>,
     vlog_tail: BTreeMap<u64, u64>,
     /// Head byte 39 per value-log segment (04 §6.2), read once. A reader
     /// decides per segment, never from `cipher` (14 §5.2, F-073).
-    vlog_enc: HashMap<u64, bool>,
+    pub(crate) vlog_enc: HashMap<u64, bool>,
+    /// Head byte 38 (`codec`) per value-log segment, read once.
+    vlog_codec: HashMap<u64, u8>,
+    vlog_seed: HashMap<u64, u64>,
     /// Value-log segments whose tree-7 entry has changed since the last commit.
     /// `10-transactions.md` §2.3 invariant 2 puts the durable `bytes`
     /// watermark in tree 7 precisely so advancing it is an ordinary
     /// transactional write, not a rewrite of a write-once head page.
-    vlog_dirty: HashSet<u64>,
+    pub(crate) vlog_dirty: HashSet<u64>,
 
     /// §9's wall clock, injectable so a backwards jump can be tested.
     pub now_ms: Option<u64>,
 
     pub visible_seq: u64,
+    /// 10 §1: the last seq a step-D flush reached — the superblock's
+    /// `visible_seq`, which lags the in-process one under none/os.
+    pub flushed_seq: u64,
     pub next_seq: u64,
     pub(crate) live_snapshots: Vec<Snapshot>,
     written_at: HashMap<Vec<u8>, u64>,
@@ -444,6 +427,9 @@ pub struct Engine {
     committing: bool,
     pub events: Vec<StoreEvent>,
     pub durability_achieved: Durability,
+    /// 10 §7: the mode the last outer commit asked for. Commits the loop
+    /// makes (publishes, collection batches, moves) use it.
+    pub(crate) loop_durability: Durability,
     pub counters: Counters,
     pub keys: Option<KeyRing>,
     /// The rings decrypts dropped, kept while a snapshot may still read a
@@ -451,6 +437,9 @@ pub struct Engine {
     // ponytail: held until the engine is dropped; release it once no retired
     // segment remains if key lifetime after decrypt matters.
     pub(crate) read_only_keys: Vec<KeyRing>,
+    /// 14 §8.3 conversion phase, and a finish waiting for pinned segments.
+    pub(crate) conv_phase: u8,
+    pub(crate) conv_pending: bool,
     /// `(min seq, min commit_id)` over tree 8, cached; see
     /// [`Engine::refresh_checkpoint_floors`].
     checkpoint_floor: (Option<u64>, Option<u64>),
@@ -458,23 +447,24 @@ pub struct Engine {
     persisted_free: (u64, Vec<FreeExtent>),
     /// `11-conformance.md` §5 — trees whose `params.change_feed` is true.
     pub changefeed_trees: HashSet<u32>,
-    job: Option<CompactionJob>,
-    /// §6.3 (F-237): sealed hot segments a last-level compaction has passed,
-    /// promoted one at a time by `promote_step`.
-    promote_due: Vec<u64>,
-    /// The promotion in progress, resumed by each `promote_step`.
-    promoting: Option<MoveJob>,
-    /// F-241: victims of the queued space-target pass, least live last
-    /// (popped first), run by `space_step`.
-    space_due: Vec<u64>,
-    /// F-241: the space-target victim being moved.
-    spacing: Option<MoveJob>,
-    /// F-241: live bytes the space-target pass in progress has taken.
-    space_moved: u64,
-    /// F-152: bytes put since the last paced compaction step.
-    paced_bytes: u64,
-    /// F-152: compaction rate over the write rate, 4 raised to 64 by §6's x².
-    pace: f64,
+    /// 10 §6.1: maintenance credit, never persisted (0 at create/open).
+    pub(crate) credit: i128,
+    /// Logical bytes of the batch since the last commit (10 §6.1).
+    pub(crate) batch_logical: u64,
+    /// 10 §6.2: the running set, in pick order.
+    pub(crate) running: crate::maint::Running,
+    pub(crate) in_maint: bool,
+    /// `space_bound` as last computed: the writer's O(1) gate (maint.rs).
+    pub(crate) space_bound_cache: u64,
+    /// 01 §6: the next superblock first names an extent written across S.
+    pub(crate) next_sb_synced: bool,
+    /// 01 §6: `page_count` was lowered; truncate once a superblock names it.
+    tail_cut: bool,
+    /// 04 §6.8: `job.entries`, reused across collection jobs (G3).
+    pub(crate) gc_buf: Vec<crate::maint::GcEntry>,
+    /// 01 §6 (CFF 2.0): placed, unpublished job outputs: start -> (pages,
+    /// tree-1 tag, 0 until the first commit persists it as free).
+    pub(crate) held_outputs: std::collections::BTreeMap<u64, (u32, u64)>,
     closed: bool,
     /// `14-security.md` §4.1 — the session's nonce allocation cursor and
     /// the published floor it must not reach. Equal means "publish first".
@@ -549,11 +539,11 @@ impl Engine {
         let mut sb = Superblock {
             page_size_log2: pc.page_size.trailing_zeros() as u16,
             profile: pc.profile.code(),
-            vlog_min: pc.vlog_min,
+            inline_max: pc.inline_max,
             blob_threshold: pc.blob_threshold,
             vlog_segment_bytes: pc.vlog_segment_bytes,
-            vlog_space_target_pct: pc.vlog_space_target_pct,
-            locality_debt_pct: pc.locality_debt_pct,
+            space_budget_pct: pc.space_budget_pct,
+            maint_pace: pc.maint_pace,
             l0_trigger: pc.l0_trigger,
             tier_width: pc.tier_width,
             overlap_bound: pc.overlap_bound,
@@ -561,6 +551,9 @@ impl Engine {
             level_count: pc.level_count,
             memtable_shards: pc.memtable_shards,
             page_codec: pc.page_codec,
+            // 01 §2 offset 221: 0 when encrypted (14 §7).
+            value_codec: if key.is_some() { codec::NONE } else { pc.value_codec },
+            compaction_jobs: pc.compaction_jobs,
             filter_bits_upper: pc.filter_bits_upper,
             filter_bits_last: pc.filter_bits_last,
             readahead_window: pc.readahead_window,
@@ -570,7 +563,7 @@ impl Engine {
             writer_id: format!("cryptand-rust/{}", env!("CARGO_PKG_VERSION")),
             ..Default::default()
         };
-        crate::limits::check_vlog_min(sb.vlog_min, pc.page_size)?;
+        crate::limits::check_inline_max(sb.inline_max, pc.page_size)?;
         sb.database_uuid = random_uuid_v4();
         sb.set_feature(feature::CORE, true);
         let shards = pc.memtable_shards.max(1) as usize;
@@ -616,14 +609,15 @@ impl Engine {
             quarantined: IdMap::default(),
             vlog_open: BTreeMap::new(),
             vlog_cold_open: None,
-            next_hot_bytes: BTreeMap::new(),
-            next_cold_bytes: 0,
             vlog_stats: BTreeMap::new(),
             vlog_tail: BTreeMap::new(),
             vlog_enc: HashMap::new(),
+            vlog_codec: HashMap::new(),
+            vlog_seed: HashMap::new(),
             vlog_dirty: HashSet::new(),
             now_ms: None,
             visible_seq: 0,
+            flushed_seq: 0,
             next_seq: 1,
             live_snapshots: Vec::new(),
             written_at: HashMap::new(),
@@ -632,21 +626,25 @@ impl Engine {
             committing: false,
             events: Vec::new(),
             durability_achieved: Durability::None,
+            loop_durability: Durability::None,
             counters: Counters::default(),
             extent_buf: Vec::new(),
             keys: None,
             read_only_keys: Vec::new(),
+            conv_phase: 0,
+            conv_pending: false,
             checkpoint_floor: (None, None),
             persisted_free: (0, Vec::new()),
             changefeed_trees: HashSet::new(),
-            job: None,
-            promote_due: Vec::new(),
-            promoting: None,
-            space_due: Vec::new(),
-            spacing: None,
-            space_moved: 0,
-            paced_bytes: 0,
-            pace: 4.0,
+            credit: 0,
+            batch_logical: 0,
+            running: Default::default(),
+            in_maint: false,
+            space_bound_cache: 0,
+            next_sb_synced: false,
+            tail_cut: false,
+            gc_buf: Vec::new(),
+            held_outputs: Default::default(),
             closed: false,
             nonce_next: 0,
             nonce_limit: 0,
@@ -671,6 +669,7 @@ impl Engine {
             )?;
             e.sb.keyslots[..crate::security::keyslot::SIZE].copy_from_slice(&slot.encode());
             e.sb.cipher = 1;
+            e.sb.value_codec = codec::NONE;
             e.sb.set_feature(feature::CIPHER, true);
             e.keys = Some(KeyRing::from_master(master, e.sb.database_uuid, 0));
             // Before `write_store_metadata`, which is the first page write.
@@ -684,7 +683,7 @@ impl Engine {
 
     /// `01-container.md` §2.1 and `10-transactions.md` §4 — no log replay.
     pub fn open(path: &Path, key: Option<&[u8]>) -> Result<Engine> {
-        Engine::open_with(path, key, false)
+        Engine::open_with(path, key, false, None)
     }
 
     /// Opens a handle that **writes nothing**, at open or afterwards.
@@ -698,22 +697,29 @@ impl Engine {
     /// Writes are refused at [`Engine::arm`], which every write path calls, so
     /// the guarantee is one check rather than a list.
     pub fn open_read_only(path: &Path, key: Option<&[u8]>) -> Result<Engine> {
-        Engine::open_with(path, key, true)
+        Engine::open_with(path, key, true, None)
     }
 
-    fn open_with(path: &Path, key: Option<&[u8]>, read_only: bool) -> Result<Engine> {
-        let mut sb = read_superblock(path)?;
+    /// `fixed`: open at exactly this superblock, read-only, with no sidecar
+    /// — the two handles 01 §2.2's check compares.
+    fn open_with(path: &Path, key: Option<&[u8]>, read_only: bool, fixed: Option<Superblock>) -> Result<Engine> {
+        let checked = fixed.is_some();
+        let read_only = read_only || checked;
+        let mut sb = match fixed {
+            Some(sb) => sb,
+            None => choose_superblock(path, key)?,
+        };
         // `13-operations.md` §8: a reader pins its superblock in the sidecar
         // before it reads a single page of it.
-        let mp = if read_only {
-            let (a, pinned) = attach_reader(path, sb)?;
+        let mp = if read_only && !checked {
+            let (a, pinned) = attach_reader(path, sb, key)?;
             sb = pinned;
             Some(a)
         } else {
             None
         };
         sb.check_features()?;
-        crate::limits::check_vlog_min(sb.vlog_min, sb.page_size())?;
+        crate::limits::check_inline_max(sb.inline_max, sb.page_size())?;
 
         // `14-security.md` §6.1 — the downgrade, and it has to be checked
         // *before* the `cipher != 0` branch below, not inside it.
@@ -778,6 +784,17 @@ impl Engine {
         } else {
             Pager::open(path, sb.page_size(), sb.page_count)?
         };
+        let mut pager = pager;
+        for which in 0..2usize {
+            if let Some(s) = pager.read_slot(which as u8).ok().and_then(|raw| Superblock::parse(&raw).ok()) {
+                pager.slot_pages[which] = s.page_count;
+                pager.slot_ids[which] = s.commit_id;
+                pager.slot_synced[which] = s.durability_achieved >= Durability::Sync as u8;
+                if s.commit_id == sb.commit_id {
+                    pager.last_slot = which;
+                }
+            }
+        }
         let pc = ProfileConstants::from_superblock(&sb);
         let shards = sb.memtable_shards.max(1) as usize;
         let mut e = Engine {
@@ -822,14 +839,15 @@ impl Engine {
             quarantined: IdMap::default(),
             vlog_open: BTreeMap::new(),
             vlog_cold_open: None,
-            next_hot_bytes: BTreeMap::new(),
-            next_cold_bytes: 0,
             vlog_stats: BTreeMap::new(),
             vlog_tail: BTreeMap::new(),
             vlog_enc: HashMap::new(),
+            vlog_codec: HashMap::new(),
+            vlog_seed: HashMap::new(),
             vlog_dirty: HashSet::new(),
             now_ms: None,
             visible_seq: sb.visible_seq,
+            flushed_seq: sb.visible_seq,
             next_seq: sb.next_seq,
             live_snapshots: Vec::new(),
             written_at: HashMap::new(),
@@ -838,27 +856,31 @@ impl Engine {
             committing: false,
             events: Vec::new(),
             durability_achieved: Durability::from_code(sb.durability_achieved),
+            loop_durability: Durability::from_code(sb.durability_achieved),
             counters: Counters::default(),
             extent_buf: Vec::new(),
             keys,
             read_only_keys: Vec::new(),
+            conv_phase: 0,
+            conv_pending: false,
             checkpoint_floor: (None, None),
             persisted_free: (0, Vec::new()),
             changefeed_trees: HashSet::new(),
-            job: None,
-            promote_due: Vec::new(),
-            promoting: None,
-            space_due: Vec::new(),
-            spacing: None,
-            space_moved: 0,
-            paced_bytes: 0,
-            pace: 4.0,
+            credit: 0,
+            batch_logical: 0,
+            running: Default::default(),
+            in_maint: false,
+            space_bound_cache: 0,
+            next_sb_synced: false,
+            tail_cut: false,
+            gc_buf: Vec::new(),
+            held_outputs: Default::default(),
             closed: false,
             nonce_next: 0,
             nonce_limit: 0,
             sb,
         };
-        e.pager.min_retained_commit = e.sb.min_retained_commit;
+        e.pager.set_floor(e.sb.min_retained_commit);
         if read_only {
             e.pager.read_ceiling = e.sb.commit_id;
         }
@@ -892,9 +914,7 @@ impl Engine {
         // this changed on every run.
         if !read_only {
             e.attach_writer();
-            if e.sb.cipher != 0 {
-                e.publish_nonce_floor()?;
-            }
+            e.session_publish()?;
             e.seal_unsealed_vlog_segments()?;
         }
         e.events.push(StoreEvent::Opened);
@@ -931,7 +951,8 @@ impl Engine {
     /// memory, stamped with this commit (01 §3; F-221: they carried 0).
     /// Runs before anything reads those trees' pages or roots.
     pub(crate) fn flush_reserved(&mut self) -> Result<()> {
-        let c = self.sb.commit_id;
+        // 01 §3: the commit that publishes it (§2.2 needs S < commit_id).
+        let c = self.sb.commit_id + 1;
         for t in [&mut self.catalog.tree, &mut self.catalog.by_id, &mut self.attributes.tree] {
             t.commit_id = c;
             t.flush(&mut self.pager)?;
@@ -1034,10 +1055,7 @@ impl Engine {
         let ids: Vec<u64> =
             self.vlog_stats.iter().filter(|(_, s)| !s.sealed).map(|(&id, _)| id).collect();
         for id in ids {
-            if let Some(s) = self.vlog_stats.get_mut(&id) {
-                s.sealed = true;
-            }
-            self.write_vlog_stats(id)?;
+            self.seal_vlog(id)?;
         }
         self.vlog_open.clear();
         self.vlog_cold_open = None;
@@ -1057,23 +1075,52 @@ impl Engine {
     /// panics, hands out nonces from a floor that was never published — which
     /// is precisely the crash-reuse hole §4.1 exists to close.
     fn publish_nonce_floor(&mut self) -> Result<()> {
+        self.publish_floor(false)
+    }
+
+    /// 01 §2.2 the session publish (ceff981): before a writer session writes
+    /// anything else, a synced superblock whose commit_id is the greatest of
+    /// either valid slot plus 2^32 — ids of a lost session's leftovers can
+    /// then never be reissued. On an encrypted file it is also 14 §4.1's
+    /// nonce raise: one write for both.
+    fn session_publish(&mut self) -> Result<()> {
+        self.publish_floor(true)
+    }
+
+    fn publish_floor(&mut self, session: bool) -> Result<()> {
         let durable = (self.sb.next_nonce, self.sb.commit_id, self.nonce_next, self.nonce_limit);
         let crypto = self.pager.crypto.as_ref().map(|c| (c.next, c.limit));
-        self.nonce_next = self.sb.next_nonce;
-        self.sb.next_nonce = self.sb.next_nonce.saturating_add(crate::security::NONCE_GAP);
-        self.nonce_limit = self.sb.next_nonce;
-        if let Some(c) = &mut self.pager.crypto {
-            c.next = self.nonce_next;
-            c.limit = self.nonce_limit;
+        if self.sb.cipher != 0 {
+            // 14 §4.1: the persisted value is the greatest of either slot.
+            self.nonce_next = self.sb.next_nonce;
+            self.sb.next_nonce = self.sb.next_nonce.saturating_add(crate::security::NONCE_GAP);
+            self.nonce_limit = self.sb.next_nonce;
+            if let Some(c) = &mut self.pager.crypto {
+                c.next = self.nonce_next;
+                c.limit = self.nonce_limit;
+            }
+        }
+        if session {
+            let top = self.pager.slot_ids.iter().copied().max().unwrap_or(0).max(self.sb.commit_id);
+            self.sb.commit_id = top.saturating_add(1 << 32) - 1;
         }
         // F-074: an empty commit — the last commit's roots and `page_count`,
         // the new floor, the *next* commit_id. With the same commit_id it
         // overwrote the live slot (a torn write fell back to a commit whose
         // freed pages may be reused), and with the pager's `page_count` it
         // published, without referencing them, every page allocated since.
+        let before = self.sb.commit_id;
         self.sb.commit_id += 1;
         let published = self.sb.page_count;
         let r = self.write_superblock_at(Durability::Sync, published);
+        if r.is_ok() && !session {
+            // F-266: a raise inside a unit of work. What it already freed is
+            // still named by this superblock, and the pages it already wrote
+            // carry an id at or below this one, so its commit is synced (no
+            // unsynced U could pass 01 §2.2 with them).
+            self.pager.restamp_free(before, self.sb.commit_id);
+            self.next_sb_synced = true;
+        }
         if r.is_err() {
             // F-095: an unpublished floor is no floor. Left raised, the next
             // `arm` allocated above what a crash would reissue; and a skipped
@@ -1089,6 +1136,19 @@ impl Engine {
 
     /// Reserves `n` nonce values without handing any out, so a page-write loop
     /// that cannot stop halfway does not have to publish mid-extent.
+    /// Test hook: leaves `left` nonces in the window, so the next raise comes
+    /// inside the work that follows (F-266).
+    #[cfg(feature = "faults")]
+    pub fn narrow_nonce_window(&mut self, left: u64) {
+        if let Some(c) = &self.pager.crypto {
+            self.nonce_next = c.next;
+        }
+        self.nonce_limit = self.nonce_next + left;
+        if let Some(c) = &mut self.pager.crypto {
+            c.limit = self.nonce_limit;
+        }
+    }
+
     pub fn ensure_nonces(&mut self, n: u64) -> Result<()> {
         if self.sb.cipher == 0 || self.keys.is_none() {
             return Ok(());
@@ -1195,16 +1255,31 @@ impl Engine {
         self.ensure_nonces(self.nonce_headroom)
     }
 
+    /// 10 §10's durable steps of a close, also run by `rotate_master_key`
+    /// (13 §5, 5c5515e) before it re-encrypts.
+    pub(crate) fn close_steps(&mut self, flush_memtable: bool) -> Result<()> {
+        // 10 §9 step 1: running jobs are abandoned; their outputs are debris.
+        self.running.clear();
+        self.seal_unsealed_vlog_segments()?;
+        if flush_memtable {
+            self.flush()?;
+        }
+        self.commit(Durability::Sync)?;
+        // 10 §10 step 4 (bd033b0): the other slot may still name pages past
+        // this page_count (01 §6's two-slot minimum); a second synced
+        // superblock frees them for the cut below.
+        if self.pager.slot_pages.iter().any(|&p| p > self.pager.page_count) {
+            self.commit(Durability::Sync)?;
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self, flush_memtable: bool) -> Result<()> {
         if self.closed {
             return Ok(());
         }
         self.events.push(StoreEvent::Closing);
-        if flush_memtable {
-            self.flush()?;
-        }
-        self.seal_unsealed_vlog_segments()?;
-        self.commit(Durability::Sync)?;
+        self.close_steps(flush_memtable)?;
         // `Pager::grow` preallocates in chunks (`01-container.md` §6 MAY), and
         // that tail is past `page_count`, so it is debris to every reader. Left
         // on a closed file it is up to `grow_chunk_pages - 1` pages of nothing
@@ -1287,6 +1362,9 @@ impl Engine {
     pub fn put_empty(&mut self, tree: u32, key: &Value) -> Result<u64> {
         let cke_key = cke::encode(key)?;
         crate::limits::check_key_len(&cke_key, self.pager.page_size)?;
+        self.supersede(&user_prefix(tree, &cke_key))?;
+        self.add_live_key(cke_key.len(), value_kind::EMPTY, 0);
+        self.batch_logical += cke_key.len() as u64;
         let seq = self.allocate_seq(1);
         let ik = internal_key(tree, &cke_key, seq, op::PUT);
         self.insert_mem(ik, MemEntry { value_kind: value_kind::EMPTY, value: Vec::new(), expiry_ms: None });
@@ -1304,6 +1382,9 @@ impl Engine {
         if e <= s {
             return invalid("a range delete needs end > start");
         }
+        // 04 §6.7: every covered key that is live now leaves the counters.
+        self.supersede_range(tree, &s[4..], &e[4..])?;
+        self.batch_logical += (s.len() - 4 + e.len() - 4) as u64;
         let seq = self.allocate_seq(1);
         let ik = internal_key(tree, &cke::encode(start)?, seq, op::RANGE_DELETE);
         self.insert_mem(
@@ -1342,17 +1423,24 @@ impl Engine {
         let seq = self.allocate_seq(1);
         ik.extend_from_slice(&(seq ^ u64::MAX).to_be_bytes());
         ik.push(op_code);
-        // Borrowed out of `ik`, so the separate copy is gone from here too.
-        // `append_value` and `feed` both take it by reference.
-        let cke_key = &ik[4..4 + cke_len];
         self.counters.bytes_written_logical += (cke_len + value.len()) as u64;
-
+        // 10 §2 step A' (single committer, seq order): the key's current
+        // entry leaves the counters before this write applies (04 §6.7).
+        let uk = ik[..4 + cke_len].to_vec();
+        self.supersede(&uk)?;
+        let cke_key = &ik[4..4 + cke_len];
         let entry = if op_code == op::DELETE {
+            self.batch_logical += cke_len as u64;
             MemEntry { value_kind: value_kind::EMPTY, value: Vec::new(), expiry_ms }
-        } else if vlog::separate(value.len(), self.sb.vlog_min, self.inline_values(tree)) {
-            let p = self.append_value(tree, cke_key, value, Heat::First)?;
+        } else if vlog::separate(value.len(), self.sb.inline_max, self.inline_values(tree)) {
+            self.batch_logical += (cke_len + value.len()) as u64;
+            let p = self.append_value(tree, seq, cke_key, value)?;
+            self.count_live(&p, (cke_len + value.len()) as u64);
+            self.add_live_key(cke_len, value_kind::VLOG, 0);
             MemEntry { value_kind: value_kind::VLOG, value: p.encode().to_vec(), expiry_ms }
         } else {
+            self.batch_logical += (cke_len + value.len()) as u64;
+            self.add_live_key(cke_len, value_kind::INLINE, value.len());
             MemEntry { value_kind: value_kind::INLINE, value: value.to_vec(), expiry_ms }
         };
         if expiry_ms.is_some() {
@@ -1371,25 +1459,6 @@ impl Engine {
         if let Some(k) = feed_key {
             self.feed(tree, seq, feed_op, &k)?;
         }
-        // F-153, 10 §6: the memtable is bounded between commits, as Dart's
-        // `_write`; flushing only at commit held a whole commit in memory.
-        if self.memtable_len() >= self.memtable_entry_limit {
-            self.flush()?;
-        }
-        // F-152, 10 §6.1: compaction paced at 4x the write rate, "raised while
-        // a bound is in overshoot" to 64x at the hard bound, one bounded step
-        // (12 §4) at a time. One step per commit let a bulk load run L0 past
-        // its hard bound. A compaction error is not this put's error, as in
-        // `Database::commit`.
-        self.paced_bytes += (cke_len + value.len()) as u64;
-        if self.paced_bytes as f64 * self.pace >= self.profile.compaction_step_bytes as f64 {
-            self.paced_bytes = 0;
-            let _ = self.maybe_compact(None);
-            let x2 = crate::txn::bounds_of(self)
-                .map(|b| crate::txn::Backpressure::compute(&b).delay_ms / crate::txn::MAX_DELAY_MS)
-                .unwrap_or(0.0);
-            self.pace = 4.0 + 60.0 * x2;
-        }
         Ok(seq)
     }
 
@@ -1404,8 +1473,9 @@ impl Engine {
         self.insert_mem(ik, e);
     }
 
-    fn insert_mem(&mut self, ik: Vec<u8>, e: MemEntry) {
-        self.memtable_bytes += ik.len() + e.value.len() + 16;
+    pub(crate) fn insert_mem(&mut self, ik: Vec<u8>, e: MemEntry) {
+        // 10 §6.1: memtable bytes = Σ len(internal key) + len(cell).
+        self.memtable_bytes += ik.len() + crate::maint::cell_len(&e);
         let parsed = parse_internal_key(&ik).ok();
         let seq = parsed.as_ref().map(|p| p.seq).unwrap_or(0);
         // Every memtable write funnels through here, so counting range deletes
@@ -1442,7 +1512,7 @@ impl Engine {
             ("key".into(), Value::Bytes(cke_key.to_vec())),
         ]));
         let mut t = std::mem::replace(&mut self.changefeed, CowTree::new(tree_id::CHANGE_FEED, 0, 0));
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         let r = t.put(&mut self.pager, &key, &v);
         self.changefeed = t;
         self.sb.set_feature(feature::CHANGEFEED, false);
@@ -1453,26 +1523,17 @@ impl Engine {
     // §6 — the value log
     // ---------------------------------------------------------------
 
-    fn open_vlog_segment(&mut self, tier: Tier, heat: Heat, need: u64) -> Result<u64> {
+    /// 04 §6.2 (CFF 2.0): a fresh segment on `stream` (`Tier::Hot` = WRITE,
+    /// `Tier::Cold` = SURVIVOR, the same codes). `extent_pages =
+    /// ceil(vlog_segment_bytes / page_size)`, or enough for one record of
+    /// `need` bytes if that is larger (a record is never split).
+    fn open_vlog_segment(&mut self, tier: Tier, need: u64) -> Result<u64> {
         let page_size = self.pager.page_size as u64;
-        let full = self.sb.vlog_segment_bytes as u64;
-        let mut want = full;
-        if tier == Tier::Hot {
-            // F-096: a full extent per new hot segment made every encrypt,
-            // decrypt and compaction of a small database cost 64 MiB per heat
-            // class. Grow geometrically instead, from 256 KiB, starting over
-            // at open. `capacity` is per segment (04 §6.2).
-            let next = *self.next_hot_bytes.get(&(heat as u8)).unwrap_or(&FIRST_HOT_BYTES);
-            want = want.min(next.max(DATA_OFFSET as u64 + need));
-            self.next_hot_bytes.insert(heat as u8, full.min(2 * next));
-        } else if self.next_cold_bytes > 0 {
-            // F-094: sized for what the promotion or merge will move; too
-            // small just rolls over into a full one.
-            want = want.min(DATA_OFFSET as u64 + self.next_cold_bytes.max(need));
-            // A rollover doubles (F-150); a merge sizes exactly and never rolls.
-            self.next_cold_bytes = full.min(2 * want);
+        let mut pages = (self.sb.vlog_segment_bytes as u64).div_ceil(page_size).max(1);
+        if pages * page_size < DATA_OFFSET as u64 + need {
+            pages = (DATA_OFFSET as u64 + need).div_ceil(page_size);
         }
-        let pages = (want + DATA_OFFSET as u64).div_ceil(page_size).max(2) as u32;
+        let pages = pages as u32;
         let start = self.pager.alloc_extent(pages)?;
         let id = self.sb.next_vlog_segment_id;
         self.sb.next_vlog_segment_id += 1;
@@ -1486,12 +1547,16 @@ impl Engine {
             capacity,
             data_offset: DATA_OFFSET,
             tier,
-            heat,
-            codec: codec::NONE,
+            heat: Heat::First,
+            // 04 §6.2: an encrypted segment holds no compressed record.
+            codec: if sealed { codec::NONE } else { self.sb.value_codec },
             encrypted: sealed,
             nonce_base,
+            crc_seed: self.sb.commit_id + 1,
         };
+        self.vlog_seed.insert(id, head.crc_seed);
         self.vlog_enc.insert(id, head.encrypted);
+        self.vlog_codec.insert(id, head.codec);
         let page = head.encode(self.pager.page_size, pages);
         // §5.1: a value-log segment's head page stays in the clear — its
         // records are appended into its tail and encrypted one by one (§5.3).
@@ -1500,125 +1565,162 @@ impl Engine {
             id,
             VlogStats {
                 segment_id: id,
-                bytes: 0,
-                records: 0,
-                sealed: false,
-                clustered: tier == Tier::Cold,
-                min_key: None,
-                max_key: None,
                 start_page: start,
                 pages,
-                live_bytes: 0,
-                live_records: 0,
                 tier: tier as u8,
-                heat: heat as u8,
                 created_seq: self.next_seq,
-                last_gc_seq: 0,
+                ..Default::default()
             },
         );
         self.vlog_tail.insert(id, 0);
+        self.vlog_dirty.insert(id);
         match tier {
             Tier::Hot => {
-                self.vlog_open.insert(heat as u8, id);
+                self.vlog_open.insert(0, id);
             }
             Tier::Cold => self.vlog_cold_open = Some(id),
         }
         Ok(id)
     }
 
-    /// §6.2's reserve-then-write append. The number of open segments is
-    /// bounded by the number of **heat classes**, not by the number of
-    /// writers, so write-path memory is O(1) in concurrency.
-    pub fn append_value(&mut self, tree: u32, cke_key: &[u8], value: &[u8], heat: Heat) -> Result<VlogPointer> {
-        self.append_into(Tier::Hot, heat, tree, cke_key, value)
+    /// The write path's append (§6.1 stream WRITE). Counters are not touched:
+    /// the caller counts the record live when the write that points at it
+    /// applies (04 §6.7).
+    pub fn append_value(&mut self, tree: u32, seq: u64, cke_key: &[u8], value: &[u8]) -> Result<VlogPointer> {
+        let was = std::mem::replace(&mut self.pager.write_kind, crate::pager::WK_VLOG);
+        let r = self.append_value_untagged(tree, seq, cke_key, value);
+        self.pager.write_kind = was;
+        r
     }
 
-    /// §6.3 — promotion writes into the COLD tier, in key order, so the cold
-    /// log is key-clustered by construction.
-    pub fn append_cold(&mut self, tree: u32, cke_key: &[u8], value: &[u8]) -> Result<VlogPointer> {
-        self.append_into(Tier::Cold, Heat::First, tree, cke_key, value)
+    fn append_value_untagged(&mut self, tree: u32, seq: u64, cke_key: &[u8], value: &[u8]) -> Result<VlogPointer> {
+        let codec = self.sb.value_codec;
+        let (rflags, stored) = if self.sb.cipher != 0 { (0, value.to_vec()) } else { vlog::store_value(codec, value) };
+        self.append_into(Tier::Hot, tree, seq, rflags, cke_key, &stored)
     }
 
-    fn append_into(&mut self, tier: Tier, heat: Heat, tree: u32, cke_key: &[u8], value: &[u8]) -> Result<VlogPointer> {
-        // The segment is settled before the record is sealed: an encrypted
-        // record's tag binds (segment, offset), and sealing first then rolling
-        // over wrote it into the next segment under the old binding -- every
-        // record that crossed a segment boundary was unreadable (M2.3, mobile's
-        // 4 MiB segments). A record's length does not depend on where it lands.
-        let mut seg = self.current_vlog(tier, heat)?;
+    /// §6.2's append of one record already in stored form onto `tier`'s open
+    /// segment, sealing it and opening the next when the record does not fit.
+    pub(crate) fn append_into(&mut self, tier: Tier, tree: u32, seq: u64, rflags: u8, cke_key: &[u8], stored: &[u8]) -> Result<VlogPointer> {
+        // A moved compressed record whose new home cannot hold one (encrypted,
+        // or `value_codec` 0: 04 §6.2) goes back to raw form.
+        let raw;
+        let (rflags, stored) = if rflags & vlog::RFLAG_COMPRESSED != 0
+            && ((self.sb.cipher != 0 && !self.pager.write_clear) || self.sb.value_codec == codec::NONE)
+        {
+            raw = vlog::raw_value(rflags, codec::LZ4, stored.to_vec())?;
+            (0, &raw[..])
+        } else {
+            (rflags, stored)
+        };
+        // The record's length does not depend on where it lands, so the
+        // segment is settled before an encrypted record binds (segment, offset).
+        let uv = |v: u64| crate::varint::uvar_len(v) as u64;
+        let body = 13 + uv(cke_key.len() as u64) + cke_key.len() as u64 + uv(stored.len() as u64) + stored.len() as u64 + 4;
+        let plain_len = uv(body) + body;
+        // Encrypted: + nonce (8) + tag (16) in the body.
+        let enc_len = uv(body + 24) + body + 24;
+        let want = if self.sb.cipher != 0 && !self.pager.write_clear { enc_len } else { plain_len };
+        let mut seg = self.current_vlog(tier, want)?;
         let record = loop {
-            let record = if self.vlog_encrypted(seg)? {
+            let encrypted = self.vlog_encrypted(seg)?;
+            let seed = self.vlog_seed_of(seg)?;
+            let s = &self.vlog_stats[&seg];
+            let room = s.pages as u64 * self.pager.page_size as u64 - DATA_OFFSET as u64;
+            let len = if encrypted { enc_len } else { plain_len };
+            if s.bytes + len > room {
+                self.seal_vlog(seg)?;
+                seg = self.open_vlog_segment(tier, len)?;
+                continue;
+            }
+            break if encrypted {
                 let counter = self.allocate_nonce()?;
                 let offset = *self.vlog_tail.get(&seg).unwrap();
                 let ring = self.keys.as_ref().unwrap();
-                let ct = ring.encrypt_vlog(seg, DATA_OFFSET as u64 + offset, tree, counter, cke_key, value)?;
-                vlog::encode_record_encrypted(tree, counter, &ct)
+                let ct = ring.encrypt_vlog(seg, DATA_OFFSET as u64 + offset, tree, seq, rflags, counter, cke_key, stored)?;
+                vlog::encode_record_encrypted(seed, tree, counter, seq, rflags, &ct)
             } else {
-                encode_record(tree, cke_key, value)
+                vlog::encode_record(seed, tree, seq, rflags, cke_key, stored)
             };
-            let s = &self.vlog_stats[&seg];
-            let room = s.pages as u64 * self.pager.page_size as u64 - DATA_OFFSET as u64;
-            if s.bytes + record.len() as u64 <= room {
-                break record;
-            }
-            self.seal_vlog(seg)?;
-            seg = self.open_vlog_segment(tier, heat, record.len() as u64)?;
         };
+        self.append_raw(seg, &record)
+    }
+
+    /// Writes one framed record at `seg`'s tail and advances its watermark.
+    fn append_raw(&mut self, seg: u64, record: &[u8]) -> Result<VlogPointer> {
         let stats = self.vlog_stats.get(&seg).unwrap();
         let start_page = stats.start_page;
         let offset = *self.vlog_tail.get(&seg).unwrap();
         let at = start_page * self.pager.page_size as u64 + DATA_OFFSET as u64 + offset;
-        self.pager.write_at(at, &record)?;
+        self.pager.write_at(at, record)?;
         self.vlog_tail.insert(seg, offset + record.len() as u64);
-        {
-            let s = self.vlog_stats.get_mut(&seg).unwrap();
-            // The watermark advances only over a contiguous prefix of
-            // completed reservations (§6.2, `10-transactions.md` §2.3); this
-            // writer completes each reservation before returning, so the
-            // prefix is the tail.
-            s.bytes = offset + record.len() as u64;
-            s.records += 1;
-            s.live_bytes += record.len() as u64;
-            s.live_records += 1;
-            if s.min_key.is_none() || s.min_key.as_deref() > Some(cke_key) {
-                s.min_key = Some(cke_key.to_vec());
-            }
-            // §6.3: the implementation MUST set `clustered` only when the
-            // ordering actually holds. A cold segment is written in key order
-            // by promotion and by a sorted bulk write, so it starts clustered
-            // and an out-of-order append clears the flag.
-            if s.tier == Tier::Cold as u8 && s.max_key.as_deref() > Some(cke_key) {
-                s.clustered = false;
-            }
-            if s.max_key.as_deref() < Some(cke_key) {
-                s.max_key = Some(cke_key.to_vec());
-            }
-        }
+        let s = self.vlog_stats.get_mut(&seg).unwrap();
+        // The watermark advances only over a contiguous prefix of completed
+        // reservations (§6.2); this writer completes each before returning.
+        s.bytes = offset + record.len() as u64;
+        s.records += 1;
         self.vlog_dirty.insert(seg);
         self.counters.write_amp_value += record.len() as u64;
-        Ok(VlogPointer {
-            segment_id: seg,
-            offset: DATA_OFFSET + offset as u32,
-            len: record.len() as u32,
-        })
+        Ok(VlogPointer { segment_id: seg, offset: DATA_OFFSET + offset as u32, len: record.len() as u32 })
     }
 
-    fn current_vlog(&mut self, tier: Tier, heat: Heat) -> Result<u64> {
+    /// 04 §6.7: a record becomes live (`raw` = uncompressed key + value bytes).
+    pub(crate) fn count_live(&mut self, p: &VlogPointer, raw: u64) {
+        if let Some(s) = self.vlog_stats.get_mut(&p.segment_id) {
+            s.live_bytes += p.len as u64;
+            s.live_raw += raw;
+            s.live_records += 1;
+            self.vlog_dirty.insert(p.segment_id);
+        }
+    }
+
+    /// 04 §6.7: a record stops being live, exactly once.
+    pub(crate) fn count_dead(&mut self, p: &VlogPointer, raw: u64) {
+        if let Some(s) = self.vlog_stats.get_mut(&p.segment_id) {
+            s.live_bytes = s.live_bytes.saturating_sub(p.len as u64);
+            s.live_raw = s.live_raw.saturating_sub(raw);
+            s.live_records = s.live_records.saturating_sub(1);
+            self.vlog_dirty.insert(p.segment_id);
+        }
+    }
+
+    fn current_vlog(&mut self, tier: Tier, need: u64) -> Result<u64> {
         let existing = match tier {
-            Tier::Hot => self.vlog_open.get(&(heat as u8)).copied(),
+            Tier::Hot => self.vlog_open.get(&0).copied(),
             Tier::Cold => self.vlog_cold_open,
         };
         match existing {
             Some(id) => Ok(id),
-            None => self.open_vlog_segment(tier, heat, 0),
+            None => self.open_vlog_segment(tier, need),
         }
     }
 
     pub fn seal_vlog(&mut self, id: u64) -> Result<()> {
+        let next_seq = self.next_seq;
+        let ps = self.pager.page_size as u64;
+        let mut tail = None;
         if let Some(s) = self.vlog_stats.get_mut(&id) {
-            s.sealed = true;
+            if !s.sealed {
+                s.sealed = true;
+                s.sealed_seq = next_seq;
+                // 04 §6.2: sealing frees the whole pages past data_offset + bytes.
+                let used = (DATA_OFFSET as u64 + s.bytes).div_ceil(ps) as u32;
+                if used < s.pages {
+                    tail = Some((s.start_page + used as u64, s.pages - used));
+                    s.pages = used;
+                }
+            }
         }
-        self.write_vlog_stats(id)?;
+        if let Some((start, n)) = tail {
+            // 04 §6.2, 01 §6: the trimmed tail held only debris, so it is
+            // reclaimable at once; at the end of the file it is cut first.
+            self.pager.free_extent(start, n, 0);
+            if start + n as u64 == self.pager.page_count {
+                self.pager.cut_at(start);
+            }
+        }
+        // Tree 7 is written once, by the commit that publishes the seal.
+        self.vlog_dirty.insert(id);
         if self.vlog_cold_open == Some(id) {
             self.vlog_cold_open = None;
         }
@@ -1637,7 +1739,7 @@ impl Engine {
         let Some(s) = self.vlog_stats.get(&id).cloned() else { return Ok(()) };
         let key = cke::encode(&Value::Int { w: NumType::U64, neg: false, mag: id as u128 })?;
         let mut t = std::mem::replace(&mut self.vlog_stats_tree, CowTree::new(tree_id::VLOG_STATS, 0, 0));
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         // F-043: a retired segment's extent is free, so tree 7 must not name it
         // (04 §11 invariant 8b: once reused, the head says another segment).
         // The in-memory entry stays for snapshots older than the collection.
@@ -1666,7 +1768,7 @@ impl Engine {
         let at = stats.start_page * self.pager.page_size as u64 + p.offset as u64;
         let raw = self.pager.read_at(at, p.len as usize)?;
         let encrypted = self.vlog_encrypted(p.segment_id)?;
-        let rec = vlog::decode_record(&raw, encrypted)?;
+        let rec = vlog::decode_record(self.vlog_seed_of(p.segment_id)?, &raw, encrypted)?;
         if encrypted {
             let open = |ring: &KeyRing| {
                 ring.decrypt_vlog(p.segment_id, p.offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), &raw)
@@ -1682,8 +1784,40 @@ impl Engine {
             });
             Ok(r?.1)
         } else {
-            Ok(rec.value)
+            let codec = self.vlog_codec_of(p.segment_id)?;
+            vlog::raw_value(rec.rflags, codec, rec.value)
         }
+    }
+
+    /// `S.commit_id`, the newest synced superblock (01 §1); 0 if none.
+    pub fn s_id(&self) -> u64 {
+        self.pager.s_slot().map_or(0, |i| self.pager.slot_ids[i])
+    }
+
+    /// Value-log segment `id`'s `crc_seed` (head offset 48), read once.
+    pub fn vlog_seed_of(&mut self, id: u64) -> Result<u64> {
+        if let Some(&c) = self.vlog_seed.get(&id) {
+            return Ok(c);
+        }
+        let Some(start) = self.vlog_stats.get(&id).map(|s| s.start_page) else {
+            return corrupt(format!("unknown value-log segment {id}"));
+        };
+        let c = vlog::VlogHead::parse(&self.pager.read_page_clear(start)?)?.crc_seed;
+        self.vlog_seed.insert(id, c);
+        Ok(c)
+    }
+
+    /// Head byte 38 of value-log segment `id`, read once.
+    pub fn vlog_codec_of(&mut self, id: u64) -> Result<u8> {
+        if let Some(&c) = self.vlog_codec.get(&id) {
+            return Ok(c);
+        }
+        let Some(start) = self.vlog_stats.get(&id).map(|s| s.start_page) else {
+            return corrupt(format!("unknown value-log segment {id}"));
+        };
+        let c = vlog::VlogHead::parse(&self.pager.read_page_clear(start)?)?.codec;
+        self.vlog_codec.insert(id, c);
+        Ok(c)
     }
 
     pub fn read_vlog_record(&mut self, p: &VlogPointer) -> Result<VlogRecord> {
@@ -1693,7 +1827,7 @@ impl Engine {
         let at = stats.start_page * self.pager.page_size as u64 + p.offset as u64;
         let raw = self.pager.read_at(at, p.len as usize)?;
         let encrypted = self.vlog_encrypted(p.segment_id)?;
-        vlog::decode_record(&raw, encrypted)
+        vlog::decode_record(self.vlog_seed_of(p.segment_id)?, &raw, encrypted)
     }
 
     /// Whether value-log segment `id` is encrypted: head byte 39 (F-073).
@@ -1709,7 +1843,8 @@ impl Engine {
         let Some(start) = self.vlog_stats.get(&id).map(|s| s.start_page) else {
             return corrupt(format!("unknown value-log segment {id}"));
         };
-        let mut e = vlog::VlogHead::parse(&self.pager.read_page_clear(start)?)?.encrypted;
+        let vh = vlog::VlogHead::parse(&self.pager.read_page_clear(start)?)?;
+        let mut e = vh.encrypted;
         if !e && self.keys.is_some() {
             // ponytail: F-076, Dart (and the frozen `v1.0-encrypted` golden
             // file) write byte 39 = 0 over encrypted records. A segment never
@@ -1724,7 +1859,7 @@ impl Engine {
                     if len <= bytes - n as u64 {
                         let total = n + len as usize;
                         let raw = self.pager.read_at(base, total)?;
-                        e = vlog::decode_record(&raw, false).is_err();
+                        e = vlog::decode_record(vh.crc_seed, &raw, false).is_err();
                     }
                 }
             }
@@ -1779,9 +1914,17 @@ impl Engine {
     /// flush — an engine whose watermark never advances retains every
     /// superseded version forever.
     pub fn flush(&mut self) -> Result<()> {
+        let was = std::mem::replace(&mut self.pager.write_kind, crate::pager::WK_FLUSH);
+        let r = self.flush_untagged();
+        self.pager.write_kind = was;
+        r
+    }
+
+    fn flush_untagged(&mut self) -> Result<()> {
         self.arm()?;
         if self.memtable_len() == 0 {
-            self.visible_seq = self.next_seq.saturating_sub(1);
+            self.flushed_seq = self.next_seq.saturating_sub(1);
+            self.visible_seq = self.flushed_seq;
             return Ok(());
         }
         let mut all: Vec<(Vec<u8>, MemEntry)> = Vec::with_capacity(self.memtable_len());
@@ -1793,31 +1936,10 @@ impl Engine {
         self.memtable_range_deletes = 0;
 
         let mut b = self.flush_builder()?;
-        // F-193, §5 at flush: a version with a newer one of its key here and a
-        // seq above `visible_seq` is unreadable (every snapshot and checkpoint
-        // took its seq from `visible_seq`), so it is not written. RANGE_DELETE
-        // is never dropped nor counts as newer (F-033).
-        let mut last_user: Option<Vec<u8>> = None;
-        let mut newer = false;
+        // 10 §2 step D (CFF 2.0): every memtable version is written;
+        // collapsing versions is compaction's job (04 §5).
         for (ik, e) in all {
-            let k = crate::segment::parse_internal_key(&ik)?;
-            let (seq, op) = (k.seq, k.op);
-            let user = crate::segment::user_part(&ik);
-            if last_user.as_deref() != Some(user) {
-                last_user = Some(user.to_vec());
-                newer = false;
-            }
-            if op != op::RANGE_DELETE {
-                if newer && seq > self.visible_seq {
-                    if e.value_kind == value_kind::VLOG {
-                        if let Ok(p) = VlogPointer::parse(&e.value) {
-                            self.release_vlog(&p);
-                        }
-                    }
-                    continue;
-                }
-                newer = true;
-            }
+
             // F-207: more trees than one head page can list go to another segment.
             if b.tree_span_full(&ik) {
                 let full = std::mem::replace(&mut b, self.flush_builder()?);
@@ -1826,7 +1948,11 @@ impl Engine {
             b.add(SegEntry { internal_key: ik, value_kind: e.value_kind, value: e.value, expiry_ms: e.expiry_ms })?;
         }
         self.publish_flushed(b)?;
-        self.visible_seq = self.next_seq.saturating_sub(1);
+        // A flush also advances the in-process value, as Dart's does: what a
+        // published segment holds is visible, and compact()'s merge (10 §6)
+        // floors at it (asked the parent: 10 §1 names only step G).
+        self.flushed_seq = self.next_seq.saturating_sub(1);
+        self.visible_seq = self.flushed_seq;
         Ok(())
     }
 
@@ -1839,7 +1965,7 @@ impl Engine {
             0,
             self.filter_bits_at(0),
         )?;
-        b.commit_id = self.sb.commit_id;
+        b.commit_id = self.sb.commit_id + 1;
         self.sb.next_segment_id += 1;
         Ok(b)
     }
@@ -1862,7 +1988,7 @@ impl Engine {
         let r = SegmentRef::of(&seg, level, group, start, nonce);
         self.admit(r.segment_id, Arc::new(seg));
         let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
-        m.tree.commit_id = self.sb.commit_id;
+        m.tree.commit_id = self.sb.commit_id + 1;
         let res = m.add(&mut self.pager, &r);
         self.manifest = m;
         res?;
@@ -2054,7 +2180,7 @@ impl Engine {
     /// [`Engine::all_refs`] without the copy: a scan and `range_deletes_for`
     /// run per index probe, and cloning every ref's key bounds twice per
     /// probe made a 10^7 unique-index probe 30 us (Java 7).
-    fn all_refs_shared(&mut self) -> Result<Arc<Vec<SegmentRef>>> {
+    pub(crate) fn all_refs_shared(&mut self) -> Result<Arc<Vec<SegmentRef>>> {
         // Cached for the same reason and on the same epoch as `refs_at`:
         // `range_deletes_for` calls this on **every point read**, so an
         // uncached whole-manifest scan is a per-lookup cost that grows with the
@@ -2356,7 +2482,7 @@ impl Engine {
     /// inlined value is **moved** out rather than copied: the borrowing form
     /// charged a whole-document `memcpy` and allocation to every point read
     /// that resolved to an inline value, which on the `desktop` profile is
-    /// every read of a document below `vlog_min`.
+    /// every read of a document below `inline_max`.
     pub fn take_value(&mut self, rec: SegRecord) -> Result<Vec<u8>> {
         match rec.value_kind {
             value_kind::VLOG => {
@@ -2368,7 +2494,7 @@ impl Engine {
         }
     }
 
-    fn memtable_lookup(&self, prefix: &[u8], ceiling: Option<u64>) -> Option<SegRecord> {
+    pub(crate) fn memtable_lookup(&self, prefix: &[u8], ceiling: Option<u64>) -> Option<SegRecord> {
         // One shard, not all of them — see `shard_of`. The range is taken over
         // the borrowed prefix: `Vec<u8>: Borrow<[u8]>`, so no bound is built at
         // all, where this used to allocate one per point read.
@@ -2449,7 +2575,7 @@ impl Engine {
         Ok(out)
     }
 
-    fn range_delete_seq(&mut self, tree: u32, prefix: &[u8], ceiling: Option<u64>) -> Result<u64> {
+    pub(crate) fn range_delete_seq(&mut self, tree: u32, prefix: &[u8], ceiling: Option<u64>) -> Result<u64> {
         // Provably nothing to find: the memtable counter is maintained at the
         // one point every memtable write passes through, and
         // `manifest_any_range_deletes` is computed from the manifest entries on
@@ -2770,7 +2896,7 @@ impl Engine {
             }
             // §3.1 (F-161): an undersized neighbour joins, or sequential keys
             // leave a trail of tiny last-level segments that nothing merges.
-            let small = self.profile.segment_target_bytes as u64 / 4;
+            let small = self.sb.segment_target_bytes as u64 / 4;
             let page = self.pager.page_size as u64;
             let mut before: Option<SegmentRef> = None;
             let mut after: Option<SegmentRef> = None;
@@ -2804,12 +2930,47 @@ impl Engine {
             let have: HashSet<u64> = inputs.iter().map(|r| r.segment_id).collect();
             let lo = inputs.iter().map(|r| user_part(&r.min_key).to_vec()).min().unwrap_or_default();
             let hi = inputs.iter().map(|r| user_part(&r.max_key).to_vec()).max().unwrap_or_default();
+            let (mut have, mut lo, mut hi) = (have, lo, hi);
+            // 04 §5.4: repeat until stable.
+            loop {
+                let before = inputs.len();
+                for r in self.healthy_refs_at(target)? {
+                    if r.group == group
+                        && !have.contains(&r.segment_id)
+                        && user_part(&r.max_key) >= &lo[..]
+                        && user_part(&r.min_key) <= &hi[..]
+                    {
+                        lo = lo.min(user_part(&r.min_key).to_vec());
+                        hi = hi.max(user_part(&r.max_key).to_vec());
+                        have.insert(r.segment_id);
+                        inputs.push(r);
+                    }
+                }
+                if inputs.len() == before {
+                    break;
+                }
+            }
+            // 04 §5.4: then a group-0 neighbour on each side joins if it is
+            // < target/4 and <= bytes(inputs), measured before either joins.
+            let page = self.pager.page_size as u64;
+            let small = self.sb.segment_target_bytes as u64 / 4;
+            let in_bytes: u64 = inputs.iter().map(|r| r.pages as u64 * page).sum();
+            let mut before: Option<SegmentRef> = None;
+            let mut after: Option<SegmentRef> = None;
             for r in self.healthy_refs_at(target)? {
-                if r.group == group
-                    && !have.contains(&r.segment_id)
-                    && user_part(&r.max_key) >= &lo[..]
-                    && user_part(&r.min_key) <= &hi[..]
-                {
+                if r.group != group || have.contains(&r.segment_id) {
+                    continue;
+                }
+                if user_part(&r.max_key) < &lo[..] && before.as_ref().map_or(true, |b| r.max_key > b.max_key) {
+                    before = Some(r.clone());
+                }
+                if user_part(&r.min_key) > &hi[..] && after.as_ref().map_or(true, |a| r.min_key < a.min_key) {
+                    after = Some(r);
+                }
+            }
+            for r in [before, after].into_iter().flatten() {
+                let b = r.pages as u64 * page;
+                if b < small && b <= in_bytes {
                     inputs.push(r);
                 }
             }
@@ -2832,9 +2993,10 @@ impl Engine {
 
         // §3.1 (F-161): outputs are capped in bytes, so a builder holds at
         // most one target's worth whatever the level or database size.
-        let cap_bytes = self.profile.segment_target_bytes as u64;
+        let cap_bytes = self.sb.segment_target_bytes as u64;
         let runs = RunCursor::of(&inputs);
         Ok(Some(CompactionJob {
+            begun_s: self.s_id(),
             inputs,
             target_level: target,
             target_group: group,
@@ -2850,6 +3012,9 @@ impl Engine {
             cap_bytes,
             bytes_written: 0,
             dead_blobs: Vec::new(),
+            ids: Vec::new(),
+            next_id: 0,
+            done: false,
         }))
     }
 
@@ -2889,22 +3054,25 @@ impl Engine {
         // F-150: condition 3 only for a RANGE_DELETE, which is not a version of
         // its start key; any other older version is shadowed at every level.
         let drop_it = same_key && job.floor_seen && (reaches_last || rec.op() != op::RANGE_DELETE);
-        if seq <= min_retained {
-            job.floor_seen = true;
+        // 04 §5: a RANGE_DELETE is keyed at its start but is not a version of
+        // that key, so it shadows nothing older there.
+        if rec.op() != op::RANGE_DELETE {
+            if seq <= min_retained {
+                job.floor_seen = true;
+            }
+            if job.newer_visible_seq.is_none() {
+                job.newer_visible_seq = Some(seq);
+            }
         }
-        if job.newer_visible_seq.is_none() {
-            job.newer_visible_seq = Some(seq);
-        }
+        // 04 §5: covered by a RANGE_DELETE in this compaction, only at the
+        // last level and only once the range delete is visible to every snapshot.
         let drop_it = drop_it
-            || (rec.op() != op::RANGE_DELETE
-                && job.range_tombstones.iter().any(|rd| rd.seq > seq && rd.covers(&uk)));
+            || (reaches_last
+                && rec.op() != op::RANGE_DELETE
+                && job.range_tombstones.iter().any(|rd| rd.seq > seq && rd.seq <= min_retained && rd.covers(&uk)));
         if drop_it {
-            // §6.7 — `live_bytes` is decremented when a compaction observes
-            // a record superseded or deleted. Without this the hot tier's
-            // liveness never falls, so `locality_debt` reads ~100 % on a
-            // database whose values have all been promoted or superseded,
-            // and collection never fires.
-            self.release_if_vlog(&rec);
+            // 04 §6.7: compaction never moves the counters; the write that
+            // superseded this version already did.
             if rec.value_kind == value_kind::BLOB {
                 job.dead_blobs.push(rec.value.clone());
             }
@@ -2919,8 +3087,15 @@ impl Engine {
         // deadline is older than the oldest live snapshot's wall clock.
         if reaches_last {
             if let Some(x) = rec.expiry_ms {
-                if x <= self.now() && seq <= min_retained {
-                    self.release_if_vlog(&rec);
+                // 04 §5: older than the oldest live snapshot's wall-clock floor.
+                let floor = self.live_snapshots.iter().map(|s| s.created_ms.max(0) as u64).fold(self.now(), u64::min);
+                if x <= floor && seq <= min_retained {
+                    // 04 §6.7's one exception: an expired entry dropped while
+                    // it is still its key's newest version was never
+                    // superseded, so it leaves the counters now.
+                    if !same_key && self.current_entry(&uk)?.is_some_and(|c| c.internal_key == rec.internal_key) {
+                        self.drop_live(&uk, &rec)?;
+                    }
                     if rec.value_kind == value_kind::BLOB {
                         job.dead_blobs.push(rec.value.clone());
                     }
@@ -2931,7 +3106,6 @@ impl Engine {
             // oldest live snapshot's; dropping it earlier resurrects the
             // versions it hides.
             if (rec.op() == op::DELETE || rec.op() == op::RANGE_DELETE) && seq <= min_retained {
-                self.release_if_vlog(&rec);
                 if rec.value_kind == value_kind::BLOB {
                     job.dead_blobs.push(rec.value.clone());
                 }
@@ -2954,53 +3128,78 @@ impl Engine {
                 return Ok(g);
             }
         }
-        Ok(used.first().copied().unwrap_or(0))
+        Ok(0) // 04 §5.4: every group holds a run
     }
 
     /// §5.2 — one step, bounded by `compaction_step_bytes`. A step boundary is
     /// any point between two output leaf pages; the partially built output is
     /// just a prefix, so abandoning it costs the work done and nothing else.
     pub fn step_compaction(&mut self, job: &mut CompactionJob, budget_bytes: Option<u64>) -> Result<bool> {
-        self.arm()?;
         let budget = budget_bytes.unwrap_or(self.profile.compaction_step_bytes as u64);
-        let mut spent = 0u64;
+        self.compaction_step(job, budget)?;
+        Ok(!job.done)
+    }
+
+    /// One step (10 §6.1): `n` = input record bytes read + output record
+    /// bytes written, ending once `n >= budget`.
+    pub(crate) fn compaction_step(&mut self, job: &mut CompactionJob, budget: u64) -> Result<u64> {
+        let was = std::mem::replace(&mut self.pager.write_kind, crate::pager::WK_COMPACT);
+        let r = self.compaction_step_untagged(job, budget);
+        self.pager.write_kind = was;
+        r
+    }
+
+    fn compaction_step_untagged(&mut self, job: &mut CompactionJob, budget: u64) -> Result<u64> {
+        self.arm()?;
+        let mut n = 0u64;
         while let Some(rec) = self.next_merged(job)? {
-            let Some(e) = self.compaction_keep(job, rec)? else { continue };
-            // §3.1.1: split only between user keys, or two segments of one
-            // group (or of the last level) overlap on a user key.
-            let split = job.builder.as_ref().is_some_and(|b| {
-                (b.bytes() >= job.cap_bytes && b.last_user_key() != Some(user_part(&e.internal_key)))
-                    || b.tree_span_full(&e.internal_key)
-            });
-            if split {
-                self.rotate_output(job)?;
+            n += crate::maint::record_bytes(&rec);
+            if let Some(e) = self.compaction_keep(job, rec)? {
+                // §3.1.1: split only between user keys, or two segments of one
+                // group (or of the last level) overlap on a user key.
+                let split = job.builder.as_ref().is_some_and(|b| {
+                    (b.bytes() >= job.cap_bytes && b.last_user_key() != Some(user_part(&e.internal_key)))
+                        || b.tree_span_full(&e.internal_key)
+                });
+                if split {
+                    self.rotate_output(job)?;
+                }
+                if job.builder.is_none() {
+                    self.arm()?;
+                    let id = if job.next_id < job.ids.len() {
+                        job.next_id += 1;
+                        job.ids[job.next_id - 1]
+                    } else if job.ids.is_empty() {
+                        self.sb.next_segment_id += 1;
+                        self.sb.next_segment_id - 1
+                    } else {
+                        return invalid("a compaction ran out of its reserved segment ids");
+                    };
+                    let mut b = SegmentBuilder::with_reserve(
+                        self.pager.page_size,
+                        self.pager.tag_reserve(),
+                        id,
+                        job.target_level,
+                        job.target_group,
+                        self.filter_bits_at(job.target_level),
+                    )?;
+                    b.commit_id = self.sb.commit_id + 1;
+                    job.builder = Some(b);
+                }
+                let bytes = (e.internal_key.len()
+                    + crate::maint::cell_len_of(e.value_kind, e.value.len(), e.expiry_ms.is_some()))
+                    as u64;
+                job.builder.as_mut().unwrap().add(e)?;
+                n += bytes;
+                job.bytes_written += bytes;
             }
-            if job.builder.is_none() {
-                // F-173: per output segment (byte-capped, well under the
-                // headroom); an unbounded step writes the whole merge.
-                self.arm()?;
-                let mut b = SegmentBuilder::with_reserve(
-                    self.pager.page_size,
-                    self.pager.tag_reserve(),
-                    self.sb.next_segment_id,
-                    job.target_level,
-                    job.target_group,
-                    self.filter_bits_at(job.target_level),
-                )?;
-                b.commit_id = self.sb.commit_id;
-                self.sb.next_segment_id += 1;
-                job.builder = Some(b);
-            }
-            let bytes = e.internal_key.len() + e.value.len() + 16;
-            job.builder.as_mut().unwrap().add(e)?;
-            spent += bytes as u64;
-            job.bytes_written += bytes as u64;
-            if spent >= budget {
-                return Ok(true);
+            if n >= budget {
+                return Ok(n);
             }
         }
         self.rotate_output(job)?;
-        Ok(false)
+        job.done = true;
+        Ok(n)
     }
 
     fn rotate_output(&mut self, job: &mut CompactionJob) -> Result<()> {
@@ -3023,6 +3222,7 @@ impl Engine {
             return Err(e);
         }
         self.counters.write_amp_key_index += extent.len() as u64;
+        self.held_outputs.insert(start, (pages, 0));
         match Segment::open_bytes(extent, self.pager.page_size) {
             Ok(seg) => job.outputs.push(SegmentRef::of(
                 &seg,
@@ -3032,6 +3232,7 @@ impl Engine {
                 self.pager.written_nonce,
             )),
             Err(e) => {
+                self.held_outputs.remove(&start);
                 self.pager.free_extent(start, pages, 0);
                 return Err(e);
             }
@@ -3043,6 +3244,7 @@ impl Engine {
     /// them, and dropped with the job they leaked (M2.3).
     fn abandon_compaction(&mut self, job: CompactionJob) {
         for r in &job.outputs {
+            self.held_outputs.remove(&r.start_page);
             self.pager.free_extent(r.start_page, r.pages, 0);
         }
     }
@@ -3051,15 +3253,20 @@ impl Engine {
     /// place concurrent compactions serialize, and it is microseconds.
     pub fn finish_compaction(&mut self, mut job: CompactionJob) -> Result<()> {
         self.arm()?;
-        if !self.committing {
-            self.publish_due = true;
+        if job.begun_s != self.s_id() && !job.outputs.is_empty() {
+            self.next_sb_synced = true;
         }
+        // CFF 2.0: the maintenance loop publishes each job itself (10 §6.2).
         if let Err(e) = self.rotate_output(&mut job) {
             self.abandon_compaction(job);
             return Err(e);
         }
+        // 01 §6: the publish takes its outputs out of tree 1 in this commit.
+        for r in &job.outputs {
+            self.held_outputs.remove(&r.start_page);
+        }
         let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
-        m.tree.commit_id = self.sb.commit_id;
+        m.tree.commit_id = self.sb.commit_id + 1;
         // M2.3: an edit below can fail (ENOSPC writing a tree page) with the
         // inputs already removed; the manifest then named neither inputs nor
         // outputs and the next commit published the loss. Copy-on-write leaves
@@ -3145,110 +3352,15 @@ impl Engine {
         Ok(())
     }
 
-    /// Runs the whole cascade. `12-profiles.md` §4 exempts an explicitly
-    /// requested bulk operation from the foreground stall budget, and this is
-    /// one; `step_compaction` is the bounded path.
-    pub fn drain_compaction(&mut self) -> Result<()> {
-        for _ in 0..64 {
-            let Some(mut job) = self.pick_compaction()? else { break };
-            while self.step_compaction(&mut job, Some(u64::MAX))? {}
-            self.finish_compaction(job)?;
-        }
-        Ok(())
-    }
-
-    /// Whether a paced compaction job has placed outputs the manifest does
-    /// not name yet.
+    /// Whether a running compaction has placed outputs the manifest does not
+    /// name yet.
     pub fn unpublished_outputs(&self) -> bool {
-        self.job.as_ref().is_some_and(|j| !j.outputs.is_empty())
+        self.running.iter().any(|j| matches!(j, crate::maint::MaintJob::Compact(c) if !c.outputs.is_empty()))
     }
 
-    /// One bounded unit of compaction work, for the foreground path.
-    pub fn maybe_compact(&mut self, budget_bytes: Option<u64>) -> Result<()> {
-        if self.job.is_none() {
-            self.job = self.pick_compaction()?;
-        }
-        if let Some(mut job) = self.job.take() {
-            if self.step_compaction(&mut job, budget_bytes)? {
-                self.job = Some(job);
-            } else {
-                let reached_last = job.reaches_last;
-                self.finish_compaction(job)?;
-                if reached_last {
-                    self.queue_hot_promotion();
-                }
-                if self.auto_collect {
-                    self.queue_space_pass();
-                }
-            }
-        }
-        self.promote_step()?;
-        // F-241: the space pass steps at the same pace as promotion.
-        self.space_step(self.profile.compaction_step_bytes as u64)
-    }
-
-    /// §5's full compaction to the last level.
-    ///
-    /// It ends by **publishing**: `01-container.md` §1 says a compaction
-    /// publishes with "one small copy-on-write path plus one superblock", and
-    /// `10-transactions.md` §5 frees the inputs "at the publishing
-    /// `commit_id`". Without that commit the inputs stay named by the live
-    /// superblock, so nothing written before the caller's next commit can
-    /// reuse them. The cross-language CRUD matrix measured it: the update
-    /// phase's flush after a full compaction appended 425 pages next to 1 679
-    /// free ones, and the file ended at 3 789 pages where 3 364 held the same
-    /// data. The Java engine already publishes each compaction it runs.
-    pub fn compact(&mut self) -> Result<()> {
-        self.flush()?;
-        let mut compacted = false;
-        loop {
-            // F-233: a compaction into the last level can open a new one.
-            let last = self.policy.last_level();
-            let mut all: Vec<SegmentRef> = Vec::new();
-            for level in 0..=last {
-                all.extend(self.healthy_refs_at(level)?);
-            }
-            let above: Vec<SegmentRef> = all.iter().filter(|r| r.level < last).cloned().collect();
-            if above.is_empty() {
-                break;
-            }
-            let Some(mut job) = self.begin_compaction(all, last)? else { break };
-            loop {
-                match self.step_compaction(&mut job, Some(u64::MAX)) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        self.abandon_compaction(job);
-                        return Err(e);
-                    }
-                }
-            }
-            self.finish_compaction(job)?;
-            compacted = true;
-        }
-        // §6.3: the explicit full compaction promotes the write path's tail
-        // too, as the merge used to.
-        if compacted {
-            for id in self.vlog_open.values().copied().collect::<Vec<_>>() {
-                self.seal_vlog(id)?;
-            }
-            self.queue_hot_promotion();
-        }
-        // F-241: a space pass in progress holds promotion off; finish it.
-        self.space_step(u64::MAX)?;
-        while !self.promote_due.is_empty() || self.promoting.is_some() {
-            self.promote_step()?;
-        }
-        if self.auto_collect {
-            self.collect_while_over_debt(4)?;
-            self.collect_over_space_target()?;
-        }
-        if compacted {
-            // At the durability the caller last asked for: a compaction adds
-            // no data, so it has no business promising more or less than that.
-            self.commit(self.durability_achieved)?;
-        }
-        Ok(())
+    /// The maintenance loop (10 §6.2) on whatever credit is banked.
+    pub fn maybe_compact(&mut self, _budget_bytes: Option<u64>) -> Result<()> {
+        self.maintain()
     }
 
     /// `13-operations.md` §5's `shrink()`: relocate live extents downward and
@@ -3266,22 +3378,37 @@ impl Engine {
     /// nonces bind their head page, are not written by this engine.
     pub fn relocate_and_truncate(&mut self) -> Result<u64> {
         self.arm()?;
-        if let Some(mut job) = self.job.take() {
-            // Its outputs are written but not yet named by the manifest, so
-            // nothing below would know to keep them.
-            while self.step_compaction(&mut job, Some(u64::MAX))? {}
-            self.finish_compaction(job)?;
-        }
+        // Running outputs are written but not yet named by the manifest, so
+        // nothing below would know to keep them.
+        self.drain_running()?;
+        // 13 §5: shrink() seals the open value-log segments first.
+        self.seal_unsealed_vlog_segments()?;
         let before = self.pager.page_count;
-        // What was freed since the last commit is reusable from the next. Every
-        // commit but the one the truncate follows is at the durability the
-        // caller last asked for, as in `compact()`.
-        self.commit(self.durability_achieved)?;
-        self.pager.low_first = true;
-        let moved = self.relocate_all();
-        self.pager.low_first = false;
-        moved?;
-        self.cut_tail()?;
+        // 01 §6 step 2 (1769917): one ordinary sync commit, even when nothing
+        // will move — step D, credit and maintain() as any user commit — and
+        // the jobs it leaves running are finished.
+        self.commit(Durability::Sync)?;
+        self.drain_running()?;
+        // Step 3: moves and the cut are maintenance publishes, synced (they
+        // take `loop_durability`, Sync from the commit above): no step D,
+        // no credit, no maintain(), so their number cannot reach the trace.
+        let was = std::mem::replace(&mut self.in_maint, true);
+        let r = (|| -> Result<()> {
+            self.pager.low_first = true;
+            let moved = self.relocate_all();
+            self.pager.low_first = false;
+            moved?;
+            self.cut_tail()?;
+            // 01 §6: the file follows the cut only when neither slot names
+            // pages past it; one more synced superblock fills the other slot.
+            if self.pager.slot_pages.iter().any(|&p| p > self.pager.page_count) {
+                self.commit(Durability::Sync)?;
+                self.pager.truncate_to_page_count()?;
+            }
+            Ok(())
+        })();
+        self.in_maint = was;
+        r?;
         Ok(before.saturating_sub(self.pager.page_count))
     }
 
@@ -3308,7 +3435,7 @@ impl Engine {
         for _ in 0..2 {
             self.pager.coalesce_reclaimable();
             self.relocate_down(hop)?;
-            self.commit(self.durability_achieved)?;
+            self.commit(self.loop_durability)?;
             hop = false;
         }
         self.relocate_trees()
@@ -3317,7 +3444,7 @@ impl Engine {
     pub(crate) fn relocate_trees(&mut self) -> Result<()> {
         self.arm()?;
         self.flush_reserved()?;
-        let commit_id = self.sb.commit_id;
+        let commit_id = self.sb.commit_id + 1; // 01 §3: the publishing commit
         for t in [
             &mut self.catalog.tree,
             &mut self.catalog.by_id,
@@ -3330,7 +3457,7 @@ impl Engine {
             t.commit_id = commit_id;
             t.relocate(&mut self.pager)?;
         }
-        self.commit(self.durability_achieved).map(|_| ())
+        self.commit(self.loop_durability).map(|_| ())
     }
 
     /// Highest extent first, each into the lowest free extent below it that
@@ -3363,7 +3490,7 @@ impl Engine {
                     self.arm()?;
                     self.pager.move_segment(start, to, pages, r.nonce)?;
                     let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
-                    m.tree.commit_id = self.sb.commit_id;
+                    m.tree.commit_id = self.sb.commit_id + 1;
                     let moved = SegmentRef { start_page: to, nonce: self.pager.written_nonce, ..r.clone() };
                     let res = m.remove(&mut self.pager, &r).and_then(|_| m.add(&mut self.pager, &moved));
                     self.manifest = m;
@@ -3472,512 +3599,6 @@ impl Engine {
     // §6.8, §6.9 — garbage collection and the locality bound
     // ---------------------------------------------------------------
 
-    fn release_if_vlog(&mut self, rec: &SegRecord) {
-        if rec.value_kind == value_kind::VLOG {
-            if let Ok(p) = VlogPointer::parse(&rec.value) {
-                self.release_vlog(&p);
-            }
-        }
-    }
-
-    fn release_vlog(&mut self, p: &VlogPointer) {
-        if let Some(s) = self.vlog_stats.get_mut(&p.segment_id) {
-            s.live_bytes = s.live_bytes.saturating_sub(p.len as u64);
-            s.live_records = s.live_records.saturating_sub(1);
-            self.vlog_dirty.insert(p.segment_id);
-        }
-    }
-
-    pub fn locality_debt(&self) -> f64 {
-        let stats: Vec<VlogStats> = self.vlog_stats.values().cloned().collect();
-        vlog::locality_debt(&stats, self.sb.vlog_segment_bytes as u64)
-    }
-
-    /// §6.8 — a collection MUST be triggered by `locality_debt` as well as by
-    /// `vlog_space_target_pct`. A space-only trigger left an aged scan at
-    /// 1.58x where a debt trigger held it at 1.00x.
-    ///
-    /// F-236: one pass merges the least-live cold runs, at most
-    /// `DEBT_PASS_RUNS` of them and `DEBT_PASS_SEGMENTS` segments of live
-    /// bytes, as a streaming k-way merge: each run is read sequentially and
-    /// every pointer is rewritten as its record moves, so memory is one read
-    /// chunk per run. Merging every cold run at once held each survivor in
-    /// memory and stalled the writer for a pass over the whole cold tier.
-    /// §6.9 asks for the bound when the database is not under write pressure;
-    /// `collect_while_over_debt` and `cluster()` repeat passes until it holds.
-    pub fn collect(&mut self) -> Result<()> {
-        self.arm()?;
-        let cold: Vec<VlogStats> = self
-            .vlog_stats
-            .values()
-            .filter(|s| s.live_bytes > 0 && s.tier == Tier::Cold as u8 && !s.retired())
-            .cloned()
-            .collect();
-        if cold.len() < 2 {
-            return Ok(());
-        }
-        // A cold run that is not key-ordered cannot take part in a merge; one
-        // sealed segment at a time, sorted, it becomes one (§6.8's last MUST).
-        let unsorted: Vec<u64> = cold.iter().filter(|s| !s.clustered && s.sealed).map(|s| s.segment_id).collect();
-        if !unsorted.is_empty() {
-            for id in unsorted {
-                self.collect_segment(id)?;
-            }
-            return Ok(());
-        }
-        let mut runs: Vec<&VlogStats> = cold.iter().filter(|s| s.sealed).collect();
-        runs.sort_by_key(|s| s.live_bytes);
-        let cap = DEBT_PASS_SEGMENTS * self.sb.vlog_segment_bytes as u64;
-        let mut victims: Vec<u64> = Vec::new();
-        let mut moved = 0u64;
-        for s in runs {
-            if victims.len() >= DEBT_PASS_RUNS || (victims.len() >= 2 && moved + s.live_bytes > cap) {
-                break;
-            }
-            moved += s.live_bytes;
-            victims.push(s.segment_id);
-        }
-        if victims.len() < 2 {
-            return Ok(());
-        }
-        self.flush()?; // F-081
-        let mut walks = Vec::with_capacity(victims.len());
-        for &id in &victims {
-            walks.push(self.vlog_walk(id)?);
-        }
-        let mut heads = Vec::with_capacity(walks.len());
-        for w in walks.iter_mut() {
-            heads.push(self.walk_next(w)?);
-        }
-        self.next_cold_bytes = moved; // F-094
-        if let Some(open) = self.vlog_cold_open {
-            self.seal_vlog(open)?;
-        }
-        let mut written: Vec<u64> = Vec::new();
-        let mut last_uk: Option<Vec<u8>> = None;
-        let mut sorted = true;
-        loop {
-            let mut pick: Option<usize> = None;
-            for (i, h) in heads.iter().enumerate() {
-                if let Some((uk, _, _)) = h {
-                    if pick.map_or(true, |p| uk < &heads[p].as_ref().unwrap().0) {
-                        pick = Some(i);
-                    }
-                }
-            }
-            let Some(i) = pick else { break };
-            let (uk, value, here) = heads[i].take().unwrap();
-            heads[i] = self.walk_next(&mut walks[i])?;
-            let Some((cur, expiry)) = self.current_pointer(&uk)? else { continue };
-            if cur != here {
-                continue;
-            }
-            sorted &= last_uk.as_ref().map_or(true, |l| l <= &uk);
-            let tree = u32::from_be_bytes(uk[0..4].try_into().unwrap());
-            let np = self.append_into(Tier::Cold, Heat::First, tree, &uk[4..], &value)?;
-            self.counters.write_amp_gc += np.len as u64;
-            if written.last() != Some(&np.segment_id) {
-                written.push(np.segment_id);
-            }
-            // Only this key's later duplicates see the rewrite, and they are
-            // dead already: a key has one live record.
-            self.rewrite_pointer(&uk, np, expiry)?;
-            last_uk = Some(uk);
-        }
-        if let Some(open) = self.vlog_cold_open {
-            self.seal_vlog(open)?;
-        }
-        for id in written {
-            self.mark_clustered(id, sorted)?;
-        }
-        self.flush()?;
-        for v in victims {
-            self.retire_vlog(v)?;
-        }
-        Ok(())
-    }
-
-    /// The pointer a reader would resolve for `user_key` now, and its expiry;
-    /// `None` when the current version is not a live VLOG record.
-    fn current_pointer(&mut self, user_key: &[u8]) -> Result<Option<(VlogPointer, Option<u64>)>> {
-        let tree = u32::from_be_bytes(user_key[0..4].try_into().unwrap());
-        let key = cke::decode_all(&user_key[4..])?;
-        let _ = tree;
-        let _ = key;
-        // Resolve by the ordinary read path so the liveness test uses exactly
-        // the entry a reader would see.
-        let cands = self.candidates_for(user_key)?;
-        let mut best: Option<SegRecord> = self.memtable_lookup(user_key, None);
-        for r in &cands {
-            let seg = self.segment(r)?;
-            if let Some(rec) = seg.lookup(user_key, None)? {
-                if best.as_ref().map_or(true, |b| rec.seq() > b.seq()) {
-                    best = Some(rec);
-                }
-            }
-        }
-        // F-019: point lookups do not see range deletes; a covering one newer
-        // than the record hides it exactly as it does for a reader. Expiry
-        // does NOT make it dead here (F-060): the cell still exists, and a
-        // backwards clock resurrects it (04 §9), so its value is copied with
-        // its expiry. It dies when compaction drops the cell.
-        if let Some(rec) = &best {
-            if self.range_delete_seq(tree, user_key, None)? > rec.seq() {
-                return Ok(None);
-            }
-        }
-        match best {
-            Some(rec) if rec.value_kind == value_kind::VLOG => {
-                Ok(Some((VlogPointer::parse(&rec.value)?, rec.expiry_ms)))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn rewrite_pointer(&mut self, user_key: &[u8], np: VlogPointer, expiry_ms: Option<u64>) -> Result<()> {
-        let tree = u32::from_be_bytes(user_key[0..4].try_into().unwrap());
-        let cke_key = &user_key[4..];
-        let seq = self.allocate_seq(1);
-        let ik = internal_key(tree, cke_key, seq, op::PUT);
-        self.insert_mem(
-            ik,
-            // F-020: the copy keeps the original's expiry.
-            MemEntry { value_kind: value_kind::VLOG, value: np.encode().to_vec(), expiry_ms },
-        );
-        Ok(())
-    }
-
-    /// F-150, §6.8: collection MUST also be triggered by
-    /// `vlog_space_target_pct`. Without it a database that overwrites its
-    /// values never got a byte back: 30 rewrites of 1 MB left a 56 MB file.
-    /// Space is the extent, not the watermark: a promotion sizes its cold
-    /// extent for every hot live byte (F-094), an overstatement while tiered
-    /// levels keep superseded versions, and 1 MB of values sat in 18 MB of
-    /// pages. Victims are sealed segments at most half live; a fully dead
-    /// one is retired without a rewrite.
-    ///
-    /// Runs a whole pass: the explicit path. The write path queues it
-    /// (`queue_space_pass`) and runs it a step at a time (`space_step`).
-    pub fn collect_over_space_target(&mut self) -> Result<()> {
-        self.queue_space_pass();
-        self.space_step(u64::MAX)
-    }
-
-    /// F-241: queues one space-target pass, unless one is in progress. Run
-    /// whole after a paced compaction, a pass read every victim in full on the
-    /// writer's thread: the cap is on live bytes moved, not bytes read.
-    fn queue_space_pass(&mut self) {
-        if self.spacing.is_some() || !self.space_due.is_empty() {
-            return;
-        }
-        let page = self.pager.page_size as u64;
-        let (mut space, mut live) = (0u64, 0u64);
-        for s in self.vlog_stats.values().filter(|s| !s.retired()) {
-            space += s.pages as u64 * page;
-            live += s.live_bytes;
-        }
-        if space * 100 <= live * self.sb.vlog_space_target_pct as u64 {
-            return;
-        }
-        let victims: Vec<u64> = self
-            .vlog_stats
-            .values()
-            .filter(|s| s.sealed && !s.retired() && s.live_bytes * 2 <= s.pages as u64 * page)
-            .map(|s| s.segment_id)
-            .collect();
-        if victims.is_empty() {
-            return;
-        }
-        // F-236: least live first, until one segment's worth of live bytes
-        // has moved. Taking every half-dead segment at once held all their
-        // survivors in memory (7.8 GB at P2) and stalled the writer for the
-        // whole pass; a dead segment costs nothing and is always taken.
-        let mut victims = victims;
-        victims.sort_by_key(|id| {
-            let s = &self.vlog_stats[id];
-            s.live_bytes * 1000 / (s.pages as u64 * page).max(1)
-        });
-        victims.reverse();
-        self.space_due = victims;
-        self.space_moved = 0;
-    }
-
-    /// F-241: about `budget` bytes of the queued space pass read or written,
-    /// as promotion (F-239); `u64::MAX` runs the rest of it. A dead victim is
-    /// retired without being read.
-    fn space_step(&mut self, budget: u64) -> Result<()> {
-        if self.promoting.is_some() {
-            return Ok(()); // F-241: one move job at a time
-        }
-        let cap = self.profile.vlog_segment_bytes as u64;
-        loop {
-            let mut job = match self.spacing.take() {
-                Some(j) => j,
-                None => {
-                    let Some(id) = self.space_due.pop() else { return Ok(()) };
-                    let Some(s) = self.vlog_stats.get(&id) else { continue };
-                    if s.retired() || self.promoting.as_ref().is_some_and(|j| j.id == id) {
-                        continue;
-                    }
-                    let live = s.live_bytes;
-                    if live > 0 && self.space_moved > 0 && self.space_moved + live > cap {
-                        self.space_due.clear();
-                        return Ok(());
-                    }
-                    self.space_moved += live;
-                    if live == 0 {
-                        self.flush()?; // F-081, as `start_move`
-                        self.retire_vlog(id)?;
-                        continue;
-                    }
-                    match self.start_move(id)? {
-                        Some(j) => j,
-                        None => continue,
-                    }
-                }
-            };
-            if !self.move_step(&mut job, budget)? {
-                self.spacing = Some(job);
-                return Ok(());
-            }
-            if budget != u64::MAX {
-                return Ok(());
-            }
-        }
-    }
-
-    /// F-236: moves the live records of one sealed segment into the cold tier,
-    /// sorted by key so the output is a clustered run (§6.8). Walks the segment
-    /// itself, sequentially, so memory and work are bounded by
-    /// `vlog_segment_bytes`, not by the database: liveness is §6.8's invariant
-    /// 1, the current entry for the record's key naming this exact
-    /// `(segment, offset)`.
-    pub(crate) fn collect_segment(&mut self, id: u64) -> Result<()> {
-        if let Some(mut j) = self.start_move(id)? {
-            while !self.move_step(&mut j, u64::MAX)? {}
-        }
-        Ok(())
-    }
-
-    fn start_move(&mut self, id: u64) -> Result<Option<MoveJob>> {
-        self.flush()?; // F-081
-        if !self.vlog_stats.contains_key(&id) {
-            return Ok(None);
-        }
-        let walk = self.vlog_walk(id)?;
-        Ok(Some(MoveJob { id, walk, scanned: false, survivors: Vec::new(), next: 0, written: Vec::new() }))
-    }
-
-    /// One step of `j`, about `budget` bytes read or written; true when done.
-    /// F-239 (resumable promotion): the scan keeps only live records, the
-    /// write rechecks each one (§6.8 invariant 1), since a step boundary lets
-    /// writes, compaction and collection run in between.
-    /// ponytail: survivors stay in memory across steps (at most one
-    /// `vlog_segment_bytes`, as the one-shot move held); spill if that matters.
-    fn move_step(&mut self, j: &mut MoveJob, budget: u64) -> Result<bool> {
-        // Collected meanwhile: its extent is free, so stop reading it.
-        if self.vlog_stats.get(&j.id).map_or(true, |s| s.retired()) {
-            return Ok(true);
-        }
-        let mut spent = 0u64;
-        while !j.scanned {
-            if spent >= budget {
-                return Ok(false);
-            }
-            match self.walk_next(&mut j.walk)? {
-                Some((uk, value, here)) => {
-                    spent += here.len as u64;
-                    if self.current_pointer(&uk)?.is_some_and(|(cur, _)| cur == here) {
-                        j.survivors.push((uk, value, here));
-                    }
-                }
-                None => {
-                    j.scanned = true;
-                    j.survivors.sort_by(|a, b| a.0.cmp(&b.0));
-                    self.next_cold_bytes = j.survivors.iter().map(|(_, v, _)| v.len() as u64 + 32).sum(); // F-094
-                    if let Some(open) = self.vlog_cold_open {
-                        self.seal_vlog(open)?;
-                    }
-                }
-            }
-        }
-        while j.next < j.survivors.len() {
-            if spent >= budget {
-                return Ok(false);
-            }
-            let (uk, here) = (j.survivors[j.next].0.clone(), j.survivors[j.next].2);
-            let value = std::mem::take(&mut j.survivors[j.next].1);
-            j.next += 1;
-            let Some((cur, expiry)) = self.current_pointer(&uk)? else { continue };
-            if cur != here {
-                continue;
-            }
-            let tree = u32::from_be_bytes(uk[0..4].try_into().unwrap());
-            let np = self.append_into(Tier::Cold, Heat::First, tree, &uk[4..], &value)?;
-            self.counters.write_amp_gc += np.len as u64;
-            spent += np.len as u64;
-            if j.written.last() != Some(&np.segment_id) {
-                j.written.push(np.segment_id);
-            }
-            self.rewrite_pointer(&uk, np, expiry)?;
-        }
-        // Every other cold writer seals before and after itself, so each
-        // segment in `written` holds only this run.
-        if let Some(open) = self.vlog_cold_open {
-            self.seal_vlog(open)?;
-        }
-        for s in std::mem::take(&mut j.written) {
-            self.mark_clustered(s, true)?;
-        }
-        // Held only in the memtable, the next commit -- `Engine::commit` does
-        // not flush -- published the retirement with every on-disk pointer
-        // still naming a victim: after a reopen, "VLOG pointer names unknown
-        // segment" (M2.2's torture harness).
-        self.flush()?;
-        self.retire_vlog(j.id)?;
-        Ok(true)
-    }
-
-    /// §6.8 steps 4-5 for a collected segment: no live bytes left, and its
-    /// extent freed once the rewrite commit is durable and no live snapshot
-    /// predates it (`min_retained_commit` enforces the second half).
-    fn retire_vlog(&mut self, id: u64) -> Result<()> {
-        if let Some(s) = self.vlog_stats.get_mut(&id) {
-            s.live_bytes = 0;
-            s.live_records = 0;
-            s.last_gc_seq = self.next_seq;
-        }
-        self.write_vlog_stats(id)?;
-        if let Some(s) = self.vlog_stats.get(&id).cloned() {
-            self.pager.free_extent(s.start_page, s.pages, self.sb.commit_id);
-        }
-        Ok(())
-    }
-
-    /// A sequential reader over one value-log segment's records.
-    fn vlog_walk(&mut self, id: u64) -> Result<VlogWalk> {
-        let Some(s) = self.vlog_stats.get(&id) else {
-            return corrupt(format!("unknown value-log segment {id}"));
-        };
-        let base = s.start_page * self.pager.page_size as u64 + DATA_OFFSET as u64;
-        let end = s.bytes;
-        let encrypted = self.vlog_encrypted(id)?;
-        Ok(VlogWalk { id, base, end, pos: 0, buf: Vec::new(), buf_at: 0, encrypted })
-    }
-
-    /// The next record of `w` as `(u32be(tree) || CKE(key), value, pointer)`,
-    /// read in `VLOG_WALK_CHUNK` pieces.
-    fn walk_next(&mut self, w: &mut VlogWalk) -> Result<Option<(Vec<u8>, Vec<u8>, VlogPointer)>> {
-        if w.pos >= w.end {
-            return Ok(None);
-        }
-        let mut refilled = false;
-        let total = loop {
-            let rel = (w.pos - w.buf_at) as usize;
-            let in_buf = w.pos >= w.buf_at && rel <= w.buf.len();
-            let want = match in_buf.then(|| crate::varint::get_uvar(&w.buf[rel..])).and_then(|r| r.ok()) {
-                Some((len, n)) if n as u64 + len <= (w.buf.len() - rel) as u64 => break n + len as usize,
-                Some((len, n)) => n as u64 + len,
-                None => 10,
-            };
-            // A record longer than one chunk takes a second read; one that
-            // still does not fit runs past the watermark.
-            if refilled && (w.buf.len() as u64 >= want || w.buf_at + w.buf.len() as u64 >= w.end) {
-                return corrupt(format!("value-log segment {} has a record past its watermark", w.id));
-            }
-            let size = want.max(VLOG_WALK_CHUNK).min(w.end - w.pos);
-            w.buf = self.pager.read_at(w.base + w.pos, size as usize)?;
-            w.buf_at = w.pos;
-            refilled = true;
-        };
-        let rel = (w.pos - w.buf_at) as usize;
-        let raw = &w.buf[rel..rel + total];
-        let rec = vlog::decode_record(raw, w.encrypted)?;
-        let offset = DATA_OFFSET + w.pos as u32;
-        let (key, value) = if w.encrypted {
-            let open = |ring: &KeyRing| ring.decrypt_vlog(w.id, offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), raw);
-            let mut rings = self.keys.iter().chain(self.read_only_keys.iter());
-            let Some(first) = rings.next() else { return Err(Error::CannotUnlock) };
-            rings.fold(open(first), |r, k| match r {
-                Err(Error::Tamper(_)) => open(k),
-                r => r,
-            })?
-        } else {
-            (rec.key, rec.value)
-        };
-        w.pos += total as u64;
-        let mut uk = rec.tree_id.to_be_bytes().to_vec();
-        uk.extend_from_slice(&key);
-        Ok(Some((uk, value, VlogPointer { segment_id: w.id, offset, len: total as u32 })))
-    }
-
-    /// §6.3 (F-237): every sealed hot segment holding live values is due for
-    /// promotion once a compaction into the last level has finished.
-    fn queue_hot_promotion(&mut self) {
-        for s in self.vlog_stats.values() {
-            if s.tier == Tier::Hot as u8 && s.sealed && !s.retired() && s.live_bytes > 0
-                && !self.promote_due.contains(&s.segment_id)
-                && self.promoting.as_ref().map_or(true, |j| j.id != s.segment_id)
-            {
-                self.promote_due.push(s.segment_id);
-            }
-        }
-    }
-
-    /// §6.3 (F-237): one step of promotion: a due hot segment read
-    /// sequentially, its survivors sorted by key into a clustered cold run
-    /// (`move_step`), about `compaction_step_bytes` per call. Promoting inside
-    /// the last-level merge read each value with its own random read in key
-    /// order, a ~17 min commit at P2 (F-235).
-    fn promote_step(&mut self) -> Result<()> {
-        // F-241: one move job writes the cold run at a time; interleaved
-        // steps cut each other's runs (and wrote one out of key order).
-        if self.spacing.is_some() {
-            return Ok(());
-        }
-        let mut job = match self.promoting.take() {
-            Some(j) => j,
-            None => loop {
-                let Some(id) = self.promote_due.pop() else { return Ok(()) };
-                let due = self.vlog_stats.get(&id).is_some_and(|s| s.tier == Tier::Hot as u8 && !s.retired());
-                if let Some(j) = if due { self.start_move(id)? } else { None } {
-                    break j;
-                }
-            },
-        };
-        if !self.move_step(&mut job, self.profile.compaction_step_bytes as u64)? {
-            self.promoting = Some(job);
-        }
-        Ok(())
-    }
-
-    /// §6.9's bound, enforced as an outcome. Collection is triggered when a
-    /// compaction *starts* over the bound, so a merge that begins inside it
-    /// can still end above it — hence the loop.
-    pub fn collect_while_over_debt(&mut self, max_passes: usize) -> Result<()> {
-        let mut debt = self.locality_debt();
-        for _ in 0..max_passes {
-            if debt * 100.0 <= self.sb.locality_debt_pct as f64 {
-                return Ok(());
-            }
-            self.collect()?;
-            self.flush()?;
-            // F-209: a pass that did not lower the debt cannot be helped by
-            // another (values too big to pack runs to `vlog_segment_bytes`).
-            let after = self.locality_debt();
-            if after >= debt {
-                return Ok(());
-            }
-            debt = after;
-        }
-        Ok(())
-    }
-
-    // ---------------------------------------------------------------
-    // §8 — snapshots and retention
-    // ---------------------------------------------------------------
-
-    /// F-128, 14 §5.5: in `Superblock::root_nonces` order.
     pub fn root_nonces(&self) -> [u64; 7] {
         [
             self.catalog.tree.root_nonce,
@@ -4007,7 +3628,8 @@ impl Engine {
             checkpoint_root: self.checkpoints.root,
             changefeed_root: self.changefeed.root,
             root_nonces: self.root_nonces(),
-            created_ms: now_millis(),
+            // 04 §5: the expiry floor; the engine clock (a test clock if set).
+            created_ms: self.now() as i64,
         };
         self.live_snapshots.push(s);
         Ok(s)
@@ -4078,7 +3700,7 @@ impl Engine {
         self.checkpoint_floor.1.into_iter().collect()
     }
  pub fn oldest_snapshot_age_ms(&self) -> Option<i64> {
-        self.live_snapshots.iter().map(|s| now_millis() - s.created_ms).max()
+        self.live_snapshots.iter().map(|s| self.now() as i64 - s.created_ms).max()
     }
 
     pub fn live_snapshot_count(&self) -> usize {
@@ -4090,11 +3712,47 @@ impl Engine {
     // ---------------------------------------------------------------
 
     pub fn commit(&mut self, durability: Durability) -> Result<u64> {
+        self.wait_for_space()?; // 04 §6.7: before the batch is written
         self.publish_due = false;
+        // 10 §2: sync and full force step D; none and os never do.
+        // ponytail: not for the loop's own publishes (asked the parent).
+        if !self.in_maint && matches!(durability, Durability::Sync | Durability::Full) {
+            self.flush()?;
+        }
+        if !self.in_maint {
+            self.loop_durability = durability;
+        }
         self.committing = true;
         let r = self.commit_inner(durability);
         self.committing = false;
-        r
+        let id = r?;
+        // 10 §1 (ceff981): step G advances the in-process visible_seq in
+        // every mode — a snapshot taken now sees this commit, memtable
+        // included, and min_retained_seq floors at it.
+        self.visible_seq = self.next_seq.saturating_sub(1);
+        // 01 §6: the tail cut in commit_inner is named by the superblock just
+        // written; the file follows it (SHOULD) only once that superblock is
+        // durable. Until then the older slot, which a torn write falls back
+        // to, may still name pages past the cut, so they stay in the file.
+        if self.tail_cut && matches!(self.durability_achieved, Durability::Sync | Durability::Full) {
+            self.pager.truncate_to_page_count()?;
+            // The other slot may still name the old length, which bounds the
+            // cut: it stays pending until a later synced superblock lifts that.
+            self.tail_cut = self.pager.slot_pages.iter().any(|&p| p > self.pager.page_count);
+        }
+        // 10 §6.1–§6.2: after step G the batch earns credit and the committer
+        // runs the maintenance loop. A commit the loop itself makes (a flush,
+        // a publish, a collection batch) does neither.
+        if !self.in_maint {
+            self.earn_credit();
+            self.maintain()?;
+            if self.conv_pending && !self.retired_old_mode()? {
+                self.conv_pending = false;
+                use crate::convert::ConvertApi;
+                while self.convert_step()? == crate::spaceapi::Step::More {}
+            }
+        }
+        Ok(id)
     }
 
     /// F-194: commits if a compaction finished since the last commit. A
@@ -4135,51 +3793,9 @@ impl Engine {
 
     fn commit_inner(&mut self, durability: Durability) -> Result<u64> {
         self.arm()?;
-        // F-182: placed outputs are off the free list and not in the manifest
-        // until the job publishes; a commit between the two made them durable
-        // leaks. ponytail: finishing the job here can stall a commit for the
-        // rest of one job; persist them as free instead if the stall bar bites.
-        if self.unpublished_outputs() {
-            let mut job = self.job.take().unwrap();
-            loop {
-                match self.step_compaction(&mut job, Some(u64::MAX)) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        self.abandon_compaction(job);
-                        return Err(e);
-                    }
-                }
-            }
-            self.finish_compaction(job)?;
-        }
-        // F-187: compaction only steps per put, so the backlog left at the last
-        // commit was never worked off (L0 14 segments at 10^7, trigger 4; 16
-        // segments per probe against §8's bound of 9). Java's background thread
-        // clears it. ponytail: whole jobs in the commit, like F-182's; bound the
-        // work per commit if the stall bar bites.
-        let bound = self.policy.l0_trigger.max(1) as usize;
-        for _ in 0..64 {
-            if self.healthy_refs_at(0)?.len() <= bound {
-                break;
-            }
-            let job = match self.job.take() {
-                Some(j) => Some(j),
-                None => self.pick_compaction()?,
-            };
-            let Some(mut job) = job else { break };
-            loop {
-                match self.step_compaction(&mut job, Some(u64::MAX)) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        self.abandon_compaction(job);
-                        return Err(e);
-                    }
-                }
-            }
-            self.finish_compaction(job)?;
-        }
+        // ponytail: a running compaction's placed outputs are off the free
+        // list and not yet in the manifest; a crash before its publish leaks
+        // them (repairable, 01 §9). Persist them as free if that matters.
         self.commit_indexes()?;
         self.flush_reserved()?;
         self.publish_tree_index_root()?;
@@ -4190,6 +3806,10 @@ impl Engine {
             self.write_vlog_stats(id)?;
         }
         self.flush_reserved()?;
+        // 01 §6 tail truncation: what the last commit left free and
+        // reclaimable at the end leaves `page_count` before tree 1 and the
+        // superblock are written, so both agree with the file.
+        self.tail_cut |= self.pager.cut_free_tail();
         // Trees the commit itself edits, published as roots below.
         self.persist_freelist()?;
         // F-222: no claim lands between this read and the superblock below.
@@ -4197,7 +3817,8 @@ impl Engine {
         let durable = (self.sb.commit_id, self.sb.min_retained_commit, self.pager.min_retained_commit);
         let new_commit = self.sb.commit_id + 1;
         self.sb.commit_id = new_commit;
-        self.sb.visible_seq = self.visible_seq;
+        // 10 §1: the superblock's visible_seq is what its roots reach.
+        self.sb.visible_seq = self.flushed_seq;
         self.sb.next_seq = self.next_seq;
         self.sb.next_tree_id = self.catalog.next_tree_id;
         self.sb.catalog_root = self.catalog.tree.root;
@@ -4210,9 +3831,9 @@ impl Engine {
         self.sb.root_nonces = self.root_nonces();
         // §8 rule 2: other processes' live slots pin like our own snapshots.
         self.sb.min_retained_commit = pinned.map_or(self.min_retained_commit(), |c| self.min_retained_commit().min(c.saturating_sub(1)));
-        self.sb.min_retained_seq = self.min_retained_seq();
+        self.sb.min_retained_seq = self.min_retained_seq().min(self.flushed_seq);
         self.sb.modified_utc_ms = now_millis();
-        self.pager.min_retained_commit = self.sb.min_retained_commit;
+        self.pager.set_floor(self.sb.min_retained_commit);
         if let Err(e) = self.write_superblock(durability) {
             // F-095: not a commit. Left numbered, the retry skipped an id and,
             // slots alternating by id, overwrote the last durable superblock;
@@ -4224,7 +3845,7 @@ impl Engine {
         self.prune_written_at();
         self.events.push(StoreEvent::Commit {
             commit_id: new_commit,
-            visible_seq: self.visible_seq,
+            visible_seq: self.next_seq.saturating_sub(1),
         });
         Ok(new_commit)
     }
@@ -4286,7 +3907,15 @@ impl Engine {
         //
         // The root is compared too: a checkpoint restore points tree 1 at a
         // tree that holds something else.
-        if self.freelist.root == self.persisted_free.0 && self.pager.free_list() == self.persisted_free.1 {
+        // 01 §6: held job outputs are persisted as free, tagged by the first
+        // commit after placement; the allocator never sees them.
+        let commit_id = self.sb.commit_id;
+        for v in self.held_outputs.values_mut() {
+            if v.1 == 0 {
+                v.1 = commit_id;
+            }
+        }
+        if self.freelist.root == self.persisted_free.0 && self.persisted_list() == self.persisted_free.1 {
             return Ok(());
         }
         let mut old = Vec::new();
@@ -4295,11 +3924,11 @@ impl Engine {
             self.pager.free_extent(p, 1, self.sb.commit_id);
         }
         self.pager.coalesce_reclaimable();
-        self.freelist.commit_id = self.sb.commit_id;
-        let entries = free_entries(&self.pager.free_list())?;
+        self.freelist.commit_id = self.sb.commit_id + 1;
+        let entries = free_entries(&self.persisted_list())?;
         let need = self.freelist.pages_needed(&mut self.pager, entries)?;
         if let Some(taken) = if need == 0 { None } else { self.pager.take_for_free_tree(need) } {
-            let extents = self.pager.free_list();
+            let extents = self.persisted_list();
             let entries = free_entries(&extents)?;
             if self.freelist.pages_needed(&mut self.pager, entries.clone())? == need {
                 self.freelist.rebuild_into(&mut self.pager, entries, taken.start_page)?;
@@ -4308,10 +3937,22 @@ impl Engine {
             }
             self.pager.give_back(taken, need);
         }
-        let extents = self.pager.free_list();
+        let extents = self.persisted_list();
         self.freelist.rebuild_fresh(&mut self.pager, free_entries(&extents)?)?;
         self.persisted_free = (self.freelist.root, extents);
         Ok(())
+    }
+
+    /// Tree 1's content: the allocator's free list plus the held outputs.
+    fn persisted_list(&self) -> Vec<crate::pager::FreeExtent> {
+        let mut v = self.pager.free_list();
+        v.extend(self.held_outputs.iter().map(|(&start_page, &(pages, commit_id))| crate::pager::FreeExtent {
+            commit_id,
+            start_page,
+            pages,
+        }));
+        v.sort_by_key(|x| (x.commit_id, x.start_page));
+        v
     }
 
     pub fn write_superblock(&mut self, durability: Durability) -> Result<()> {
@@ -4320,14 +3961,37 @@ impl Engine {
     }
 
     fn write_superblock_at(&mut self, durability: Durability, page_count: u64) -> Result<()> {
+        let was = std::mem::replace(&mut self.pager.write_kind, crate::pager::WK_SB);
+        let r = self.write_superblock_at_untagged(durability, page_count);
+        self.pager.write_kind = was;
+        r
+    }
+
+    fn write_superblock_at_untagged(&mut self, durability: Durability, page_count: u64) -> Result<()> {
+        // 10 §7 sync window (w read here, after the commit's own tree pages),
+        // 01 §6's spanning extents and 09 §6's vector regions: a none or os
+        // superblock is written as sync — barriers only, no step D.
+        let durability = if durability < Durability::Sync
+            && (self.next_sb_synced
+                || self.pager.region_written
+                || self.pager.written_since_s >= self.sb.vlog_segment_bytes as u64)
+        {
+            Durability::Sync
+        } else {
+            durability
+        };
         self.sb.page_count = page_count;
         self.sb.durability_achieved = self.durability_achieved as u8;
         // §2's alternate-slot rule: a crash during a superblock write leaves
         // the previous superblock intact.
-        let offset = self.pager.slot_offset(self.sb.commit_id);
+        let slot = self.pager.write_slot();
+        let offset = self.pager.slot_offset_of(slot);
         // C then E then G: barrier over the data before the superblock, and
         // again after it.
         let achieved = self.pager.sync(durability)?;
+        // 01 §1: the field says whether *this* superblock is synced — open
+        // reads it to find S.
+        self.sb.durability_achieved = achieved as u8;
         let mut image = self.sb.encode();
         if let Some(ring) = &self.keys {
             ring.seal_superblock(&mut image);
@@ -4345,9 +4009,26 @@ impl Engine {
                 &image[crate::container::sb::SB_MAC..crate::container::sb::SB_MAC + 32],
             );
         }
+        // The slot no longer holds what it did, whatever the sync below does.
+        (self.pager.slot_pages[slot], self.pager.slot_ids[slot], self.pager.slot_synced[slot]) = (page_count, self.sb.commit_id, false);
+        self.pager.last_slot = slot;
         self.pager.write_at(offset, &image)?;
         let achieved2 = self.pager.sync(durability)?;
         self.durability_achieved = achieved.min(achieved2);
+        // A failed flush makes no new S (01 §1): `?` above leaves it unsynced.
+        self.pager.slot_synced[slot] = self.durability_achieved >= Durability::Sync;
+        let synced = self.pager.slot_synced[slot] as u64;
+        if let Some(t) = self.pager.events.as_mut() {
+            t.push((b's', self.sb.commit_id, synced));
+        }
+        if self.pager.slot_synced[slot] {
+            self.pager.synced_superblocks += 1;
+            self.pager.written_since_s = 0;
+            self.pager.region_written = false;
+            self.next_sb_synced = false;
+        }
+        let floor = self.pager.floor_asked();
+        self.pager.set_floor(floor);
         self.sb.durability_achieved = self.durability_achieved as u8;
         Ok(())
     }
@@ -4410,32 +4091,21 @@ impl Engine {
     }
 }
 
+/// 04 §6.7 (CFF 2.0): tree 7's value, exactly the spec's fields.
 pub fn encode_vlog_stats(s: &VlogStats) -> Vec<u8> {
     let u = |v: u64| Value::Int { w: NumType::U64, neg: false, mag: v as u128 };
-    let mut f = vec![
+    cve::encode(&Value::Doc(vec![
         ("bytes".to_string(), u(s.bytes)),
         ("records".to_string(), u(s.records)),
         ("sealed".to_string(), Value::Bool(s.sealed)),
-        ("clustered".to_string(), Value::Bool(s.clustered)),
+        ("sealed_seq".to_string(), u(s.sealed_seq)),
+        ("stream".to_string(), Value::Int { w: NumType::U8, neg: false, mag: s.tier as u128 }),
         ("start_page".to_string(), u(s.start_page)),
         ("pages".to_string(), Value::Int { w: NumType::U32, neg: false, mag: s.pages as u128 }),
         ("live_bytes".to_string(), u(s.live_bytes)),
+        ("live_raw".to_string(), u(s.live_raw)),
         ("live_records".to_string(), u(s.live_records)),
-        ("tier".to_string(), Value::Int { w: NumType::U8, neg: false, mag: s.tier as u128 }),
-        ("heat".to_string(), Value::Int { w: NumType::U8, neg: false, mag: s.heat as u128 }),
-        ("created_seq".to_string(), u(s.created_seq)),
-        ("last_gc_seq".to_string(), u(s.last_gc_seq)),
-    ];
-    // §6.7: `min_key`/`max_key` are present iff clustered.
-    if s.clustered {
-        if let Some(k) = &s.min_key {
-            f.push(("min_key".to_string(), Value::Bytes(k.clone())));
-        }
-        if let Some(k) = &s.max_key {
-            f.push(("max_key".to_string(), Value::Bytes(k.clone())));
-        }
-    }
-    cve::encode(&Value::Doc(f))
+    ]))
 }
 
 pub fn decode_vlog_stats(id: u64, v: &[u8]) -> Result<VlogStats> {
@@ -4446,27 +4116,19 @@ pub fn decode_vlog_stats(id: u64, v: &[u8]) -> Result<VlogStats> {
             _ => 0,
         }
     };
-    let b = |f: &str| matches!(d.field(f), Some(Value::Bool(true)));
-    let by = |f: &str| match d.field(f) {
-        Some(Value::Bytes(x)) => Some(x.clone()),
-        _ => None,
-    };
     Ok(VlogStats {
         segment_id: id,
         bytes: u("bytes"),
         records: u("records"),
-        sealed: b("sealed"),
-        clustered: b("clustered"),
-        min_key: by("min_key"),
-        max_key: by("max_key"),
+        sealed: matches!(d.field("sealed"), Some(Value::Bool(true))),
+        sealed_seq: u("sealed_seq"),
+        tier: u("stream") as u8,
         start_page: u("start_page"),
         pages: u("pages") as u32,
         live_bytes: u("live_bytes"),
+        live_raw: u("live_raw"),
         live_records: u("live_records"),
-        tier: u("tier") as u8,
-        heat: u("heat") as u8,
-        created_seq: u("created_seq"),
-        last_gc_seq: u("last_gc_seq"),
+        ..Default::default()
     })
 }
 
@@ -4603,7 +4265,8 @@ pub struct ScanCursor {
 
 /// `01-container.md` §2.1 steps 1-3: the valid superblock slot with the
 /// greater `commit_id`.
-fn read_superblock(path: &Path) -> Result<Superblock> {
+/// Both slots, `(A, B)`, each `None` when invalid.
+fn read_slots(path: &Path) -> Result<(Option<Superblock>, Option<Superblock>)> {
         // Read both slots without knowing the page size yet: slot A is always
         // at offset 0 and is exactly 4096 bytes.
         let mut probe = Pager::open_shared(path, 4096, u64::MAX)?;
@@ -4627,28 +4290,43 @@ fn read_superblock(path: &Path) -> Result<Superblock> {
                 }
             }
         }
-        // Step 3: the valid slot with the greater commit_id.
-        Ok(match (a, b) {
-            (Some(x), Some(y)) => {
-                if x.commit_id >= y.commit_id {
-                    x
-                } else {
-                    y
-                }
-            }
-            (Some(x), None) => x,
-            (None, Some(y)) => y,
-            (None, None) => {
-                return corrupt("neither superblock slot is valid: not a Cryptand database")
-            }
-        })
+        Ok((a, b))
+}
+
+fn read_superblock(path: &Path) -> Result<Superblock> {
+    match read_slots(path)? {
+        (Some(x), Some(y)) => Ok(if x.commit_id >= y.commit_id { x } else { y }),
+        (Some(x), None) | (None, Some(x)) => Ok(x),
+        (None, None) => corrupt("neither superblock slot is valid: not a Cryptand database"),
+    }
+}
+
+/// 01 §2.1 step 3 with §2.2: the valid slot with the greater commit_id; if it
+/// is unsynced and the other is a valid synced `S`, it is used only if what
+/// was written since `S` checks out, else `S` is.
+fn choose_superblock(path: &Path, key: Option<&[u8]>) -> Result<Superblock> {
+    let (a, b) = read_slots(path)?;
+    let (u, s) = match (a, b) {
+        (Some(x), Some(y)) => if x.commit_id >= y.commit_id { (x, Some(y)) } else { (y, Some(x)) },
+        (Some(x), None) | (None, Some(x)) => (x, None),
+        (None, None) => return corrupt("neither superblock slot is valid: not a Cryptand database"),
+    };
+    let synced = |sb: &Superblock| sb.durability_achieved >= Durability::Sync as u8;
+    let Some(s) = s.filter(|s| !synced(&u) && synced(s)) else { return Ok(u) };
+    // ponytail: a reader joining a live writer runs the check too; a race
+    // with that writer can only fall back to S, never misread (13 §8).
+    let ok = (|| -> Result<()> {
+        let since = crate::unsynced::SinceS::of(&Engine::open_with(path, key, true, Some(s.clone()))?);
+        Engine::open_with(path, key, true, Some(u.clone()))?.check_since(&since)
+    })();
+    Ok(if ok.is_ok() { u } else { s })
 }
 
 /// `13-operations.md` §8, a read-only open: claim a slot for `sb`, then
 /// re-read the superblock and re-pin until the claim covers the current one
 /// (the writer may have computed a floor between our read and the claim).
 /// No slot means volatile mode, with its reason.
-fn attach_reader(path: &Path, mut sb: Superblock) -> Result<(multiproc::Attached, Superblock)> {
+fn attach_reader(path: &Path, mut sb: Superblock, key: Option<&[u8]>) -> Result<(multiproc::Attached, Superblock)> {
     use multiproc::{Attached, ReaderMode, Sidecar, VolatileReason};
     let Some(sc) = Sidecar::open_reader(path, multiproc::DEFAULT_READER_HEARTBEAT_MS)? else {
         return Ok((Attached::reader(None, ReaderMode::Volatile(VolatileReason::SidecarReadOnly)), sb));
@@ -4658,7 +4336,7 @@ fn attach_reader(path: &Path, mut sb: Superblock) -> Result<(multiproc::Attached
         return Ok((Attached::reader(Some(sc), ReaderMode::Volatile(why)), sb));
     };
     loop {
-        let cur = read_superblock(path)?;
+        let cur = choose_superblock(path, key)?;
         if cur.commit_id == slot.commit_id {
             return Ok((Attached::reader(Some(sc), ReaderMode::Slotted(slot)), sb));
         }
@@ -4745,6 +4423,28 @@ impl ScanCursor {
             }
         }
         Ok(best.and_then(|b| self.sources[b].buf.pop_front()))
+    }
+
+    /// The next key's current entry in range at the cursor's snapshot, as a
+    /// record, with tombstones and range-deleted keys skipped but **expired
+    /// entries kept** (04 §6.7 accounting: expiry does not end liveness).
+    pub(crate) fn next_record(&mut self, e: &mut Engine) -> Result<Option<SegRecord>> {
+        while let Some(rec) = self.pop_least(e)? {
+            if rec.op() == op::RANGE_DELETE || rec.seq() > self.ceiling {
+                continue;
+            }
+            let uk = rec.user_key();
+            if self.last_uk.as_deref() == Some(uk) {
+                continue;
+            }
+            self.last_uk = Some(uk.to_vec());
+            let rd = self.rds.iter().filter(|d| d.covers(uk) && d.seq <= self.ceiling).map(|d| d.seq).max().unwrap_or(0);
+            if rd > rec.seq() || rec.op() == op::DELETE {
+                continue;
+            }
+            return Ok(Some(rec));
+        }
+        Ok(None)
     }
 
     /// Up to one §8.1 window of live rows into `ready`, value-log reads sorted

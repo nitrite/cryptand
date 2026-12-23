@@ -79,7 +79,7 @@ fn concurrency_n_writers_m_scanners_and_a_compaction_throughout() {
     store.commit_once().unwrap();
     {
         let mut e = store.engine.lock().unwrap();
-        e.drain_compaction().unwrap();
+        e.maybe_compact(None).unwrap();
         e.commit(Durability::Sync).unwrap();
         // "the final database must pass `cryptand verify`"
         let r = e.verify().unwrap();
@@ -156,15 +156,15 @@ fn aged_scan_stays_within_1_5x_and_0_3_value_reads_per_row() {
     // locality-debt bound (§6.9), and value readahead (§8.1).
     let (_t, mut e) = engine("agedscan", Profile::Desktop);
     e.memtable_entry_limit = 400;
-    // `11-conformance.md` §6: the fixture MUST set `vlog_min` below its own
+    // `11-conformance.md` §6: the fixture MUST set `inline_max` below its own
     // documents. Every profile now puts it at a quarter page
     // (`12-profiles.md` §2.5), so a 600-byte value is **inline** and none of
     // the four mechanisms under test engages at all. The literal 600 used to
     // clear `desktop`'s old 256 by accident; when the default moved, this test
     // kept passing with `v/row 0.000` and a ratio of 1.0.
-    e.sb.vlog_min = 256;
+    e.sb.inline_max = 256;
     let n = 2_000i64;
-    let value = vec![3u8; 600]; // above vlog_min, so every value separates
+    let value = vec![3u8; 600]; // above inline_max, so every value separates
     for i in 0..n {
         e.put(T, &Value::NitriteId(i), &value).unwrap();
         if e.memtable_pressure().0 >= 400 {
@@ -206,15 +206,9 @@ fn aged_scan_stays_within_1_5x_and_0_3_value_reads_per_row() {
     let second_reads = e.pager.page_reads;
     let ratio = second_reads as f64 / first_reads.max(1) as f64;
     let vrow = e.counters.value_reads as f64 / e.counters.scanned_rows.max(1) as f64;
-    let debt = e.locality_debt() * 100.0;
-    println!("aged scan: {ratio:.3}x  v/row {vrow:.3}  locality_debt {debt:.1} %");
+    println!("aged scan: {ratio:.3}x  v/row {vrow:.3}");
     assert!(ratio <= 1.5, "aged scan cost {ratio:.2}x the first, above the 1.5x bound");
     assert!(vrow <= 0.3, "value_reads_per_scanned_row {vrow:.3} above 0.3");
-    assert!(
-        debt <= e.sb.locality_debt_pct as f64,
-        "locality_debt {debt:.1} % above locality_debt_pct {}",
-        e.sb.locality_debt_pct
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -354,8 +348,8 @@ fn one_corrupt_page_does_not_make_the_database_unreadable() {
     let t = TempDb::new("containment");
     let mut e = Engine::create(&t.path, Profile::Desktop).unwrap();
     e.memtable_entry_limit = 250;
-    // Four L0 segments, at `l0_trigger`: one more and the commit compacts them (F-187).
-    for i in 0..1000i64 {
+    // Three L0 segments, under `l0_trigger`: at it, the commit's credit compacts them (10 §6.2).
+    for i in 0..750i64 {
         e.put(T, &Value::NitriteId(i), format!("v{i}").as_bytes()).unwrap();
         if e.memtable_pressure().0 >= 250 {
             e.flush().unwrap();
@@ -505,8 +499,10 @@ fn the_resident_page_cache_stays_inside_the_profile_budget() {
     // be asserted in CI (`design/performance-model.md` §8).
     let (_t, mut e) = engine("cachebound", Profile::Mobile);
     let budget = e.profile.page_cache_bytes;
-    let payload = vec![b'x'; 400];
-    let n = 15_000i64;
+    // CFF 2.0: inline (<= inline_max 64), so the segments, not the value
+    // log, carry the bytes the cache must hold.
+    let payload = vec![b'x'; 60];
+    let n = 80_000i64;
     for i in 0..n {
         e.put(16, &Value::NitriteId(i), &payload).unwrap();
     }

@@ -105,7 +105,7 @@ fn the_backpressure_curve_is_quadratic_and_has_no_cliff() {
 fn every_bound_of_section_6_is_reported() {
     let (_t, mut e) = engine("bounds", Profile::Desktop);
     let names: Vec<&str> = bounds_of(&mut e).unwrap().iter().map(|b| b.name).collect();
-    for want in ["l0_segments", "tier_segments", "memtable_bytes", "vlog_space", "locality_debt"] {
+    for want in ["l0_segments", "tier_segments", "memtable_bytes", "file_space"] {
         assert!(names.contains(&want), "bound {want} is not reported");
     }
 }
@@ -152,8 +152,8 @@ fn an_expired_checkpoint_is_dropped_automatically() {
 fn an_incremental_backup_copies_only_what_changed() {
     let (_t, mut e) = engine("incr", Profile::Desktop);
     e.memtable_entry_limit = 100;
-    // Four L0 segments, at `l0_trigger`: one more and the commit compacts them (F-187).
-    for i in 0..400i64 {
+    // Three L0 segments, under `l0_trigger`: at it, the commit's credit compacts them (10 §6.2).
+    for i in 0..300i64 {
         e.put(T, &Value::NitriteId(i), b"v").unwrap();
         if e.memtable_pressure().0 >= 100 {
             e.flush().unwrap();
@@ -235,11 +235,11 @@ fn a_lost_manifest_is_rebuilt_from_the_segment_headers() {
 #[test]
 fn a_lost_value_log_stats_entry_is_rebuilt_by_scanning_the_records() {
     let (_t, mut e) = engine("repair-vlog", Profile::Desktop);
-    // Sized off `vlog_min` rather than off a literal: the cut-off moved to a
+    // Sized off `inline_max` rather than off a literal: the cut-off moved to a
     // quarter page (`12-profiles.md` §2.5) and a 700-byte value that used to
     // separate now stays inline, so this stopped exercising the value log at
     // all rather than failing.
-    let big = vec![1u8; e.sb.vlog_min as usize + 512];
+    let big = vec![1u8; e.sb.inline_max as usize + 512];
     for i in 0..50i64 {
         e.put(T, &Value::NitriteId(i), &big).unwrap();
     }
@@ -266,7 +266,7 @@ fn a_lost_value_log_stats_entry_is_rebuilt_by_scanning_the_records() {
 #[test]
 fn rebuilding_value_log_stats_skips_a_collected_segments_leftover_head() {
     let (t, mut e) = engine("repair-collected", Profile::Desktop);
-    let n = e.sb.vlog_min as usize + 512;
+    let n = e.sb.inline_max as usize + 512;
     // Half the keys per round, so every cold run stays partly live and
     // `collect` (which takes only runs with live bytes) has something to merge.
     let mut want = vec![0u8; 50];
@@ -314,7 +314,6 @@ fn every_maintenance_operation_is_incremental_and_resumable() {
     }
     assert!(steps > 0, "compaction finished in zero bounded steps");
     assert_eq!(e.collect_pass().unwrap(), Step::Done);
-    assert_eq!(e.cluster_pass().unwrap(), Step::Done);
     let freed = e.shrink().unwrap();
     println!("compaction took {steps} bounded steps; shrink released {freed} pages");
     let v = e.verify().unwrap();
@@ -351,9 +350,7 @@ fn a_metric_that_cannot_be_computed_is_reported_unavailable_by_name() {
         "allocated_bytes",
         "vlog_live_bytes",
         "vlog_allocated_bytes",
-        "locality_debt",
         "vlog_live_runs",
-        "vlog_ideal_runs",
         "pinned_by_snapshots",
         "pinned_by_checkpoints",
         "unencrypted_pages",

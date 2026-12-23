@@ -44,12 +44,11 @@ pub fn rotate_master_key(
     if !e.checkpoint_commits().is_empty() {
         return invalid("rotate_master_key() refuses while checkpoints exist; drop them first");
     }
-    // A quiet, durable state: nothing in flight, nothing in the memtable,
-    // every value-log segment sealed.
-    e.drain_compaction()?;
-    e.flush()?;
-    e.seal_unsealed_vlog_segments()?;
+    // 13 §5 (5c5515e): one ordinary sync commit (step D, credit and the
+    // maintenance loop as for any commit), then the durable steps of a close
+    // (10 §10), whose final superblock carries the loop's publishes.
     e.commit(Durability::Sync)?;
+    e.close_steps(true)?;
 
     // What to re-seal, read from the engine before the copy.
     let ps = e.pager.page_size as u64;
@@ -155,6 +154,8 @@ pub fn rotate_master_key(
         }
         for (id, start, bytes) in vlogs {
             let base = start * ps + DATA_OFFSET as u64;
+            f.read_exact_at(&mut buf, start * ps)?;
+            let seed = vlog::VlogHead::parse(&buf)?.crc_seed;
             let mut off = 0u64;
             while off < bytes {
                 let mut head = vec![0u8; ((bytes - off) as usize).min(10)];
@@ -168,12 +169,12 @@ pub fn rotate_master_key(
                 }
                 let mut raw = vec![0u8; n + len as usize];
                 f.read_exact_at(&mut raw, base + off)?;
-                let rec = vlog::decode_record(&raw, true)?;
+                let rec = vlog::decode_record(seed, &raw, true)?;
                 let at = DATA_OFFSET as u64 + off;
                 let counter = rec.nonce.unwrap_or(0);
                 let (k, v) = old.decrypt_vlog(id, at, rec.tree_id, counter, &raw)?;
-                let ct = new.encrypt_vlog(id, at, rec.tree_id, counter, &k, &v)?;
-                let out = vlog::encode_record_encrypted(rec.tree_id, counter, &ct);
+                let ct = new.encrypt_vlog(id, at, rec.tree_id, rec.seq, rec.rflags, counter, &k, &v)?;
+                let out = vlog::encode_record_encrypted(seed, rec.tree_id, counter, rec.seq, rec.rflags, &ct);
                 debug_assert_eq!(out.len(), raw.len());
                 f.write_all_at(&out, base + off)?;
                 off += rec.total_len as u64;

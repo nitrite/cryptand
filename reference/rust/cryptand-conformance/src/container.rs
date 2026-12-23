@@ -22,7 +22,7 @@ pub mod sb {
     pub const PAGE_COUNT: usize = 40;
     pub const DATABASE_UUID: usize = 160;
     pub const CIPHER: usize = 178;
-    pub const VLOG_MIN: usize = 184;
+    pub const INLINE_MAX: usize = 184;
     pub const PROFILE: usize = 216;
     pub const WRITER_ID: usize = 256;
     pub const NEXT_NONCE: usize = 288;
@@ -65,7 +65,7 @@ pub struct Superblock {
     pub page_count: u64,
     pub database_uuid: [u8; 16],
     pub cipher: u8,
-    pub vlog_min: u32,
+    pub inline_max: u32,
     pub profile: u8,
     pub writer_id: String,
     pub next_nonce: u64,
@@ -74,7 +74,7 @@ pub struct Superblock {
 }
 
 impl Superblock {
-    /// §2.1 steps 2, 5 and `00-conventions.md` §8's `vlog_min` cap, which a
+    /// §2.1 steps 2, 5 and `00-conventions.md` §8's `inline_max` cap, which a
     /// reader MUST treat as corruption rather than as a tuning mistake.
     pub fn parse(b: &[u8]) -> Result<Superblock> {
         if b.len() < SUPERBLOCK_BYTES {
@@ -96,9 +96,9 @@ impl Superblock {
             return corrupt(format!("page_size_log2 {log2} outside 12..16"));
         }
         let page_size = 1u32 << log2;
-        let vlog_min = u32le(b, sb::VLOG_MIN);
-        if vlog_min > page_size / 4 {
-            return corrupt("vlog_min above page_size / 4");
+        let inline_max = u32le(b, sb::INLINE_MAX);
+        if inline_max > page_size / 4 {
+            return corrupt("inline_max above page_size / 4");
         }
         let writer_id = String::from_utf8_lossy(&b[sb::WRITER_ID..sb::WRITER_ID + 32])
             .trim_end_matches('\0')
@@ -112,7 +112,7 @@ impl Superblock {
             page_count: u64le(b, sb::PAGE_COUNT),
             database_uuid: b[sb::DATABASE_UUID..sb::DATABASE_UUID + 16].try_into().unwrap(),
             cipher: b[sb::CIPHER],
-            vlog_min,
+            inline_max,
             profile: b[sb::PROFILE],
             writer_id,
             next_nonce: u64le(b, sb::NEXT_NONCE),

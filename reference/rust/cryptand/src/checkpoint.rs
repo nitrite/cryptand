@@ -132,6 +132,11 @@ pub trait Checkpoints {
 
 impl Checkpoints for Engine {
     fn create_checkpoint(&mut self, name: &str, expires: Option<i64>) -> Result<Checkpoint> {
+        // 10 §2: a checkpoint forces step D.
+        if self.memtable_cell_bytes() > 0 {
+            self.flush()?;
+            self.commit(self.loop_durability)?;
+        }
         let s = self.snapshot()?;
         self.release(&s);
         let c = Checkpoint {
@@ -149,7 +154,7 @@ impl Checkpoints for Engine {
             expires,
         };
         let mut t = std::mem::replace(&mut self.checkpoints, crate::cow::CowTree::new(tree_id::CHECKPOINTS, 0, 0));
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         let r = t.put(&mut self.pager, &key_of(name), &c.encode());
         self.checkpoints = t;
         r?;
@@ -185,7 +190,7 @@ impl Checkpoints for Engine {
 
     fn drop_checkpoint(&mut self, name: &str) -> Result<bool> {
         let mut t = std::mem::replace(&mut self.checkpoints, crate::cow::CowTree::new(tree_id::CHECKPOINTS, 0, 0));
-        t.commit_id = self.sb.commit_id;
+        t.commit_id = self.sb.commit_id + 1;
         let r = t.remove(&mut self.pager, &key_of(name));
         self.checkpoints = t;
         let removed = r?;
@@ -225,6 +230,7 @@ impl Checkpoints for Engine {
         self.vlog_stats_tree.root = c.vlog_stats_root;
         self.changefeed.root = c.changefeed_root;
         self.visible_seq = c.seq;
+        self.flushed_seq = c.seq;
         self.commit(crate::container::Durability::Sync)?;
         Ok(())
     }

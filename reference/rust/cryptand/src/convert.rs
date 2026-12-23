@@ -233,18 +233,32 @@ fn page_encrypted(e: &mut Engine, page: u64) -> Result<bool> {
 
 impl ConvertApi for Engine {
     fn encrypt(&mut self, credential: &[u8], kdf: u8, t_cost: u32, m_cost_kib: u32, lanes: u32) -> Result<()> {
+        if self.conv_pending && self.pager.write_clear && self.keys.is_some() {
+            // 14 §8.3: a decrypt still waiting for a snapshot's pinned
+            // segments has its keys and cipher; encrypting converts back.
+            self.conv_pending = false;
+            self.conv_phase = 0;
+            self.pager.write_clear = false;
+            self.commit(Durability::Sync)?;
+            return Ok(());
+        }
         if self.sb.cipher != 0 {
             return invalid("the file is already encrypted");
         }
-        // A compaction in flight laid its pages out for plaintext; finish it
-        // before the tag reserve changes under it.
-        self.drain_compaction()?;
+        self.conv_pending = false;
+        self.conv_phase = 0;
+        // 14 §8.3 (49665d3), as shrink() starts: one ordinary sync commit in
+        // the old mode, then the running jobs finish (their pages were laid
+        // out for the old tag reserve) before the seal.
+        self.commit(Durability::Sync)?;
+        self.drain_running()?;
         // Their records would be the wrong kind for an encrypted tail.
         self.seal_unsealed_vlog_segments()?;
         let master = random_bytes::<32>();
         let slot = make_keyslot(&master, &self.sb.database_uuid, 0, credential, kdf, t_cost, m_cost_kib, lanes, "keyslot 0")?;
         self.sb.keyslots[..keyslot::SIZE].copy_from_slice(&slot.encode());
         self.sb.cipher = 1;
+        self.sb.value_codec = crate::codec::NONE;
         self.sb.set_feature(feature::CIPHER, true);
         self.sb.set_feature(feature::CONVERTING, false);
         self.refresh_strict();
@@ -260,7 +274,11 @@ impl ConvertApi for Engine {
         if self.sb.cipher == 0 || self.keys.is_none() {
             return invalid("the file is not encrypted, or is not unlocked");
         }
-        self.drain_compaction()?;
+        self.conv_pending = false;
+        self.conv_phase = 0;
+        // 14 §8.3 (49665d3): as encrypt() above.
+        self.commit(Durability::Sync)?;
+        self.drain_running()?;
         self.seal_unsealed_vlog_segments()?;
         self.arm()?; // the cipher stays installed: encrypted pages must still read
         self.pager.write_clear = true;
@@ -282,21 +300,25 @@ impl ConvertApi for Engine {
         // re-lays itself (Java's registerOwner) rather than being rebuilt
         // under it. Written back first, so the census sees what it holds.
         self.commit_indexes()?;
+        // 14 §8.3: phase 0 = (a)-(d) value log, 1 = (e) all segments, 2 = finish.
+        match self.conv_phase {
+            0 => {
+                let want = !self.pager.write_clear;
+                self.convert_value_log(want)?;
+                self.conv_phase = 1;
+                return Ok(Step::More);
+            }
+            1 => {
+                self.convert_segments()?;
+                self.conv_phase = 2;
+                return Ok(Step::More);
+            }
+            _ => {}
+        }
         let c = census(self)?;
-        if !c.plain_segments.is_empty() {
-            // Every segment, every level, into the last level in one job.
-            // Never a subset: a same-level merge of only the plaintext ones
-            // gives its output a newer id than segments holding newer versions
-            // of the same keys, and stale values win (found by the M2.1 sweep).
-            let last = self.policy.last_level();
-            let mut all = Vec::new();
-            for level in 0..=last {
-                all.extend(self.healthy_refs_at(level)?);
-            }
-            if let Some(mut job) = self.begin_compaction(all, last)? {
-                while self.step_compaction(&mut job, None)? {}
-                self.finish_compaction(job)?;
-            }
+        if !c.plain_segments.is_empty() || c.plain_tree_pages > 0 || !c.plain_vlog.is_empty() {
+            self.conv_phase = 0; // written in the old mode since: go round again
+            return Ok(Step::More);
         } else if !c.plain_regions.is_empty() {
             // Re-laid, never re-sealed in place: the chunk size differs.
             for (name, d, start) in c.plain_regions {
@@ -339,21 +361,19 @@ impl ConvertApi for Engine {
                 let d = d.with_root(root);
                 self.catalog.put(&mut self.pager, &name, &d)?;
             }
-        } else if c.plain_tree_pages > 0 {
-            self.relocate_trees()?;
-        } else if !c.plain_vlog.is_empty() {
-            // F-236: one segment at a time, each bounded by its own size.
-            for id in c.plain_vlog {
-                self.collect_segment(id)?;
-            }
-            // The rewrite moved pointers through the memtable.
-            self.flush()?;
+        } else if self.retired_old_mode()? {
+            // Pinned versions keep the old mode (and key) until their snapshot
+            // is released; the first commit after finishes (14 §8.3).
+            self.conv_phase = 2; // the finish only, at the first commit after
+            self.conv_pending = true;
+            return Ok(Step::Done);
         } else if self.pager.write_clear {
             // Nothing encrypted remains: one superblock drops the cipher and
             // the keyslots together, so no file ever says `cipher = 0` while
             // carrying keyslots (14 §6.1). Twice, so neither slot keeps them.
             self.sb.keyslots.fill(0);
             self.sb.cipher = 0;
+            self.sb.value_codec = self.profile.value_codec;
             self.sb.features_required &= !feature::bit(feature::CIPHER);
             self.sb.features_optional &= !(feature::bit(feature::CIPHER) | feature::bit(feature::CONVERTING));
             // Key dropped first: with `cipher = 0`, `sb_mac` is written as
@@ -367,12 +387,14 @@ impl ConvertApi for Engine {
             self.pager.crypto = None;
             self.pager.write_clear = false;
             self.refresh_strict();
+            self.conv_phase = 0;
             self.commit(Durability::Sync)?;
             self.commit(Durability::Sync)?;
             return Ok(Step::Done);
         } else {
             // F-127: nothing plaintext remains; the MAC'd superblock now says
             // so, and from here a plaintext object is tampering.
+            self.conv_phase = 0;
             if self.sb.features_optional & feature::bit(feature::CONVERTING) != 0 {
                 self.sb.features_optional &= !feature::bit(feature::CONVERTING);
                 self.refresh_strict();
@@ -397,5 +419,87 @@ impl ConvertApi for Engine {
 
     fn fully_encrypted(&mut self) -> Result<bool> {
         Ok(self.pager.strict && !self.pager.write_clear && self.conversion()?.done())
+    }
+}
+
+impl Engine {
+    /// 14 §8.3 (a)-(d).
+    fn convert_value_log(&mut self, want: bool) -> Result<()> {
+        let was = std::mem::replace(&mut self.in_maint, true);
+        let r = (|| -> Result<()> {
+            self.seal_unsealed_vlog_segments()?; // (a)
+            self.flush()?; // (b): an empty memtable writes no segment
+            self.commit(self.loop_durability)?;
+            let ids: Vec<u64> =
+                self.vlog_stats.values().filter(|s| !s.retired() && s.bytes > 0).map(|s| s.segment_id).collect();
+            let mut victims = Vec::new();
+            for id in ids {
+                if self.vlog_encrypted(id)? != want {
+                    victims.push(id);
+                }
+            }
+            if victims.is_empty() {
+                return Ok(());
+            }
+            for &id in &victims {
+                self.move_segment(id)?; // (c): move commits never force step D
+            }
+            self.flush()?; // (d)
+            for &id in &victims {
+                self.free_vlog(id)?;
+            }
+            self.commit(self.loop_durability)?;
+            Ok(())
+        })();
+        self.in_maint = was;
+        r
+    }
+
+    /// 14 §8.3 (e): every segment to the last level in the new mode; the
+    /// publish commit rewrites every tree page. No forced flush.
+    fn convert_segments(&mut self) -> Result<()> {
+        let was = std::mem::replace(&mut self.in_maint, true);
+        let r = (|| -> Result<()> {
+            let last = self.policy.last_level();
+            let mut all = Vec::new();
+            for level in 0..=last {
+                all.extend(self.healthy_refs_at(level)?);
+            }
+            if let Some(mut j) = self.begin_compaction(all, last)? {
+                // Ids reserved as compact() does (10 §6.2).
+                let bytes: u64 = j.inputs.iter().map(|r| r.pages as u64 * self.pager.page_size as u64).sum();
+                let n = bytes.div_ceil(self.sb.segment_target_bytes.max(1) as u64) + j.inputs.len() as u64 + 1;
+                j.ids = (self.sb.next_segment_id..self.sb.next_segment_id + n).collect();
+                self.sb.next_segment_id += n;
+                while !j.done {
+                    self.compaction_step(&mut j, u64::MAX)?;
+                }
+                self.finish_compaction(j)?;
+            }
+            self.relocate_trees()?;
+            self.commit(self.loop_durability)?;
+            Ok(())
+        })();
+        self.in_maint = was;
+        r
+    }
+
+    /// A retired segment a live snapshot pins, still in the old mode.
+    pub(crate) fn retired_old_mode(&mut self) -> Result<bool> {
+        let want = !self.pager.write_clear;
+        // Pinned: freed while a snapshot still live now was older than the free.
+        let oldest = self.live_snapshots.iter().map(|s| s.seq).min();
+        let ids: Vec<u64> = self
+            .vlog_stats
+            .values()
+            .filter(|s| s.retired() && oldest.is_some_and(|o| o < s.last_gc_seq))
+            .map(|s| s.segment_id)
+            .collect();
+        for id in ids {
+            if self.vlog_encrypted(id)? != want {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

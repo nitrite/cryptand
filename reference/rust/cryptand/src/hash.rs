@@ -56,26 +56,36 @@ const fn crc_tables() -> [[u32; 256]; 8] {
 static CRC_T: [[u32; 256]; 8] = crc_tables();
 
 pub fn crc32c(data: &[u8]) -> u32 {
+    crc32c_from(0xFFFF_FFFF, data)
+}
+
+/// 04 §6.2 (f0c4f7d): a value-log record's crc32c covers the segment's
+/// `crc_seed` (u64 LE) first, then the record bytes.
+pub fn crc32c_seeded(seed: u64, data: &[u8]) -> u32 {
+    crc32c_from(!crc32c(&seed.to_le_bytes()), data)
+}
+
+fn crc32c_from(init: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("crc") {
         // SAFETY: the feature the function is compiled for was just detected.
-        return unsafe { crc32c_arm(data) };
+        return unsafe { crc32c_arm(init, data) };
     }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("sse4.2") {
         // SAFETY: the feature the function is compiled for was just detected.
-        return unsafe { crc32c_x86(data) };
+        return unsafe { crc32c_x86(init, data) };
     }
-    crc32c_table(data)
+    crc32c_table(init, data)
 }
 
 #[cfg(target_arch = "aarch64")]
 /// # Safety
 /// The CPU must support `crc` (checked by [`crc32c`]).
 #[target_feature(enable = "crc")]
-unsafe fn crc32c_arm(data: &[u8]) -> u32 {
+unsafe fn crc32c_arm(init: u32, data: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd};
-    let mut crc = 0xFFFF_FFFFu32;
+    let mut crc = init;
     let mut words = data.chunks_exact(8);
     for w in &mut words {
         crc = __crc32cd(crc, u64::from_le_bytes(w.try_into().unwrap()));
@@ -90,9 +100,9 @@ unsafe fn crc32c_arm(data: &[u8]) -> u32 {
 /// # Safety
 /// The CPU must support `sse4.2` (checked by [`crc32c`]).
 #[target_feature(enable = "sse4.2")]
-unsafe fn crc32c_x86(data: &[u8]) -> u32 {
+unsafe fn crc32c_x86(init: u32, data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
-    let mut crc = 0xFFFF_FFFFu64;
+    let mut crc = init as u64;
     let mut words = data.chunks_exact(8);
     for w in &mut words {
         crc = _mm_crc32_u64(crc, u64::from_le_bytes(w.try_into().unwrap()));
@@ -104,8 +114,8 @@ unsafe fn crc32c_x86(data: &[u8]) -> u32 {
     !crc
 }
 
-fn crc32c_table(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+fn crc32c_table(init: u32, data: &[u8]) -> u32 {
+    let mut crc = init;
     let mut d = data;
     while d.len() >= 8 {
         let w0 = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) ^ crc;
@@ -166,7 +176,10 @@ mod tests {
         for start in 0..9 {
             for len in (0..80).chain([4096 - 4, 4096]) {
                 let d = &data[start..start + len];
-                assert_eq!(crc32c(d), crc32c_table(d), "offset {start}, length {len}");
+                assert_eq!(crc32c(d), crc32c_table(0xFFFF_FFFF, d), "offset {start}, length {len}");
+                let mut cat = 0x1234_5678_9abc_def0u64.to_le_bytes().to_vec();
+                cat.extend_from_slice(d);
+                assert_eq!(crc32c_seeded(0x1234_5678_9abc_def0, d), crc32c(&cat), "seeded, length {len}");
             }
         }
     }

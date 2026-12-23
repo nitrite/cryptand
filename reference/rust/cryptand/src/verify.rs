@@ -102,7 +102,7 @@ impl EngineVerify for Engine {
         // F-081: the slot on disk, not `self.sb`: between commits the
         // in-memory copy has moved on and its `sb_mac` is the last commit's.
         if self.keys.is_some() {
-            let slot = if self.sb.commit_id % 2 == 1 { 0 } else { 1 };
+            let slot = self.pager.last_slot as u8;
             let on_disk = self.pager.read_slot(slot).and_then(|b| crate::container::Superblock::parse(&b));
             match on_disk {
                 Ok(sb) => {
@@ -331,8 +331,6 @@ impl EngineVerify for Engine {
                 Ok(h) => {
                     if h.segment_id != s.segment_id
                         || h.tier as u8 != s.tier
-                        || h.heat as u8 != s.heat
-                        || h.created_seq != s.created_seq
                     {
                         r.add(
                             Class::Corruption,
@@ -362,7 +360,7 @@ impl EngineVerify for Engine {
                             raw = self.pager.read_at(at, whole)?;
                         }
                     }
-                    let rec = match vlog::decode_record(&raw, false) {
+                    let rec = match vlog::decode_record(self.vlog_seed_of(id)?, &raw, false) {
                         Ok(x) => x,
                         Err(e) => {
                             r.add(Class::Corruption, format!("value-log segment {id}: {e}"));
@@ -448,6 +446,8 @@ impl EngineVerify for Engine {
             .filter_map(|e| extent_pages(e.start_page, e.pages as u64, page_count))
             .map(|r| (r.start, r.end))
             .collect();
+        // 01 §6: a running job's placed outputs are free in tree 1.
+        free.extend(self.held_outputs.iter().map(|(&s, &(n, _))| (s, s + n as u64)));
         // Pages an edit since the last commit orphaned, which the next commit
         // moves into the list (`persist_freelist`). Opening a file whose writer
         // left a value-log segment unsealed edits tree 7 (§2.1 step 8), and
@@ -516,18 +516,25 @@ impl EngineVerify for Engine {
             }
             covered = covered.max(next.1).max(next.0.min(page_count));
         }
-
-        // §11 invariant 11.
-        let debt = self.locality_debt() * 100.0;
-        if debt > self.sb.locality_debt_pct as f64 {
-            r.add(
-                Class::Warning,
-                format!(
-                    "locality_debt {debt:.1} % is above locality_debt_pct {} %",
-                    self.sb.locality_debt_pct
-                ),
-            );
+        // §9 step 7, 01 §6: a free extent lies inside the file. A cut below
+        // the fallback slot's page_count leaves its free tree naming pages
+        // the file no longer holds.
+        let ps = self.pager.page_size as u64;
+        for &(start, end) in &free {
+            if self.pager.ensure_within(start * ps, (end - start) * ps).is_err() {
+                r.add(Class::Corruption, format!("free extent claims {} pages from {start}, but the file ends before it", end - start));
+            }
         }
+
+        // §11 invariant 11 (04 §6.7): used ≤ space_bound, unless no eligible
+        // victim exists or the last commit alone carried it over. The file
+        // cannot say which, so a warning, never corruption.
+        let (used, _) = self.space_used_and_live();
+        let (_, bound) = self.space_levels();
+        if used > bound && self.pick_victim().is_some() {
+            r.add(Class::Warning, format!("used {used} B is over space_bound {bound} B with an eligible victim"));
+        }
+
         Ok(r)
     }
 }
