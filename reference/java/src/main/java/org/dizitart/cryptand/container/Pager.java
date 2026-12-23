@@ -536,8 +536,39 @@ public final class Pager {
         }
         long start = pageCount;
         pageCount += pages;
+        extendFile();
         return start;
     }
+
+    /**
+     * 01 §6 MAY: the file grows ahead of {@code page_count}, rounded up to
+     * {@link #GROW_CHUNK_PAGES}, before anything is written in the new extent
+     * or past it (as Rust's {@code set_len}). Writing pages past a value-log
+     * extent still being filled, with the file not yet covering it, cost APFS
+     * about 8 MB of device writes per fsync (SyncCost "sparse": 1.129 against
+     * 1.004 here; P2 load WA 1.280 against Rust's 1.110).
+     */
+    private void extendFile() {
+        long want = (pageCount + GROW_CHUNK_PAGES - 1) / GROW_CHUNK_PAGES * GROW_CHUNK_PAGES * pageSize;
+        if (want <= fileLength || NO_EXTEND) {
+            return;
+        }
+        if (file.readOnly()) {
+            return;
+        }
+        long now = file.size();
+        if (now < want) {
+            file.write(want - 1, new byte[1]);
+            now = want;
+        }
+        fileLength = now;
+    }
+
+    static final int GROW_CHUNK_PAGES = 64;
+    /** Diagnostics only (G1): CRYPTAND_DIAG_NO_EXTEND turns the growth ahead off, to measure it. */
+    private static final boolean NO_EXTEND = System.getenv("CRYPTAND_DIAG_NO_EXTEND") != null;
+    /** The file's length as last seen or extended; 0 until the first growth looks. */
+    private long fileLength;
 
     static final boolean DIAG = System.getenv("CRYPTAND_ALLOC_DIAG") != null;
     /** Diagnostics only: S's commit id and the retention floor before the S cap, set by the engine. */
@@ -771,6 +802,7 @@ public final class Pager {
         }
         long start = pageCount;
         pageCount += pages;
+        extendFile();
         unpublished.put(start, pages);
         if (allocTrace != null) {
             allocTrace.add(new long[] {start, pages});
@@ -1519,5 +1551,6 @@ public final class Pager {
     /** Returns the space past {@code page_count} to the filesystem. */
     public synchronized void truncateFile() {
         file.truncate(pageCount * (long) pageSize);
+        fileLength = 0; // looked up again at the next growth
     }
 }

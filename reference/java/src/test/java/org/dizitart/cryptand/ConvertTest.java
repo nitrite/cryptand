@@ -312,9 +312,17 @@ class ConvertTest {
                     assertArrayEquals(value(i), e.get(T, key(i), snap.seq(), 0), "round " + round + ", snapshot: key " + i);
                 }
             }
+            e.batch().put(T, key(0), value(0)).commit(); // an open, plaintext value-log segment
+            java.util.List<Long> open = new java.util.ArrayList<>();
+            e.vlog().openSegments().forEach(v -> open.add(v.segmentId));
+            assertTrue(!open.isEmpty(), "no open value-log segment");
             e.unpin(snap);
             e.commitNow(true); // the pin is gone: the last decrypt finishes
             assertEquals(0, e.superblock().cipher, "decrypt finished once the snapshot was released");
+            java.util.List<Long> after = new java.util.ArrayList<>();
+            e.vlog().openSegments().forEach(v -> after.add(v.segmentId));
+            // F-273: 14 §8.3 has no seal at the finish; the open segments are already plaintext.
+            assertEquals(open, after, "decrypt's finish sealed an open value-log segment");
         } finally {
             e.close();
         }

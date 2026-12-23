@@ -5637,7 +5637,7 @@ public final class Engine implements AutoCloseable {
         pager.setCrypto(null);
         pager.setWriteClear(false);
         refreshStrict();
-        vlog.switchMode(null, false);
+        vlog.setMode(null, false); // F-273: no seal at the finish (14 §8.3)
         options.password = null;
         options.rawKey = null;
         syncCommit(); // twice, as Dart's

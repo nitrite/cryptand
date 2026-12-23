@@ -178,6 +178,16 @@ public final class Vlog {
         this.writeClear = writeClear;
     }
 
+    /**
+     * Sets the cipher and framing without sealing: decrypt's finish (14 §8.3
+     * has no seal there), whose open segments are already plaintext since the
+     * seal at the start of decrypt() (F-273).
+     */
+    public synchronized void setMode(FileCipher cipher, boolean writeClear) {
+        this.cipher = cipher;
+        this.writeClear = writeClear;
+    }
+
     /** {@code value_codec} for new segments; set by the engine from the superblock (01 §2). */
     public volatile int valueCodec = Superblock.Codec.NONE;
     /** The engine's {@code next_seq}, for {@code created_seq} and {@code sealed_seq}. */
