@@ -242,6 +242,20 @@ fn crash_before_the_first_close_reopens() {
     }
 }
 
+/// F-275: rows a failed commit already took from the shards are still owed a
+/// commit; the next `commit_once` publishes them, not "nothing to do".
+#[test]
+fn a_commit_after_a_failed_one_publishes_its_rows() {
+    let t = TempDb::new("f275");
+    let store = cryptand::store::Store::create(&t.path, Profile::Desktop).unwrap();
+    let seq = store.put(T, &Value::NitriteId(1), b"x").unwrap();
+    fault::arm(&t.path, Plan { eio_at_sync: Some(0), ..Plan::default() });
+    assert!(store.commit_once().is_err());
+    fault::disarm(&t.path);
+    assert!(store.commit_once().unwrap() > 0);
+    assert!(store.shared.visible_seq.load(std::sync::atomic::Ordering::SeqCst) >= seq);
+}
+
 /// F-095: a commit whose superblock write fails must not keep its number.
 /// Slots alternate by `commit_id`, so the retry, numbered one too high,
 /// overwrote the last durable superblock; and an unpublished nonce floor

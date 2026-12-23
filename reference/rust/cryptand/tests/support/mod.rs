@@ -39,10 +39,13 @@ pub struct TempDb {
 
 impl TempDb {
     pub fn new(tag: &str) -> TempDb {
+        // The clock ticks in microseconds: two tests at once can read the same time.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut p = std::env::temp_dir();
         p.push(format!(
-            "cryptand-test-{tag}-{}-{}.cryptand",
+            "cryptand-test-{tag}-{}-{}-{}.cryptand",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

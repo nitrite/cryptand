@@ -55,7 +55,8 @@ pub struct Shared {
     /// One commit cycle at a time (F-275): from drain to publish the rows are
     /// in neither a shard nor the engine, and a second cycle would publish a
     /// watermark past them, or report nothing to commit.
-    cycle: Mutex<()>,
+    /// True while rows a failed cycle drained still wait for a commit.
+    cycle: Mutex<bool>,
     /// Odd while drained rows are on their way into the engine; `get` retries.
     handover: AtomicU64,
     pub woken: Condvar,
@@ -75,7 +76,7 @@ impl Shared {
     /// Steps A-G once. Returns 0 when nothing was buffered; every row written
     /// before the call is then already published.
     fn commit_cycle(&self, engine: &Mutex<Engine>, durability: Durability) -> Result<u64> {
-        let _cycle = self.cycle.lock().unwrap();
+        let mut unpublished = self.cycle.lock().unwrap();
         let mut drained: Vec<(Vec<u8>, MemEntry)> = Vec::new();
         let next_seq = {
             let _all_landed = self.in_flight.write().unwrap();
@@ -87,10 +88,11 @@ impl Shared {
             }
             self.next_seq.load(Ordering::SeqCst)
         };
-        if drained.is_empty() {
+        if drained.is_empty() && !*unpublished {
             self.handover.fetch_add(1, Ordering::SeqCst);
             return Ok(0);
         }
+        *unpublished = true;
         let mut e = engine.lock().unwrap();
         e.next_seq = e.next_seq.max(next_seq);
         drained.sort_by_key(|(ik, _)| crate::segment::parse_internal_key(ik).map(|k| k.seq).unwrap_or(0));
@@ -101,6 +103,7 @@ impl Shared {
         e.flush()?;
         // The commit runs the maintenance loop (10 §6.2).
         let id = e.commit(durability)?;
+        *unpublished = false;
         // Step G: wake every writer waiting at or below visible_seq.
         self.visible_seq.store(e.visible_seq, Ordering::SeqCst);
         self.commits.fetch_add(1, Ordering::SeqCst);
@@ -138,7 +141,7 @@ impl Store {
             shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
             visible_seq: AtomicU64::new(engine.visible_seq),
             in_flight: RwLock::new(()),
-            cycle: Mutex::new(()),
+            cycle: Mutex::new(false),
             handover: AtomicU64::new(0),
             woken: Condvar::new(),
             stop: AtomicBool::new(false),
