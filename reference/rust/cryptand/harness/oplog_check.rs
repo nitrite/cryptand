@@ -438,10 +438,6 @@ fn hop(log: &str, db: &Path, from: usize, to: usize) -> Result<String, String> {
     e.now_ms = Some(clock);
     let trees = h["trees"].as_u64().unwrap_or(1) as u32;
     let seen_visible = e.visible_seq;
-    let mut e = e;
-    // The model's clock starts at 0; the engine's must too, or maintenance
-    // (which drops expired rows) reads the wall clock until the first ttl_advance.
-    e.now_ms = Some(0);
     let mut r = Run { path: db.to_path_buf(), encrypted, e, committed: model.clone(), model, snaps: HashMap::new(), clock, trees, seen_visible, erased: false };
     let out = (|| {
         r.digest_check().map_err(|e| format!("at open: {e}"))?;
