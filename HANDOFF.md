@@ -64,6 +64,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N5 must re-enable the tests each session disabled as "1.x vectors until N5".
 
 ## Log
+- 12-23 08:40: J's last vector difference (s3) is a seal in finishDecrypt() that 14 §8.3 does not have; not the backup, as the 01:10 line says.
+  With scratch fixes to R (conversion start) and J (that seal), R, J and D give the same traces on all 12 vectors. Neither fix is committed yet.
 - 12-23 08:20 (recommended option, human away): 14 §8.3 how encrypt()/decrypt() start: one ordinary `sync` commit, finish running jobs, seal,
   switch. R used the 1.x drain_compaction(), which breaks 04 §5.4's id reservation; J and D do not finish the running jobs yet.
   With it, a scratch R passes all 12 vectors with n3-mobile-s1..s3 re-recorded, and D f6cf5ce gives the same traces.
