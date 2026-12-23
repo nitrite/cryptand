@@ -298,7 +298,7 @@ public final class Engine implements AutoCloseable {
     private final java.util.concurrent.locks.Condition visibleChanged = seqLock.newCondition();
     private Thread committer;
     private volatile boolean closing;
-    private volatile RuntimeException committerFailure;
+    volatile RuntimeException committerFailure;
     private volatile long appliedDelayMs;
     private volatile double lastLocalityDebt;
     /**
@@ -1419,21 +1419,43 @@ public final class Engine implements AutoCloseable {
         return (int) Long.remainderUnsigned(hashOf(treeId, cke), shards.length);
     }
 
+    /**
+     * Returns only once {@code visibleSeq >= seq}. F-277: the failure is read
+     * once and thrown; read again after the loop, the committer could have
+     * cleared it to retry, and a batch that was never saved was acknowledged.
+     */
     private void awaitVisible(long seq) {
+        boolean interrupted = false;
+        RuntimeException failed = null;
         seqLock.lock();
         try {
-            while (visibleSeq < seq && !closing && committerFailure == null) {
+            while (visibleSeq < seq) {
+                failed = committerFailure;
+                if (failed == null && closing) {
+                    failed = new IllegalStateException("database closed before the commit was saved");
+                }
+                if (failed != null) {
+                    break;
+                }
                 try {
                     visibleChanged.await(20, java.util.concurrent.TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
+                    interrupted = true; // the batch is already published: its outcome is still owed
                 }
             }
         } finally {
             seqLock.unlock();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
-        checkCommitter();
+        Runnable hook = afterAwaitHook;
+        if (hook != null) {
+            hook.run();
+        }
+        if (failed != null) {
+            throw failed;
+        }
     }
 
     /**
@@ -3853,6 +3875,8 @@ public final class Engine implements AutoCloseable {
     static volatile Runnable afterEntriesHook;
     /** Test seam (F-101): runs between tree 7's publish and the superblock. */
     static volatile Runnable afterStatsHook;
+    /** Tests: runs between the end of a commit's wait and its result. */
+    static volatile Runnable afterAwaitHook;
     /** Test seam (F-162): runs at the top of each compactor round. */
     static volatile Runnable compactorHook;
 
