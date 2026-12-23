@@ -316,6 +316,40 @@ class FaultTest {
         }
     }
 
+    /**
+     * F-304: a batch that fails on a later value took back that record only. The
+     * ones before it stayed counted live, though no entry will ever name them.
+     */
+    @Test
+    void aBatchThatFailsLeavesNoRecordCounted(@TempDir Path dir) throws Exception {
+        for (boolean encrypted : new boolean[] {false, true}) {
+            Path path = dir.resolve("db-" + encrypted);
+            Engine e = Engine.create(path, options(encrypted, true));
+            try {
+                e.batch().put(TREE, k(1), filled(3000, (byte) 1)).commit(); // opens the segment
+                Faults.Plan p = new Faults.Plan();
+                p.enospcAtWrite = 1; // the batch's second value
+                Faults.arm(path, p);
+                Engine.Batch b = e.batch();
+                b.put(TREE, k(1), filled(3000, (byte) 2));
+                b.put(TREE, k(2), filled(3000, (byte) 2));
+                org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, b::commit);
+                Faults.disarm(path);
+                e.batch().put(TREE, k(3), filled(3000, (byte) 3)).commit();
+                assertTrue(Arrays.equals(filled(3000, (byte) 1), e.get(TREE, k(1))));
+                for (int i = 0; i < 2; i++) { // F-306: the same batch, tried again, stored the value's pointer as the value
+                    b.commit();
+                    assertTrue(Arrays.equals(filled(3000, (byte) 2), e.get(TREE, k(1))));
+                }
+                var bad = org.dizitart.cryptand.ops.Verify.run(e).findings();
+                assertTrue(bad.stream().noneMatch(f -> f.kind() == org.dizitart.cryptand.ops.Verify.Kind.CORRUPTION),
+                        "encrypted=" + encrypted + ": " + bad);
+            } finally {
+                e.close();
+            }
+        }
+    }
+
     private static long[] slotCommitIds(Path path, int pageSize) throws java.io.IOException {
         byte[] all = java.nio.file.Files.readAllBytes(path);
         return new long[] {

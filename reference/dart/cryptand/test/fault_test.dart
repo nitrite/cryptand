@@ -438,6 +438,57 @@ int _below(List<int> rng, int n) => _mod(_mix(rng), n < 1 ? 1 : n);
 void main() {
   _f095();
 
+  /// F-304: a full disk refuses the new value of a key. The old one is still
+  /// the key's value, so it must still be counted live: at 0 its segment is
+  /// freed unread.
+  test('an overwrite that fails leaves the old value counted', () async {
+    final dir = Directory.systemTemp.createTempSync('f304-');
+    try {
+      for (final (encrypted, at) in [
+        for (final x in [false, true]) for (var n = 0; n < 6; n++) (x, n)
+      ]) {
+        // Write [at] fails: the session's publish, a segment's head, a value.
+        final path = '${dir.path}/$encrypted-$at';
+        final key = encrypted ? Uint8List.fromList(_key) : null;
+        var db = await _create(path, encrypted);
+        await db.engine.put(_tree, _k(1), Uint8List(3000)..fillRange(0, 3000, 1));
+        await db.engine.flush();
+        await db.engine.commit();
+        await db.engine.close();
+        db = await DatabaseFile.open(path, key: key); // the value's segment is sealed now
+        final e = db.engine;
+        Faults.arm(path, Plan()..enospcAtWrite = at);
+        var last = 1;
+        for (var v = 2; !Faults.fired && v < 9; v++) {
+          try {
+            await e.put(_tree, _k(1), Uint8List(3000)..fillRange(0, 3000, v));
+            last = v;
+          } on FileSystemException {
+            // the injected one
+          }
+        }
+        expect(Faults.fired, isTrue);
+        Faults.disarm(path);
+        for (var i = 10; i < 20; i++) {
+          await e.put(_tree, _k(i), Uint8List(3000));
+          await e.flush();
+          await e.compact();
+          await e.commit();
+        }
+        expect(e.get(_tree, _k(1)), Uint8List(3000)..fillRange(0, 3000, last),
+            reason: 'enc=$encrypted at=$at');
+        // A failed publish may leave a page or two to repair, never an extent.
+        final bad = e.verifyStructure().findings.where((f) => f.kind != FindingClass.warning);
+        expect(bad.where((f) => f.kind != FindingClass.leak), isEmpty, reason: 'enc=$encrypted at=$at');
+        expect(bad.length, lessThan(3), reason: 'enc=$encrypted at=$at');
+        await e.close();
+        File(path).deleteSync();
+      }
+    } finally {
+      dir.deleteSync(recursive: true);
+    }
+  });
+
   /// F-301: checking an unsynced superblock at open left a descriptor behind;
   /// some thousand reopens in, the process could open nothing more. Closing it
   /// must not cost the writer its lock (F-204).

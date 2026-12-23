@@ -1,6 +1,6 @@
 # HANDOFF — Cryptand 2 (one algorithm, WA 1.x)
 
-## State (2026-12-23)
+## State (2026-12-24)
 
 - N3 is done and merged into `dart-storage`: R 534e9a9, J 60c38ab, D 132f736. `tools/gate.sh quick` green on the merge
   (6c05836), interop, 3x3 multiproc and op-log hops included.
@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: no row in F-252..F-303 is open; 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: no row in F-252..F-306 is open; 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -30,6 +30,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Remote and traps
 
+- Delete database files after every test run, here and on the remote (human 12-24). Keep the logs (remote `~/n5-logs`).
 - Remote `anindya@207.254.39.186`: ONE clone `~/Documents/codebase/cryptand`
   (consolidated 11-01 at the human's request; old dirty diffs saved in
   `~/cryptand-patches`). Jazzer needs JDK 21. Databases go in `~/soakdb`.
@@ -59,9 +60,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N5: J failed 1 of 3000 fault seeds, `enospc` in 0..1000 (remote `~/n5c/java-fault-0..1000.log`): find it, fix it, check R and D.
-   Then read the rest of `~/n5c/*.log` (R's 3000 fault seeds, D's and J's backup replays; each must end in `exit 0`). Done with
-   0 failures: 1000 kills per language twice, D's 3000 fault seeds, R's 30 backup replays. Then mark N5 done.
+1. N5: `gate.sh full` is green with F-304..F-306 fixed. The remote reruns the fault seeds (3000 per language) and kills 2001..3001
+   on that code: `~/n5-logs/n5d/*.log`, each must end in `exit 0`. Then mark N5 done.
 2. N6.
 
 Carried to later milestones:
@@ -71,6 +71,8 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-24: F-304..F-306 (writes that fail on a full disk) fixed. `gate.sh`, `fuzz.sh` and `torture.py` delete their temporary files.
+  Never run two `torture.py` on the same seeds at once: they share file names.
 - 12-23: F-300 backup rewritten; F-296 and F-299 fixed; F-301 (D) and F-302 (J) handle leaks; F-303: the fault harnesses and the
   attack tool could pass on nothing.
 - 12-23: N5 code: F-281, F-283..F-295, F-297, F-298 fixed; full gate now runs fuzz and 200 kills per language. No writer makes blobs yet,

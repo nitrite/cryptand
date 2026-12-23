@@ -1477,7 +1477,6 @@ final class Engine {
     multiproc?.beatIfDue(); // 13 §8 rule 5
     sessionPublish();
     final cke = encodeKey(key);
-    _accountOverwrite(userKeyPrefix(treeId, cke)); // 04 §6.7
     final seq = _nextSeq++;
     final ik = internalKey(treeId, cke, seq, op);
 
@@ -1495,6 +1494,9 @@ final class Engine {
       kind = ValueKind.inline;
       stored = encodedValue;
     }
+    // 04 §6.7. F-304: after the value is written. If it cannot be, the old
+    // entry stays, and stays counted.
+    _accountOverwrite(userKeyPrefix(treeId, cke));
     _memPut(ik, kind, stored, expiryMs);
     if (op != Op.delete) {
       liveKeyBytes += cke.length + (kind == ValueKind.vlog ? 0 : stored.length);

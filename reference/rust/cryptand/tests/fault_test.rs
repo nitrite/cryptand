@@ -262,6 +262,41 @@ fn a_commit_after_a_failed_one_publishes_its_rows() {
     assert!(store.shared.visible_seq.load(std::sync::atomic::Ordering::SeqCst) >= seq);
 }
 
+/// F-304: a full disk refuses the new value of a key. The old one is still the
+/// key's value, so it must still be counted live: at 0 its segment is freed unread.
+#[test]
+fn an_overwrite_that_fails_leaves_the_old_value_counted() {
+    for (encrypted, at) in [false, true].into_iter().flat_map(|x| (0..6).map(move |n| (x, n))) {
+        let t = TempDb::new(&format!("fault-overwrite-{encrypted}-{at}"));
+        let mut e = create(&t.path, encrypted);
+        e.put(T, &Value::NitriteId(1), &[1; 3000]).unwrap();
+        e.flush().unwrap();
+        e.commit(Durability::Sync).unwrap();
+        e.close(true).unwrap();
+        let mut e = Engine::open(&t.path, encrypted.then_some(&KEY[..])).unwrap(); // the value's segment is sealed now
+        // Write `at` fails: a segment's head page, or a value.
+        fault::arm(&t.path, Plan { enospc_at_write: Some(at), ..Plan::default() });
+        let mut last = 1;
+        for v in 2..9 {
+            match e.put(T, &Value::NitriteId(1), &[v; 3000]) {
+                Ok(_) => last = v,
+                Err(_) => break,
+            }
+        }
+        assert!(last < 8, "write {at} never failed");
+        fault::disarm(&t.path);
+        for i in 10..20 {
+            e.put(T, &Value::NitriteId(i), &[3; 3000]).unwrap();
+            e.flush().unwrap();
+            e.compact().unwrap();
+            e.commit(Durability::Sync).unwrap();
+        }
+        assert_eq!(e.get(T, &Value::NitriteId(1)).unwrap().unwrap(), [last; 3000], "enc={encrypted} at={at}");
+        let r = e.verify().unwrap();
+        assert!(r.findings.iter().all(|f| f.class == Class::Warning), "enc={encrypted} at={at}: {r:?}");
+    }
+}
+
 /// F-277: a writer waiting on a device that keeps failing is told, and one
 /// the store closed under is not told its row is durable.
 #[test]

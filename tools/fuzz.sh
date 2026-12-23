@@ -6,6 +6,7 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../reference/rust/cryptand" || exit 1
 cargo +nightly fuzz build || exit 1
 export SECS="${1:-60}" S; S=$(mktemp -d)
+trap 'rm -rf "$S"' EXIT
 one() {
   mkdir -p "$S/$1" "fuzz/corpus/$1"
   local seeds=("fuzz/corpus/$1"); [[ $1 == open_* ]] && seeds+=(../../conformance/files)

@@ -99,7 +99,12 @@ final class VlogSegment {
     crcSeed = this.store.commitId;
     startPage = this.store.allocExtent(pageCount);
     this.store.exemptFromSync(startPage); // 01 §6
-    _writeHeadPage();
+    try {
+      _writeHeadPage();
+    } catch (_) {
+      this.store.freeExtent(startPage, pageCount); // F-305: owned by nothing
+      rethrow;
+    }
   }
 
   /// A segment a file holds, for `DatabaseFile.open`: reads the head page
@@ -721,7 +726,10 @@ final class ValueLog {
     if (seg != null && seg.remaining >= need && seg.encrypted == enc) {
       return seg;
     }
-    if (seg != null) seg.seal(seq: nextSeq());
+    if (seg != null) {
+      seg.seal(seq: nextSeq());
+      _open.remove(stream); // F-305: opening the next one may fail
+    }
     var pages = (segmentBytes + pageSize - 1) ~/ pageSize;
     if (pages * pageSize - VlogSegment.dataOffset < need) {
       pages = (need + VlogSegment.dataOffset + pageSize - 1) ~/ pageSize;

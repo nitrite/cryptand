@@ -8,7 +8,7 @@ the last acknowledged one (no acked write lost; every op all-or-nothing).
   tools/torture.py rust|java|dart A B [oplog_gen knobs...]   seeds A..B-1
 Failing logs and files are kept in reference/bench/runs/torture/.
 """
-import os, random, signal, subprocess, sys, time
+import glob, os, random, signal, subprocess, sys, tempfile, time
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 rel = f"{root}/reference/rust/target/release"
@@ -32,7 +32,9 @@ def build(lang):
     subprocess.run(["mvn", "-B", "-q", "dependency:build-classpath", f"-Dmdep.outputFile={cp}",
                     "-Dmdep.includeScope=test"], cwd=java, check=True)
     jcp = f"{java}/target/classes:{java}/target/test-classes:{open(cp).read().strip()}"
-    return ["java", "-cp", jcp, "org.dizitart.cryptand.lsm.OplogCheckTest"]
+    # macOS Java ignores TMPDIR; JAVA_TOOL_OPTIONS would print a line where the verdict is read.
+    os.environ.pop("JAVA_TOOL_OPTIONS", None)
+    return ["java", f"-Djava.io.tmpdir={os.environ['TMPDIR']}", "-cp", jcp, "org.dizitart.cryptand.lsm.OplogCheckTest"]
 
 
 def one(cmd, seed, knobs):
@@ -82,7 +84,8 @@ def one(cmd, seed, knobs):
     ok = r.returncode == 0 and res and res[-1].startswith("ok")
     if ok:
         # The backup op writes s<seed>.bak (Rust) or s<seed>.cff.bak (Java).
-        for p in (log, db, db[:-4] + ".bak", db + ".bak"):  # an erase may have removed the file already
+        # A kill can leave the lock and a rotation's sidecar too.
+        for p in (log, db[:-4] + ".bak", *glob.glob(db + "*")):  # an erase may have removed the file already
             if os.path.exists(p):
                 os.remove(p)
     return ok, f"seed {seed}: killed after ack {seen}/{acks} (line {last}): {res[-1] if res else 'no output'}"
@@ -105,4 +108,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory() as d:  # a killed child leaves its temporary files behind
+        os.environ["TMPDIR"] = d
+        main()

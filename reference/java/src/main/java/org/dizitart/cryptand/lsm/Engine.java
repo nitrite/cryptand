@@ -952,6 +952,8 @@ public final class Engine implements AutoCloseable {
         final boolean hasExpiry;
         int kind;
         int rawLen;
+        /** Where a VLOG value went. {@code value} stays the caller's: a batch may be committed again (F-306). */
+        VlogPointer placed;
 
         Staged(int treeId, byte[] cke, byte[] value, int op, long expiryMs, boolean hasExpiry,
                 int kind) {
@@ -1186,10 +1188,20 @@ public final class Engine implements AutoCloseable {
             // to the value log; existing blobs are still read and compacted.
             if ((sb.vlogMin > 0 && value.length > sb.vlogMin) // 04 §6.5: longer than inline_max
                     || (sb.blobThreshold > 0 && value.length >= sb.blobThreshold)) {
+                try {
+                    e.placed = vlog.append(VlogSegment.STREAM_WRITE, new VlogSegment.Record(e.treeId, seq, e.cke, value));
+                } catch (RuntimeException x) {
+                    // F-304: no entry will name the values already written, so they are not live.
+                    for (int i = 0; base + i < seq; i++) {
+                        Staged d = staged.get(i);
+                        if (d.kind == BtreePage.Kind.VLOG) {
+                            vlog.countDead(d.placed, d.cke.length + d.rawLen, 1, base + i);
+                        }
+                    }
+                    throw x;
+                }
                 e.kind = BtreePage.Kind.VLOG;
-                VlogPointer p = vlog.append(VlogSegment.STREAM_WRITE, new VlogSegment.Record(e.treeId, seq, e.cke, value));
-                e.value = p.encode();
-                bytesValue.add(p.len());
+                bytesValue.add(e.placed.len());
             } else {
                 e.kind = BtreePage.Kind.INLINE;
             }
@@ -1265,7 +1277,7 @@ public final class Engine implements AutoCloseable {
                     pendingRangeDeletes.add(rd);
                 } else {
                     cell = new BtreePage.Leaf(ik, e.kind == KIND_UNSET ? BtreePage.Kind.EMPTY : e.kind,
-                            e.expiryMs, e.hasExpiry, e.value, 0);
+                            e.expiryMs, e.hasExpiry, e.kind == BtreePage.Kind.VLOG ? e.placed.encode() : e.value, 0);
                 }
                 int sh = shardIndex(e.treeId, e.cke);
                 BtreePage.Leaf replaced = shards[sh].put(ik, cell);

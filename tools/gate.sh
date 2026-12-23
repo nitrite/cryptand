@@ -10,6 +10,10 @@ ulimit -n 4096 2>/dev/null || true
 mode="${1:-}"; [[ $mode == quick || $mode == full ]] || { echo "usage: $0 quick|full" >&2; exit 2; }
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ref="$root/reference"
+# Every stage's temporary files go here and are deleted at the end: a process
+# killed by a test cannot clean up after itself, and thousands filled a disk.
+TMPDIR="$(mktemp -d)"; export TMPDIR
+trap 'rm -rf "$TMPDIR"' EXIT
 
 stage() {  # stage <name> <dir> <cmd...>
   local name=$1 dir=$2; shift 2
@@ -28,7 +32,7 @@ stage "rust test (debug)"   "$ref/rust" cargo test --workspace -q --features cry
 stage "rust test (release)" "$ref/rust" cargo test --workspace --release -q --features cryptand/harness
 stage "rust clippy"         "$ref/rust" cargo clippy -q --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious
 stage "oplog_gen tests"     "$ref/rust" cargo test -q -p cryptand --features harness --bin oplog_gen
-stage "java verify"         "$ref/java" mvn -B -q verify
+stage "java verify"         "$ref/java" env JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=$TMPDIR" mvn -B -q verify  # macOS Java ignores TMPDIR
 stage "dart analyze"        "$ref/dart/cryptand" dart analyze --fatal-infos
 stage "dart test"           "$ref/dart/cryptand" dart test
 stage "interop"             "$root" "$ref/conformance/interop/run.sh"

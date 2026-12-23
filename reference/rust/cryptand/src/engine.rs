@@ -1497,14 +1497,19 @@ impl Engine {
         // 10 §2 step A' (single committer, seq order): the key's current
         // entry leaves the counters before this write applies (04 §6.7).
         let uk = ik[..4 + cke_len].to_vec();
-        self.supersede(&uk)?;
         let cke_key = &ik[4..4 + cke_len];
+        // F-304: the value first. If it cannot be written the old entry stays, and stays counted.
+        let placed = if op_code != op::DELETE && vlog::separate(value.len(), self.sb.inline_max, self.inline_values(tree)) {
+            Some(self.append_value(tree, seq, cke_key, value)?)
+        } else {
+            None
+        };
+        self.supersede(&uk)?;
         let entry = if op_code == op::DELETE {
             self.batch_logical += cke_len as u64;
             MemEntry { value_kind: value_kind::EMPTY, value: Vec::new(), expiry_ms }
-        } else if vlog::separate(value.len(), self.sb.inline_max, self.inline_values(tree)) {
+        } else if let Some(p) = placed {
             self.batch_logical += (cke_len + value.len()) as u64;
-            let p = self.append_value(tree, seq, cke_key, value)?;
             self.count_live(&p, (cke_len + value.len()) as u64);
             self.add_live_key(cke_len, value_kind::VLOG, 0);
             MemEntry { value_kind: value_kind::VLOG, value: p.encode().to_vec(), expiry_ms }
@@ -1610,7 +1615,14 @@ impl Engine {
         let capacity = pages as u64 * page_size - DATA_OFFSET as u64;
         // The write mode, which `decrypt()` turns off while `cipher` stays 1.
         let sealed = self.sb.cipher != 0 && !self.pager.write_clear;
-        let nonce_base = if sealed { self.allocate_nonce()? } else { 0 };
+        // F-305: a segment that never came to be owns nothing: give its extent back.
+        let nonce_base = match if sealed { self.allocate_nonce() } else { Ok(0) } {
+            Ok(n) => n,
+            Err(x) => {
+                self.pager.free_extent(start, pages, self.sb.commit_id);
+                return Err(x);
+            }
+        };
         let head = VlogHead {
             segment_id: id,
             created_seq: self.next_seq,
@@ -1623,13 +1635,16 @@ impl Engine {
             nonce_base,
             crc_seed: self.sb.commit_id + 1,
         };
-        self.vlog_seed.insert(id, head.crc_seed);
-        self.vlog_enc.insert(id, head.encrypted);
-        self.vlog_codec.insert(id, head.codec);
         let page = head.encode(self.pager.page_size, pages);
         // §5.1: a value-log segment's head page stays in the clear — its
         // records are appended into its tail and encrypted one by one (§5.3).
-        self.pager.write_page_clear(start, &page)?;
+        if let Err(x) = self.pager.write_page_clear(start, &page) {
+            self.pager.free_extent(start, pages, self.sb.commit_id);
+            return Err(x);
+        }
+        self.vlog_seed.insert(id, head.crc_seed);
+        self.vlog_enc.insert(id, head.encrypted);
+        self.vlog_codec.insert(id, head.codec);
         self.vlog_stats.insert(
             id,
             VlogStats {
