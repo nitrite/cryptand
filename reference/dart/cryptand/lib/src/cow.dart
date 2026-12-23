@@ -61,7 +61,11 @@ void fileWrite(RandomAccessFile f, int pos, List<int> bytes) {
     ..writeFromSync(bytes);
 }
 
+/// Every fsync this process issued (tool/p2.dart reports it).
+int fileSyncs = 0;
+
 void fileSync(RandomAccessFile f) {
+  fileSyncs++;
   fileHook?.beforeSync(f);
   f.flushSync();
 }

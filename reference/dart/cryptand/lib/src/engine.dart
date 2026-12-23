@@ -483,6 +483,9 @@ final class Engine {
   /// from the profile or the superblock (F-271).
   int filterBitsUpper = 16, filterBitsLast = 10;
 
+  /// Synced superblocks this session wrote (tool/p2.dart reports it).
+  int syncedSuperblocks = 0;
+
   /// 04 §8.1's minimum readahead window and 01 §2's advisory memtable_shards,
   /// from the profile or the superblock (F-271).
   int readaheadWindow = 256, memtableShards = 8;

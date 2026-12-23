@@ -16,7 +16,7 @@ import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
 // ignore: implementation_imports
-import 'package:cryptand/src/cow.dart' show writeTally;
+import 'package:cryptand/src/cow.dart' show fileSyncs, writeTally;
 
 import '../bench/harness.dart';
 
@@ -254,6 +254,7 @@ void main(List<String> args) async {
   }
   stdout.writeln('free_total=${st.freedPages} reclaimable=$reclaimable '
       'in_last_10pct=$inLast10 page_count=$pc tail="$tail"');
+  stdout.writeln('fsyncs=$fileSyncs synced_superblocks=${e.syncedSuperblocks}');
   stdout.writeln('space_peak=${e.spacePeak.toStringAsFixed(3)} '
       'space_waits=${e.spaceWaits}');
   await e.close();

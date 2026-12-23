@@ -174,7 +174,10 @@ abstract final class DatabaseFile {
     final keep =
         (other > store.pageCount ? other : store.pageCount) * store.pageSize;
     if (durable && raf.lengthSync() > keep) raf.truncateSync(keep);
-    if (durable) e.syncedPageCount = sb.pageCount;
+    if (durable) {
+      e.syncedPageCount = sb.pageCount;
+      e.syncedSuperblocks++;
+    }
     // The nonce floor rewrites both slots from this, so it must be the latest.
     e.superblock = sb;
   }
