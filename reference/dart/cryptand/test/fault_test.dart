@@ -161,7 +161,8 @@ final class Faults implements FileHook {
 Future<Database> _create(String path, bool encrypted) async {
   if (encrypted) {
     return await DatabaseFile.create(path,
-        credential: Uint8List.fromList(_key), kdf: Keyslot.kdfRaw, memtableEntries: 64);
+        credential: Uint8List.fromList(_key), kdf: Keyslot.kdfRaw, memtableEntries: 64,
+        vlogSegmentBytes: _vlogBytes);
   }
   await DatabaseFile.save(
       Database(

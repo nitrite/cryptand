@@ -411,6 +411,8 @@ abstract final class DatabaseFile {
     e
       ..setProfile(profile)
       ..databaseUuid = uuid;
+    // F-276: the profile just set its own; the caller's value wins.
+    if (vlogSegmentBytes != null) e.vlog.segmentBytes = vlogSegmentBytes;
     _keyslots[e] = keyslots;
 
     // The file, and its first superblock, before a single page is encrypted.
@@ -421,6 +423,7 @@ abstract final class DatabaseFile {
       profile: profile,
       pageCodec: profile.pageCodec,
       inlineMax: inlineMax,
+      vlogSegmentBytes: e.vlog.segmentBytes,
       cipher: 1,
       featuresRequired: (1 << Feature.core) | (1 << Feature.cipher),
       databaseUuid: uuid,

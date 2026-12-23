@@ -176,6 +176,18 @@ void main() {
     expect(created(), [first, first]);
   });
 
+  test('F-276: create keeps the segment size it was given', () async {
+    final path = tmp('f276');
+    Uint8List pw() => Uint8List.fromList(List.filled(32, 7));
+    final db = await DatabaseFile.create(path,
+        credential: pw(), kdf: Keyslot.kdfRaw, vlogSegmentBytes: 1 << 16);
+    expect(db.engine.vlog.segmentBytes, 1 << 16);
+    await db.engine.close();
+    final back = await DatabaseFile.open(path, key: pw());
+    expect(back.engine.vlog.segmentBytes, 1 << 16);
+    await back.engine.close();
+  });
+
   test('M5: an encrypted database is on its file from create', () async {
     final path = tmp('createfile');
     Uint8List pw() => Uint8List.fromList(List.filled(32, 7));
