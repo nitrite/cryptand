@@ -16,9 +16,11 @@ import 'bytes.dart';
 import 'container.dart';
 import 'cow.dart';
 import 'crc32c.dart';
+import 'cve.dart';
 import 'errors.dart';
 import 'lz4.dart';
 import 'security.dart';
+import 'value.dart';
 
 /// `spec/14-security.md` section 5.3 — the ring and the nonce source a
 /// value-log record needs. Separate from the page cipher's window only in the
@@ -223,6 +225,20 @@ final class VlogSegment {
   int sealedSeq = 0;
   int liveRaw = 0;
 
+  /// The part of (liveBytes, liveRaw, liveRecords) whose entries are only in
+  /// the memtable. Tree 7 is written without it: under none/os a crash loses
+  /// those entries, and a count that outlived them could reach 0 on a segment
+  /// that still holds live records (F-291). Not on disk.
+  (int, int, int) unflushed = (0, 0, 0);
+
+  void _count(int bytes, int raw, int records) {
+    liveBytes += bytes;
+    liveRaw += raw;
+    liveRecords += records;
+    final (b, r, n) = unflushed;
+    unflushed = (b + bytes, r + raw, n + records);
+  }
+
   /// First page of the extent in [store]; set at construction.
   int startPage = 0;
 
@@ -386,9 +402,7 @@ final class VlogSegment {
 
     bytes += total;
     records++;
-    liveBytes += total;
-    liveRaw += raw;
-    liveRecords++;
+    _count(total, raw, 1);
 
     return VlogPointer(id, offset, total);
   }
@@ -796,6 +810,9 @@ final class ValueLog {
   /// It deliberately does **not** seal: see [sealOpen].
   void flushTails() {}
 
+  /// Forgets the open segments; the next append starts a new one.
+  void dropOpen() => _open.clear();
+
   /// Seals every open segment. `spec/14-security.md` section 4.3 makes this
   /// mandatory on open; here it is what a close does. **Not** the commit path:
   /// sealing per commit yields one value-log run per commit, which is the
@@ -856,15 +873,16 @@ final class ValueLog {
   /// that freed them; dropped once no live snapshot predates it.
   final Map<int, (VlogSegment, int)> retired = {};
 
-  void markDead(VlogPointer ptr) {
+  /// [flushed]: the entry is in a segment, dropped by a compaction.
+  void markDead(VlogPointer ptr, {bool flushed = false}) {
     final s = segments[ptr.segmentId];
     if (s == null) return;
-    s.liveBytes -= ptr.len;
-    s.liveRecords--;
     // 04 §6.7 live_raw: the record's uncompressed key + value bytes. ponytail:
     // decodes the record (one read); a raw_len cache if overwrites measure it.
     final rec = s.read(ptr, (_) {}, crypto: crypto);
-    s.liveRaw -= rec.key.length + rec.value.length;
+    final was = s.unflushed;
+    s._count(-ptr.len, -(rec.key.length + rec.value.length), -1);
+    if (flushed) s.unflushed = was;
     if (s.liveRaw < 0) s.liveRaw = 0;
     if (s.liveBytes < 0) s.liveBytes = 0;
     if (s.liveRecords < 0) s.liveRecords = 0;
@@ -894,4 +912,20 @@ class _Lru {
   }
 
   void clear() => _m.clear();
+}
+
+/// 04 §6.7's record (CFF 2.0): exactly the fields the chapter lists.
+Uint8List encodeVlogStats(VlogSegment v, {required int startPage}) {
+  return encodeValue(CDoc({
+    'bytes': CInt.of(NumType.u64, v.bytes),
+    'records': CInt.of(NumType.u64, v.records),
+    'sealed': CBool(v.sealed),
+    'sealed_seq': CInt.of(NumType.u64, v.sealed ? v.sealedSeq : 0),
+    'stream': CInt.of(NumType.u8, v.stream),
+    'start_page': CInt.of(NumType.u64, startPage),
+    'pages': CInt.of(NumType.u32, v.pageCount),
+    'live_bytes': CInt.of(NumType.u64, v.liveBytes - v.unflushed.$1),
+    'live_raw': CInt.of(NumType.u64, v.liveRaw - v.unflushed.$2),
+    'live_records': CInt.of(NumType.u64, v.liveRecords - v.unflushed.$3),
+  }));
 }

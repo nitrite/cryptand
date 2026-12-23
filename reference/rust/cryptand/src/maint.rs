@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 
-use crate::error::{corrupt, invalid, Result};
+use crate::error::{corrupt, invalid, Error, Result};
 use crate::segment::{internal_key, op, value_kind, SegRecord};
 use crate::vlog::{self, Stream, VlogPointer, DATA_OFFSET};
 
@@ -156,6 +156,7 @@ impl Engine {
         let cke_len = user_key.len() as u64 - 4;
         let inline = if old.value_kind == value_kind::INLINE { old.value.len() as u64 } else { 0 };
         self.sb.live_key_bytes = self.sb.live_key_bytes.saturating_sub(cke_len + inline);
+        self.unflushed_key_bytes -= (cke_len + inline) as i64;
         if old.value_kind == value_kind::VLOG {
             let p = VlogPointer::parse(&old.value)?;
             let raw = self.record_info(&p)?.raw;
@@ -169,6 +170,7 @@ impl Engine {
     pub(crate) fn add_live_key(&mut self, cke_len: usize, kind: u8, value_len: usize) {
         let inline = if kind == value_kind::INLINE { value_len } else { 0 };
         self.sb.live_key_bytes += (cke_len + inline) as u64;
+        self.unflushed_key_bytes += (cke_len + inline) as i64;
     }
 
     /// A range delete is about to apply: every key it covers that is live now
@@ -298,8 +300,17 @@ impl Engine {
                 self.flush()?;
                 continue;
             }
+            if self.maintenance_stopped.is_some() || !self.quarantined.is_empty() {
+                break;
+            }
             if self.running.is_empty() {
-                let set = self.pick_compaction_set()?;
+                let set = match self.pick_compaction_set() {
+                    Err(Error::Corrupt(m)) => {
+                        self.stop_maintenance(m);
+                        break;
+                    }
+                    r => r?,
+                };
                 if !set.is_empty() {
                     self.running = set.into_iter().map(|j| MaintJob::Compact(Box::new(j))).collect();
                 } else if self.space_trigger()? {
@@ -315,13 +326,23 @@ impl Engine {
                 }
             }
             let mut running = std::mem::take(&mut self.running);
-            for job in running.iter_mut() {
+            let stepped = running.iter_mut().try_for_each(|job| {
                 let n = match job {
                     MaintJob::Compact(j) => self.compaction_step(j, step)?,
                     MaintJob::Collect(j) => self.collection_step(j, step)?,
                 };
                 self.credit -= n as i128;
                 spent += n;
+                Ok(())
+            });
+            match stepped {
+                Ok(()) => {}
+                Err(Error::Corrupt(m)) => {
+                    self.running = running;
+                    self.stop_maintenance(m);
+                    break;
+                }
+                Err(e) => return Err(e),
             }
             while running.front().is_some_and(|j| j.done()) {
                 match running.pop_front().unwrap() {
@@ -332,6 +353,11 @@ impl Engine {
             self.running = running;
         }
         Ok(())
+    }
+
+    fn stop_maintenance(&mut self, why: String) {
+        self.abandon_running();
+        self.maintenance_stopped = Some(why);
     }
 
     /// 04 §6.7, 10 §6 (16841d6): a commit that finds `used` over
@@ -346,7 +372,7 @@ impl Engine {
         // computed. ponytail: refreshed only here, so a bound that fell
         // (live bytes deleted) is noticed one wait late.
         let file = self.pager.page_count * self.pager.page_size as u64;
-        if self.in_maint || self.read_only || file <= self.space_bound_cache {
+        if self.in_maint || self.read_only || self.maintenance_stopped.is_some() || file <= self.space_bound_cache {
             return Ok(());
         }
         let was = std::mem::replace(&mut self.in_maint, true);
@@ -379,7 +405,13 @@ impl Engine {
             }
         })();
         self.in_maint = was;
-        r
+        match r {
+            Err(Error::Corrupt(m)) => {
+                self.stop_maintenance(m);
+                Ok(())
+            }
+            r => r,
+        }
     }
 
     /// A commit for compact()/collect(): each job ends with one (10 §6.2).
@@ -691,6 +723,9 @@ impl Engine {
             self.drain_running()?;
             self.seal_unsealed_vlog_segments()?;
             self.flush()?; // 10 §6.2: forced, so the merge sees every write (F-099)
+            if let Some(id) = self.quarantined.keys().next() {
+                return Err(Error::Unavailable(format!("segment {id} is quarantined: drop or repair it first")));
+            }
             let last = self.policy.last_level();
             let mut all = Vec::new();
             for level in 0..=last {
@@ -718,16 +753,14 @@ impl Engine {
     pub(crate) fn drain_running(&mut self) -> Result<()> {
         let step = u64::MAX;
         while let Some(mut job) = self.running.pop_front() {
-            match &mut job {
-                MaintJob::Compact(j) => {
-                    while !j.done {
-                        self.compaction_step(j, step)?;
-                    }
-                }
-                MaintJob::Collect(j) => {
-                    while !j.done {
-                        self.collection_step(j, step)?;
-                    }
+            while !job.done() {
+                let r = match &mut job {
+                    MaintJob::Compact(j) => self.compaction_step(j, step),
+                    MaintJob::Collect(j) => self.collection_step(j, step),
+                };
+                if let Err(e) = r {
+                    self.running.push_front(job); // its outputs are still to be abandoned
+                    return Err(e);
                 }
             }
             match job {

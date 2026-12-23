@@ -117,7 +117,6 @@ fn round_trip(a: fn(&[&str]) -> String, an: &str, b: fn(&[&str]) -> String, bn: 
 }
 
 #[test]
-#[ignore = "Dart in this checkout writes CFF 1.x; re-enable when the N3 branches merge"]
 fn a_file_written_in_rust_is_read_mutated_and_returned_by_dart() {
     if !have_dart() {
         println!(
@@ -131,7 +130,6 @@ fn a_file_written_in_rust_is_read_mutated_and_returned_by_dart() {
 }
 
 #[test]
-#[ignore = "Dart in this checkout writes CFF 1.x; re-enable when the N3 branches merge"]
 fn a_file_written_in_dart_is_read_mutated_and_returned_by_rust() {
     if !have_dart() {
         println!("SKIPPED: no dart toolchain");

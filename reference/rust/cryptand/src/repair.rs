@@ -171,13 +171,12 @@ impl EngineRepair for Engine {
                     max_key: None,
                     start_page: page,
                     pages,
-                    // §6.7: liveness may overstate and MUST NOT understate, so
-                    // a rebuild starts from "everything live" and lets the next
-                    // compaction lower it.
+                    // Everything live, until the index says otherwise below.
                     live_bytes: off,
                     live_records: records,
                     sealed_seq: head.created_seq,
-                    live_raw: 0,
+                    live_raw: off,
+                    unflushed: (0, 0, 0),
                     stream: head.stream as u8,
                     created_seq: head.created_seq,
                     last_gc_seq: 0,
@@ -188,6 +187,13 @@ impl EngineRepair for Engine {
         for (id, s) in found {
             self.vlog_stats.insert(id, s);
             rep.vlog_entries_rebuilt += 1;
+        }
+        // 04 §6.7: exact. An index this damaged leaves the overstatement, which
+        // only keeps dead records longer.
+        if let Ok(live) = self.live_sums() {
+            for (id, s) in self.vlog_stats.iter_mut().filter(|(_, s)| !s.retired()) {
+                (s.live_bytes, s.live_raw, s.live_records) = live.get(id).copied().unwrap_or_default();
+            }
         }
         let ids: Vec<u64> = self.vlog_stats.keys().copied().collect();
         for id in ids {

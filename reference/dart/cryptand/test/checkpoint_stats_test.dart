@@ -2,15 +2,24 @@
 /// plus `spec/11-conformance.md` §6's **mandatory stale-version test**.
 library;
 
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
+import 'package:cryptand/src/cow.dart' show FileHook, fileHook;
 import 'package:test/test.dart';
 
 import '../bench/harness.dart';
 
 const int tree = 17;
 Uint8List doc(NameDict d, int i) => encodeValue(benchDoc(i), dict: d);
+
+final class _NoSync implements FileHook {
+  @override
+  void beforeWrite(RandomAccessFile f, int pos, List<int> bytes) {}
+  @override
+  bool beforeSync(RandomAccessFile f) => false;
+}
 
 void main() {
   late NameDict dict;
@@ -111,6 +120,99 @@ void main() {
       expect(e.verifyStructure().isSound, isTrue);
     });
 
+    test('F-287: a checkpoint holds rows that were only in the memtable', () async {
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024);
+      final v = Uint8List(5000)..fillRange(0, 5000, 7);
+      await e.put(tree, const CNitriteId(1), v);
+      expect(e.memtablePointers, hasLength(1), reason: 'flushed at once');
+      await e.createCheckpoint('v1', nowMs: 1000);
+      await e.put(tree, const CNitriteId(1), Uint8List(9));
+      e.restore('v1');
+      expect(e.get(tree, const CNitriteId(1)), v);
+    });
+
+    for (final kind in ['memory', 'file', 'encrypted']) {
+      test('F-281: restored pages are not reused, abandoned ones are free ($kind)',
+          () async {
+        final tmp = Directory.systemTemp.createTempSync('f281');
+        fileHook = _NoSync(); // no power cut here; the syncs were 90 % of it
+        addTearDown(() {
+          fileHook = null;
+          tmp.deleteSync(recursive: true);
+        });
+        final path = '${tmp.path}/db.cryptand';
+        final key = kind == 'encrypted' ? Uint8List(32) : null;
+        Database fresh() => Database(
+            engine: Engine(pageSize: Profile.mobile.pageSize)
+              ..setProfile(Profile.mobile));
+        final Database first;
+        if (key != null) {
+          first = await DatabaseFile.create(path,
+              profile: Profile.mobile,
+              credential: Uint8List.fromList(key),
+              kdf: Keyslot.kdfRaw);
+        } else if (kind == 'file') {
+          await DatabaseFile.save(fresh(), path);
+          first = await DatabaseFile.open(path);
+        } else {
+          first = fresh();
+        }
+        var db = first;
+        Uint8List val(int i, int r) =>
+            Uint8List(i % 3 == 0 ? 900 : 40)..fillRange(0, 40, (r ^ i) & 255);
+        Future<void> churn(int base) async {
+          final e = db.engine;
+          for (var r = 2; r < 5; r++) {
+            for (var i = 0; i < 2000; i++) {
+              await e.put(tree, CNitriteId(base + i), val(i, r));
+              if (i % 200 == 0) await e.commit();
+            }
+          }
+          await e.compact();
+          await e.commit();
+        }
+
+        void check(int r, String when) {
+          for (var i = 0; i < 2000; i++) {
+            expect(db.engine.get(tree, CNitriteId(i)), val(i, r),
+                reason: 'row $i $when');
+          }
+          final v = db.engine.verifyStructure(claims: db.indexClaims());
+          expect(v.findings.where((f) => f.kind != FindingClass.warning),
+              isEmpty, reason: when);
+        }
+
+        for (var i = 0; i < 2000; i++) {
+          await db.engine.put(tree, CNitriteId(i), val(i, 1));
+        }
+        await db.createCollection('kept');
+        await db.engine.commit();
+        await db.engine.createCheckpoint('v1', force: true);
+        await db.createCollection('abandoned');
+        await churn(0);
+        await db.engine.createCheckpoint('v2', force: true);
+        db.engine.restore('v1');
+        check(1, 'after the restore');
+        expect(db.catalog.get('kept'), isNotNull);
+        expect(db.catalog.get('abandoned'), isNull);
+        expect(db.engine.checkpoints.remove('v1'), isTrue);
+        await db.engine.commit();
+        await churn(10000);
+        check(1, 'after the space was reused');
+        if (kind != 'memory') {
+          await db.engine.close();
+          db = await DatabaseFile.open(path,
+              key: key == null ? null : Uint8List.fromList(key));
+          check(1, 'after a reopen');
+          await churn(20000); // the reopened engine still pins v2
+        }
+        db.engine.restore('v2');
+        check(4, 'of the later checkpoint');
+        expect(db.catalog.get('abandoned'), isNotNull);
+        await db.engine.close();
+      });
+    }
+
     test('a restore does not delete the other checkpoints', () async {
       final e = await seeded(n: 50);
       await e.createCheckpoint('a', nowMs: 1000);
@@ -196,6 +298,52 @@ void main() {
       expect(() => e.createCheckpoint('x', nowMs: 2),
           throwsA(isA<InvalidArgumentException>()));
     });
+  });
+
+  test('F-283, 13 §4: a damaged segment does not stop commits outside it',
+      () async {
+    final tmp = Directory.systemTemp.createTempSync('f283');
+    fileHook = _NoSync();
+    addTearDown(() {
+      fileHook = null;
+      tmp.deleteSync(recursive: true);
+    });
+    final path = '${tmp.path}/db.cryptand';
+    final fresh = Database(
+        engine: Engine(pageSize: Profile.mobile.pageSize)
+          ..setProfile(Profile.mobile));
+    for (var i = 0; i < 2000; i++) {
+      await fresh.engine.put(tree, CNitriteId(i), Uint8List(40));
+    }
+    await fresh.engine.flush();
+    await DatabaseFile.save(fresh, path);
+    final r = fresh.engine.refsAt(0).first;
+    final f = File(path).openSync(mode: FileMode.append)
+      ..setPositionSync((r.startPage + 2) * Profile.mobile.pageSize + 1000)
+      ..writeFromSync(List.filled(64, 255));
+    f.closeSync();
+    final db = await DatabaseFile.open(path);
+    final e = db.engine;
+    for (var c = 0; c < 40; c++) {
+      for (var i = 0; i < 200; i++) {
+        await e.put(tree, CNitriteId(10000 + c * 200 + i), Uint8List(40));
+      }
+      await e.commit();
+    }
+    for (var i = 0; i < 8000; i++) {
+      expect(e.get(tree, CNitriteId(10000 + i)), isNotNull, reason: 'row $i');
+    }
+    var bad = 0;
+    for (var i = 0; i < 2000; i++) {
+      try {
+        expect(e.get(tree, CNitriteId(i)), isNotNull,
+            reason: 'a damaged row read as absent');
+      } on CorruptionException {
+        bad++;
+      }
+    }
+    expect(bad, greaterThan(0), reason: 'damage was never reported');
+    await e.close();
   });
 
   group('planner statistics, spec/13-operations.md section 9', () {

@@ -15,7 +15,10 @@
 
 - N4 is done: promotion, tiers, heat classes, locality debt, D's move isolate and the per-language schedulers are gone from all
   three (net about -4,400 lines). `reference/DIVERGENCE.md` reads "same" in every row. No byte on disk, MUST or vector changed.
-- FINDINGS F-252..F-283 have a status; F-281 and F-283 are open for N5. Tests still skipped are 1.x vectors (N5) or tools.
+- N5: corpus, vectors and the 11 fuzz-regress files are CFF 2.0; every test skipped "until N5" runs again. `verify` now recounts
+  tree 7's live counters exactly (04 §11 invariant 10), so each torture, fault and op-log run tests GC liveness. That check found
+  F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
+- FINDINGS F-252..F-298 have a status; F-296 is open.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -28,8 +31,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 - Remote `anindya@207.254.39.186`: ONE clone `~/Documents/codebase/cryptand`
   (consolidated 11-01 at the human's request; old dirty diffs saved in
   `~/cryptand-patches`). Jazzer needs JDK 21. Databases go in `~/soakdb`.
-- Corpus regen: `dart run tool/generate_corpus.dart`, then Rust
-  `convert_test make_converting_vector` and `replay_test make_replay_vector` (`--ignored`).
+- Corpus regen: `dart run tool/generate_corpus.dart` (it runs Rust's two generators itself).
 - Corpus test needs `--features harness`; Rust `stall_test` fails while
   another job fsyncs; never build Java in a clone where a long job runs.
 - Rungs: Rust `rss_scale PATH N <mode>`, Java `RssScale PATH N <mode>`,
@@ -51,19 +53,24 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
   (14 §8.3; 49665d3).
 - 04 §5.4 "not available as a target" can be read two ways (F-282). R, J and D now all stop picking there; the text could say so.
 
+- `tombstone_count` (04 §2): with or without range deletes? All three now count DELETE only (F-286).
+- After corruption, maintenance stops wholly until reopen (F-283); the safe choice, but the file grows. Fine for 1.0?
+
 ## Next action
 
-1. N5: regenerate the 1.x corpus files as 2.0 and re-enable every test skipped "until N5".
+1. N5: read the remote runs (`~/n5/*-kill-2.log`, `*-fault.log`: 1000 kills and 3000 fault seeds per language, 0 failures needed),
+   then run `tools/gate.sh full` and mark N5 done.
+2. F-296: drop expired checkpoints automatically (13 §1 MUST), all three.
 
 Carried to later milestones:
-- N5: F-281 (restore leaks pages until a repair), F-283 (does a damaged segment stop J's and D's compaction?); R's two interop tests waiting for this merge; CFF 2.0 superblock round trip in J; test D's
-  open check of blobs (F-263); test J's F-258 victim held by a running job; R's value-log record parse mutation is uncaught.
 - N6: `design/` and `adoption/rollout.md` still describe 1.x promotion and `locality_debt`; rewrite them with N6's numbers.
 - N6: G3 by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;
   J's whole-tree rewrites at 40 GB.
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-23: N5 code: F-281, F-283..F-295, F-297, F-298 fixed; full gate now runs fuzz and 200 kills per language. No writer makes blobs yet,
+  so D's blob check (F-263) has nothing to test. Index handles opened before a checkpoint restore must be reopened.
 - 12-23: N4 done. The deletion turned up F-279 (J: pinned bytes never counted), F-280 (a checkpoint restore could bring back later rows,
   all three) and F-282 (D's parallel pick).
 - 12-23: F-278 (D: an encrypted file could refuse to open after a power cut; J's length floor raised). 640 fault seeds green in D.

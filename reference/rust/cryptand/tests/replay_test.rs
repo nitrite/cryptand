@@ -113,7 +113,9 @@ fn an_older_page_replayed_at_its_own_position_is_tampering() {
 #[test]
 #[ignore]
 fn make_replay_vector() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/files");
+    let dir = std::env::var_os("CRYPTAND_CORPUS_OUT").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/files")
+    });
     let out = dir.join("v1.0-security-replay.cryptand");
     let key: Vec<u8> = (1..=32).collect(); // the manifest's corpus key
     std::fs::copy(dir.join("v1.0-encrypted.cryptand"), &out).unwrap();

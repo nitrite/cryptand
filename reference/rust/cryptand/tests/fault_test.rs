@@ -256,6 +256,26 @@ fn a_commit_after_a_failed_one_publishes_its_rows() {
     assert!(store.shared.visible_seq.load(std::sync::atomic::Ordering::SeqCst) >= seq);
 }
 
+/// F-277: a writer waiting on a device that keeps failing is told, and one
+/// the store closed under is not told its row is durable.
+#[test]
+fn wait_durable_reports_a_commit_that_keeps_failing() {
+    let t = TempDb::new("f277");
+    let mut store = cryptand::store::Store::create(&t.path, Profile::Desktop).unwrap();
+    fault::arm(&t.path, Plan { eio_at_sync: Some(0), ..Plan::default() });
+    let seq = store.put(T, &Value::NitriteId(1), b"x").unwrap();
+    store.spawn_committer(200);
+    assert!(store.wait_durable(seq).is_err());
+    fault::disarm(&t.path);
+    while store.wait_durable(seq).is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(store.get(T, &Value::NitriteId(1)).unwrap().is_some());
+    let seq = store.put(T, &Value::NitriteId(2), b"y").unwrap();
+    store.shared.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(store.wait_durable(seq + 1000).is_err(), "closed before it was durable");
+}
+
 /// F-095: a commit whose superblock write fails must not keep its number.
 /// Slots alternate by `commit_id`, so the retry, numbered one too high,
 /// overwrote the last durable superblock; and an unpublished nonce floor

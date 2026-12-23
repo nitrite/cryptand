@@ -101,6 +101,9 @@ pub fn check_writable(v: &Value) -> Result<()> {
             crate::limits::MAX_FIELDS
         ))),
         Value::Doc(fields) => fields.iter().try_for_each(|(_, x)| check_writable(x)),
+        Value::TimestampNs(_, n) | Value::Duration(_, n) if *n > 999_999_999 => {
+            Err(crate::Error::Invalid(format!("nanos {n} out of range"))) // F-297
+        }
         _ => Ok(()),
     }
 }
@@ -298,6 +301,12 @@ fn fixed<'a>(b: &'a [u8], at: usize, n: usize) -> Result<&'a [u8]> {
     Ok(&b[at..at + n])
 }
 
+fn nanos_at(b: &[u8], p: usize) -> Result<u32> {
+    let n = u32::from_le_bytes(fixed(b, p, 4)?.try_into().unwrap());
+    cke::check_nanos(n)?;
+    Ok(n)
+}
+
 fn read_str(b: &[u8], at: usize) -> Result<(String, usize)> {
     let (len, n) = get_uvar(&b[at..])?;
     let len = len as usize;
@@ -401,10 +410,7 @@ fn read(b: &[u8], dict: &dyn Fn(u32) -> Option<String>, depth: usize) -> Result<
             9,
         ),
         0x15 => (
-            Value::TimestampNs(
-                i64::from_le_bytes(fixed(b, p, 8)?.try_into().unwrap()),
-                u32::from_le_bytes(fixed(b, p + 8, 4)?.try_into().unwrap()),
-            ),
+            Value::TimestampNs(i64::from_le_bytes(fixed(b, p, 8)?.try_into().unwrap()), nanos_at(b, p + 8)?),
             13,
         ),
         0x16 => {
@@ -415,10 +421,7 @@ fn read(b: &[u8], dict: &dyn Fn(u32) -> Option<String>, depth: usize) -> Result<
         0x17 => (Value::Date(i32::from_le_bytes(fixed(b, p, 4)?.try_into().unwrap())), 5),
         0x18 => (Value::Time(u64::from_le_bytes(fixed(b, p, 8)?.try_into().unwrap())), 9),
         0x19 => (
-            Value::Duration(
-                i64::from_le_bytes(fixed(b, p, 8)?.try_into().unwrap()),
-                u32::from_le_bytes(fixed(b, p + 8, 4)?.try_into().unwrap()),
-            ),
+            Value::Duration(i64::from_le_bytes(fixed(b, p, 8)?.try_into().unwrap()), nanos_at(b, p + 8)?),
             13,
         ),
         0x1A => (Value::Uuid(fixed(b, p, 16)?.try_into().unwrap()), 17),
@@ -503,7 +506,7 @@ fn read(b: &[u8], dict: &dyn Fn(u32) -> Option<String>, depth: usize) -> Result<
             let (dim, n) = get_uvar(&b[p + 1..])?;
             let dim = dim as usize;
             let at = p + 1 + n;
-            need(b, at, dim * 4)?;
+            need(b, at, dim.saturating_mul(4))?; // F-298
             let xs = (0..dim)
                 .map(|i| f32::from_le_bytes(b[at + i * 4..at + i * 4 + 4].try_into().unwrap()))
                 .collect();
@@ -597,7 +600,7 @@ fn read_doc_body(
                 .and_then(&dict)
                 .ok_or_else(|| crate::Error::Corrupt(format!("unknown name_id {}", name_ref >> 1)))?,
         };
-        if value_area + offset > body.len() {
+        if *offset > body.len() - value_area { // F-298: no wrap near 2^64
             return corrupt("field value_offset past the document");
         }
         let (v, _) = read(&body[value_area + offset..], dict, depth + 1)?;

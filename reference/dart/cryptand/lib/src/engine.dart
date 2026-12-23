@@ -22,6 +22,7 @@ import 'checkpoint.dart';
 import 'cke.dart';
 import 'cow.dart';
 import 'crc32c.dart';
+import 'cve.dart';
 import 'errors.dart';
 import 'filter.dart' show cfh64;
 import 'manifest.dart';
@@ -31,6 +32,7 @@ import 'security.dart';
 import 'segment.dart';
 import 'txn.dart';
 import 'value.dart';
+import 'verify.dart';
 import 'vlog.dart';
 
 part 'maint.dart';
@@ -223,7 +225,8 @@ final class Engine {
     vlog.freeExtent = (start, pages) => this.store
       ..freeExtent(start, pages)
       ..syncNext = true;
-    _refreshRetention();
+    // Not _refreshRetention: it reads tree 8, and the keys come later (F-288).
+    this.store.commitId = 1;
   }
 
   /// Adopts the counters a file carries (`spec/01-container.md` §2).
@@ -236,13 +239,14 @@ final class Engine {
     required int nextSegmentId,
     required int visibleSeq,
     required int commitId,
+    bool encrypted = false, // [installKeys] follows, and reads tree 8 then
   }) {
     _nextSeq = nextSeq;
     _nextSegmentId = nextSegmentId;
     this.visibleSeq = visibleSeq;
     _flushedSeq = visibleSeq;
     this.commitId = commitId;
-    _refreshRetention();
+    if (!encrypted) _refreshRetention();
   }
 
   int get nextSeq => _nextSeq;
@@ -333,6 +337,89 @@ final class Engine {
   /// has to walk them as well; without them every page they own was reported
   /// as a leak, on files the Rust and Java verifiers call clean.
   final Map<String, CowTree> outerTrees = {};
+
+  /// Set by [Database]: reloads what it derives from the catalog after a
+  /// restore and returns the pages only the catalog names (F-079).
+  List<(int, int, String)> Function()? afterRestore;
+
+  /// Tree 7's rows as last written, by segment id.
+  final Map<int, Uint8List> vlogWritten = {};
+
+  /// Writes the tree-7 entries whose record changed since the last call.
+  void writeVlogStats() {
+    if (_memtable.isEmpty) settleCounts();
+    final stats = outerTrees['tree 7'] ??=
+        CowTree(store, treeId: TreeId.vlogStats);
+    for (final id in vlogWritten.keys.toList()) {
+      if (!vlog.segments.containsKey(id)) {
+        stats.remove(encodeKey(CInt.of(NumType.u64, id)));
+        vlogWritten.remove(id);
+      }
+    }
+    for (final v in vlog.segments.values) {
+      final rec = encodeVlogStats(v, startPage: v.startPage);
+      final was = vlogWritten[v.id];
+      if (was != null && compareKeys(was, rec) == 0) continue;
+      stats.put(encodeKey(CInt.of(NumType.u64, v.id)), rec);
+      vlogWritten[v.id] = rec;
+    }
+  }
+
+  /// Rebuilds the value log from tree 7. [restored]: a checkpoint's. A segment
+  /// open at the checkpoint was sealed since, and its unused tail freed as
+  /// commit 0 and reused (04 §6.2), so it is sealed with the tail unclaimed.
+  void loadVlogStats({bool restored = false}) {
+    final stats = outerTrees['tree 7'];
+    if (stats == null) return;
+    for (final (k, v) in stats.scan()) {
+      final int id;
+      final VlogSegment seg;
+      // 14 §9.1 (F-117, as F-110): a stats entry of the wrong shape is
+      // corruption, not a `TypeError`.
+      try {
+        id = ((decodeKey(k) as CInt).magnitude).lo;
+        final d = decodeValue(v) as CDoc;
+        int u(String f) => ((d[f]! as CInt).magnitude).lo;
+        bool b(String f) => (d[f] as CBool?)?.value ?? false;
+        final trim = restored && !b('sealed');
+        final used = (VlogSegment.dataOffset + u('bytes') + store.pageSize - 1) ~/
+            store.pageSize;
+        seg = VlogSegment.fromExtent(
+          store,
+          u('start_page'),
+          trim ? used : u('pages'),
+          bytes: u('bytes'),
+          records: u('records'),
+          sealed: trim || b('sealed'),
+          sealedSeq: trim ? _nextSeq : u('sealed_seq'),
+          liveBytes: u('live_bytes'),
+          liveRaw: u('live_raw'),
+          liveRecords: u('live_records'),
+        );
+        if (u('stream') != seg.stream) {
+          // 04 §11 invariant 8b: head page and tree 7 agree on identity.
+          throw CorruptionException('value-log segment $id: tree 7 stream '
+              '${u('stream')}, head page ${seg.stream}');
+        }
+      } on TypeError catch (e) {
+        throw CorruptionException(
+            'value-log stats entry has the wrong shape: $e');
+      }
+      // §4.3 of `spec/14-security.md` and §4 of `spec/10-transactions.md`: on
+      // open, every unsealed value-log segment is sealed at its durable
+      // watermark and a fresh segment is opened for new writes. Unencrypted
+      // that is housekeeping; encrypted, re-appending would reuse a nonce.
+      if (!seg.sealed) seg.seal(seq: _nextSeq);
+      if (seg.id != id) {
+        // §11 invariant 8b: a head page and a tree-7 entry that disagree on
+        // `segment_id` is corruption.
+        throw CorruptionException(
+            'value-log head page says segment ${seg.id}, tree 7 says $id');
+      }
+      vlog.adopt(seg);
+      vlogWritten[id] = v;
+    }
+  }
 
   /// Tree 8, `spec/13-operations.md` §1.
   late final CheckpointStore checkpoints;
@@ -557,6 +644,13 @@ final class Engine {
   /// bad block turns a phone user's entire journal into an error message.
   final Map<int, SegmentRef> quarantined = {};
 
+  /// F-283, 13 §4: why background compaction and collection stopped, if a
+  /// damaged input did it; commits and flushes go on. Merging around the
+  /// damage is not safe: a tombstone could sink past an older row the damaged
+  /// segment holds. ponytail: all maintenance stops, not one key range, until
+  /// the segment is dropped or repaired and the file reopened.
+  String? maintenanceStopped;
+
   /// §4 step 5: trees whose data is now incomplete, so a planner must not
   /// silently substitute an index scan that would return partial results.
   Set<int> get affectedTrees =>
@@ -630,6 +724,16 @@ final class Engine {
   /// one did not.
   int _memtableRangeDeletes = 0;
 
+  /// For `verify`: the value-log pointers of unflushed entries, by internal key.
+  List<(Uint8List, VlogPointer)> get memtablePointers => [
+        for (final e in _memtable.entries)
+          if (e.value.valueKind == ValueKind.vlog)
+            (e.key, VlogPointer.decode(e.value.value))
+      ];
+
+  /// For `verify`: the seq of [user]'s current entry, expired or not.
+  int? currentSeq(Uint8List user) => _winnerAt(user, null, expiry: false)?.seq;
+
   final SplayTreeMap<Uint8List, _Pending> _memtable =
       SplayTreeMap<Uint8List, _Pending>(compareKeys);
 
@@ -650,6 +754,18 @@ final class Engine {
 
   /// 04 §6.7 `live_key_bytes` (superblock offset 200), exact.
   int liveKeyBytes = 0;
+
+  /// [liveKeyBytes] of the entries in segments: what a superblock carries
+  /// ([VlogSegment.unflushed]).
+  int flushedKeyBytes = 0;
+
+  /// The memtable is empty: every count is about an entry in a segment.
+  void settleCounts() {
+    flushedKeyBytes = liveKeyBytes;
+    for (final s in vlog.segments.values) {
+      s.unflushed = (0, 0, 0);
+    }
+  }
   Durability _maintDurability = Durability.sync;
   Durability get maintDurability => _maintDurability; // tests
 
@@ -775,6 +891,7 @@ final class Engine {
     // F-127: the read rule follows the MAC'd superblock, never the pages.
     store.strict = featuresOptional & (1 << Feature.converting) == 0;
     vlog.crypto = VlogCrypto(ring, nonces.allocate, strict: store.strict);
+    _refreshRetention();
   }
 
   NonceAllocator? get nonces => _nonces;
@@ -920,9 +1037,38 @@ final class Engine {
       _flushS();
       _commitS(durability: _maintDurability);
     }
+    // 13 §1 (F-287): every root, as they stand in memory.
+    flushOuter();
+    writeVlogStats();
     final s = snapshot(nowMs: nowMs);
     release(s); // the checkpoint pins it from now on; the snapshot need not
-    final c = Checkpoint.of(name, s, expires: expires);
+    final (cat, attrs, stats) = (
+      outerTrees['the catalog'],
+      outerTrees['the attributes'],
+      outerTrees['tree 7']!
+    );
+    final c = Checkpoint(
+      name: name,
+      commitId: s.commitId,
+      seq: s.seq,
+      created: s.takenAtMs,
+      expires: expires,
+      catalogRoot: cat?.root ?? 0,
+      freelistRoot: freelist.root,
+      attributesRoot: attrs?.root ?? 0,
+      manifestRoot: s.manifestRoot,
+      vlogStatsRoot: stats.root,
+      changefeedRoot: changeFeed.root,
+      rootNonces: [
+        cat?.rootNonce ?? 0,
+        freelist.rootNonce,
+        attrs?.rootNonce ?? 0,
+        manifest.tree.rootNonce,
+        stats.rootNonce,
+        0,
+        changeFeed.tree.rootNonce,
+      ],
+    );
     checkpoints.put(c);
     return c;
   }
@@ -960,26 +1106,65 @@ final class Engine {
     final c = checkpoints.get(name);
     if (c == null) throw InvalidArgumentException('no checkpoint "$name"');
 
-    final seqBefore = _nextSeq;
-    final segBefore = _nextSegmentId;
-    final commitBefore = commitId;
-
     // F-280: both hold rows written after the checkpoint.
     abandonRunning();
     _memtable.clear();
     _memtableRangeDeletes = 0;
     _memBytes = 0;
-    manifest.tree
-      ..root = c.manifestRoot
-      ..rootNonce = c.rootNonces[3];
+    // Index handles opened before the restore would publish abandoned roots;
+    // reopen them.
+    commitHooks.clear();
+    void root(CowTree? t, int root, int nonce) => t
+      ?..discardPending()
+      ..root = root
+      ..rootNonce = nonce;
+    root(manifest.tree, c.manifestRoot, c.rootNonces[3]);
+    root(outerTrees['the catalog'], c.catalogRoot, c.rootNonces[0]);
+    root(outerTrees['the attributes'], c.attributesRoot, c.rootNonces[2]);
+    root(outerTrees['tree 7'], c.vlogStatsRoot, c.rootNonces[4]);
+    root(changeFeed.tree, c.changefeedRoot, c.rootNonces[6]);
     _levelCache.clear();
     _invalidateCandidateOrder();
     visibleSeq = c.seq;
-    commitId = commitBefore + 1; // a restore is itself a commit
+    _flushedSeq = c.seq;
 
-    // The counters MUST NOT move backwards.
-    assert(_nextSeq == seqBefore, 'restore rolled next_seq back');
-    assert(_nextSegmentId == segBefore, 'restore rolled next_segment_id back');
+    final abandoned = {...vlog.segments};
+    vlog.segments.clear();
+    vlog.dropOpen();
+    vlogWritten.clear();
+    loadVlogStats(restored: true);
+    abandoned.forEach((id, s) {
+      // A live snapshot still reads segments the checkpoint does not name.
+      if (!vlog.segments.containsKey(id)) vlog.retired[id] = (s, commitId);
+    });
+    vlog.retired.removeWhere((id, _) => vlog.segments.containsKey(id));
+
+    // F-281: the free list that fits these roots. A page freed since the
+    // checkpoint may be live again; a page written since belongs to nobody.
+    // ponytail: finds them with a full verify, so a restore reads the whole
+    // file; walk page references alone if restores of large files are slow.
+    final kept =
+        store.freeExtents.where((x) => x.commitId < c.commitId).toList();
+    store
+      ..loadFree(kept)
+      ..published();
+    final leaks = <(int, int)>[];
+    final claims = afterRestore?.call() ?? const [];
+    // Damage hides pages from the walk: leave them leaked, never free them.
+    if (verifyStructure(claims: claims, leaks: leaks).isSound) {
+      for (final (start, end) in leaks) {
+        store.freeExtent(start, end - start);
+      }
+    }
+
+    // 13 §1: a restore is itself a commit, one synced superblock.
+    if (publisher != null) sessionPublish();
+    _barrier(Durability.sync);
+    commitId++;
+    _refreshRetention(publishing: true);
+    publisher?.call(Durability.sync);
+    store.published();
+    _refreshRetention();
 
     _emit(StoreEvent(StoreEventKind.commit,
         commitId: commitId,
@@ -2383,8 +2568,7 @@ final class Engine {
     final sources = <SegmentCursor>[
       for (var l = 0; l <= lastLevel; l++)
         for (final r in refsAt(l))
-          if (!quarantined.containsKey(r.segmentId) &&
-              (r.maxKey.isEmpty || compareKeys(r.maxKey, lower) >= 0) &&
+          if ((r.maxKey.isEmpty || compareKeys(r.maxKey, lower) >= 0) &&
               (treeEnd == null ||
                   r.minKey.isEmpty ||
                   compareKeys(_userLow(r.minKey), treeEnd) < 0))
@@ -2392,7 +2576,13 @@ final class Engine {
             // `verify` (F-158). Through the cache it decoded every node into
             // the segment's node cache, pinned until the scan ended (the budget
             // is only checked per `segment()` call): +300 MB at 10^7.
-            (range == null ? segmentStream(r) : segment(r)).cursor()
+            (quarantined.containsKey(r.segmentId)
+                // 13 §4 step 4: never a silently incomplete answer.
+                ? throw UnavailableRangeException(
+                    'the scan overlaps quarantined segment ${r.segmentId}',
+                    segmentId: r.segmentId,
+                    treeIds: r.trees)
+                : range == null ? segmentStream(r) : segment(r)).cursor()
               ..seekCeiling(lower),
     ];
 

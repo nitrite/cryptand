@@ -325,7 +325,6 @@ fn an_unknown_tag_inside_an_array_round_trips_byte_for_byte() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "1.x vectors until N5"]
 fn the_recorded_superblock_parses_and_matches_its_expectations() {
     let v = load("container/layout");
     let sbv = &v["superblock"];
@@ -339,7 +338,6 @@ fn the_recorded_superblock_parses_and_matches_its_expectations() {
 }
 
 #[test]
-#[ignore = "1.x vectors until N5"]
 fn the_recorded_field_offsets_are_the_ones_this_code_uses() {
     let v = load("container/layout");
     let offs = &v["superblock"]["field_offsets"];

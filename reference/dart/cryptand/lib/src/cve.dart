@@ -561,7 +561,7 @@ final class DocView {
   CValue valueAt(int i) {
     final (_, off) = entryAt(i);
     final start = _valueArea + off;
-    if (start > _end) {
+    if (off < 0 || start > _end) { // F-298: bit 63 reads as negative
       throw CorruptionException('field value offset $off past end of document');
     }
     return readValue(ByteReader(_data, start, _end), dict: _dict);
@@ -673,7 +673,7 @@ final class DocView {
       if (c == 0) {
         final off = _valueOffsetAtEntry(start);
         final vs = _valueArea + off;
-        if (vs > _end) {
+        if (off < 0 || vs > _end) {
           throw CorruptionException('field value offset $off past end');
         }
         return readValue(ByteReader(_data, vs, _end), dict: _dict);

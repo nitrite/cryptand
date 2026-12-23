@@ -1185,7 +1185,7 @@ void lockTests() {
         isNot(0));
     expect(db.engine.verifyStructure().findings, isEmpty);
     await db.engine.close();
-  }, skip: 'CFF 1.x corpus file: regenerated for 2.0 in PLAN N5');
+  });
 
   test('F-072: encrypt and decrypt in place, interrupted and resumed',
       () async {

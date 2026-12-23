@@ -699,6 +699,9 @@ class OplogCheckTest {
         // A conversion may be cut anywhere, so the file may be either; and from
         // an acknowledged-or-later `erase` on, nothing may unlock it.
         r.encrypted = false;
+        // As Rust and Dart: the child's clock moved, and an entry it saw expire
+        // may already point at a collected segment.
+        r.clock = System.currentTimeMillis();
         try {
             r.e = Engine.open(db, r.options());
         } catch (RuntimeException plain) {

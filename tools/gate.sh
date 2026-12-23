@@ -42,8 +42,10 @@ stage "oplog hop (3 langs)"  "$root" sh -c 'tools/oplog_hop.sh --logs reference/
 
 if [[ $mode == full ]]; then
   stage "security attack (3x3)" "$root" python3 -I tools/security_attack.py
-  pending "fuzz 60 s/target" "M3.1"
+  stage "fuzz 60 s/target"      "$ref/rust/cryptand" "$root/tools/fuzz.sh" 60
   pending "scale rung 10^6" "M6.1"
-  pending "kill -9 x200/impl" "M2.2"
+  for l in rust java dart; do
+    stage "kill -9 x200 ($l)"  "$root" python3 -I tools/torture.py "$l" 1 201
+  done
 fi
 printf '\n\033[32mgate %s: green (%ds)\033[0m\n' "$mode" "$SECONDS"

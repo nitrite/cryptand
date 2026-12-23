@@ -52,6 +52,8 @@ pub struct VerifyReport {
     pub segments: u64,
     pub entries: u64,
     pub pages_reachable: u64,
+    /// The leaked pages as `[start, end)` runs.
+    pub leaks: Vec<(u64, u64)>,
 }
 
 impl VerifyReport {
@@ -120,6 +122,7 @@ impl EngineVerify for Engine {
         // F-165: owned runs `(start, end, owner)`, swept once at step 7. A map
         // entry per page cost O(pages): ~8.6M at 10^8 documents.
         let mut reachable: Vec<(u64, u64, u64)> = Vec::new();
+        let mut live: HashMap<u64, (u64, u64, u64)> = HashMap::new();
         // Pages 0 and 1 are the superblock slots.
         reachable.push((0, 2, u64::MAX));
 
@@ -255,6 +258,7 @@ impl EngineVerify for Engine {
                                                 ),
                                             );
                                         }
+                                        self.tally_live(&mut live, user_part(&rec.internal_key), parsed.seq, &p)?;
                                     }
                                 }
                             }
@@ -321,9 +325,24 @@ impl EngineVerify for Engine {
         }
 
         // §11 invariants 8b, 9 and 10.
+        for (uk, seq, p) in self.memtable_pointers()? {
+            self.tally_live(&mut live, &uk, seq, &p)?;
+        }
+        let sound = !r.findings.iter().any(|f| f.class != Class::Leak && f.class != Class::Warning);
         for (id, s) in self.vlog_stats.clone() {
             if s.pages == 0 || s.retired() {
                 continue;
+            }
+            // Invariant 10 (04 §6.7): exact. Damage above already hides entries.
+            let (bytes, raw, records) = live.get(&id).copied().unwrap_or_default();
+            if sound && (s.live_bytes, s.live_raw, s.live_records) != (bytes, raw, records) {
+                r.add(
+                    Class::Corruption,
+                    format!(
+                        "value-log segment {id}: tree 7 counts live {}/{}/{} (bytes/raw/records), the index holds {bytes}/{raw}/{records}",
+                        s.live_bytes, s.live_raw, s.live_records
+                    ),
+                );
             }
             let head_page = self.pager.read_page(s.start_page)?;
             match crate::vlog::VlogHead::parse(&head_page) {
@@ -449,6 +468,21 @@ impl EngineVerify for Engine {
             }
         }
         r.pages_reachable = union;
+        // A page both free and in use is handed out again by the next allocation.
+        let mut i = 0;
+        for &(start, end) in &free {
+            while reachable.get(i).is_some_and(|r| r.1 <= start) {
+                i += 1;
+            }
+            for &(s, e, owner) in reachable[i..].iter().take_while(|r| r.0 < end) {
+                if e > start {
+                    r.add(
+                        Class::Corruption,
+                        format!("pages {}..{} are both free and in use by {}", s.max(start), e.min(end), name(owner)),
+                    );
+                }
+            }
+        }
         let (mut covered, mut i, mut j) = (2u64, 0, 0);
         while covered < page_count {
             // The next run of either kind, by start.
@@ -467,6 +501,9 @@ impl EngineVerify for Engine {
                 }
                 (None, None) => (page_count, page_count),
             };
+            if covered < next.0.min(page_count) {
+                r.leaks.push((covered, next.0.min(page_count)));
+            }
             for p in covered..next.0.min(page_count) {
                 r.add(Class::Leak, format!("page {p} is neither reachable nor free"));
             }
@@ -492,6 +529,40 @@ impl EngineVerify for Engine {
         }
 
         Ok(r)
+    }
+}
+
+impl Engine {
+    /// 04 §6.7: every value-log segment's (live_bytes, live_raw, live_records),
+    /// from the index: what a repair that lost tree 7 puts back.
+    pub(crate) fn live_sums(&mut self) -> Result<HashMap<u64, (u64, u64, u64)>> {
+        let mut live = HashMap::new();
+        for rf in self.all_refs()? {
+            let seg = self.segment(&rf)?;
+            for rec in seg.iter() {
+                let rec = rec?;
+                if rec.value_kind == crate::segment::value_kind::VLOG {
+                    let p = VlogPointer::parse(&rec.value)?;
+                    self.tally_live(&mut live, user_part(&rec.internal_key), rec.seq(), &p)?;
+                }
+            }
+        }
+        for (uk, seq, p) in self.memtable_pointers()? {
+            self.tally_live(&mut live, &uk, seq, &p)?;
+        }
+        Ok(live)
+    }
+
+    /// Adds the record at `p` to its segment's live sums if the entry at `seq`
+    /// is its key's current one.
+    fn tally_live(&mut self, live: &mut HashMap<u64, (u64, u64, u64)>, uk: &[u8], seq: u64, p: &VlogPointer) -> Result<()> {
+        // An unreadable neighbour is reported by its own segment's walk.
+        if self.current_entry(uk).ok().flatten().is_some_and(|c| c.seq() == seq) {
+            let raw = self.record_info(p)?.raw;
+            let t = live.entry(p.segment_id).or_default();
+            *t = (t.0 + p.len as u64, t.1 + raw, t.2 + 1);
+        }
+        Ok(())
     }
 }
 

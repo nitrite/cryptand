@@ -1,6 +1,6 @@
 {
   "format": "Cryptand File Format",
-  "format_version": "1.0",
+  "format_version": "2.0",
   "generator": "cryptand-dart/0.1.0-phase1",
   "note": "The spec is normative. Where a vector and spec/ disagree, the spec wins and the vector is wrong (spec/11-conformance.md section 7).",
   "chapter": "spec/03-key-encoding.md",

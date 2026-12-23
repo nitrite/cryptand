@@ -941,6 +941,11 @@ impl Pager {
     /// names: the head is the write the entry recorded, and every headed page
     /// carries the head's `commit_id` (04 §2.1), so none is an older extent's.
     pub fn read_segment(&mut self, start_page: u64, pages: u32, nonce: u64) -> Result<Vec<u8>> {
+        // 01 §3: the checksum first, before any cipher or decoder.
+        let stored = self.read_at(self.page_offset(start_page)?, pages as usize * self.page_size)?;
+        for (i, p) in stored.chunks(self.page_size).enumerate() {
+            PageHeader::verify(p, start_page + i as u64)?;
+        }
         let out = self.read_extent(start_page, pages)?;
         if self.read_ceiling != u64::MAX {
             let head = PageHeader::parse(&out)?.commit_id;
@@ -953,7 +958,7 @@ impl Pager {
         if self.crypto.is_none() {
             return Ok(out);
         }
-        let raw = self.read_at(self.page_offset(start_page)?, pages as usize * self.page_size)?;
+        let raw = stored;
         let head = PageHeader::parse(&raw)?;
         if head.nonce != nonce {
             return Err(crate::error::Error::Tamper(format!(
@@ -997,7 +1002,7 @@ impl Pager {
         };
         let raw = self.read_at(self.page_offset(start_page)?, self.page_size)?;
         self.page_reads += 1;
-        let head_commit = PageHeader::parse(&raw)?.commit_id;
+        let head_commit = PageHeader::verify(&raw, start_page)?.commit_id;
         above_ceiling(start_page, head_commit, self.read_ceiling)?;
         let commit_id = match &self.crypto {
             None => None,
@@ -1600,17 +1605,17 @@ impl SegmentPages {
             return Err(e.into());
         }
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // 01 §3: the checksum first, before any cipher or decoder.
+        let h = PageHeader::verify(&raw, page_id)?;
         if let Some(head) = self.reader_head {
-            same_extent(self.start_page, page_id, PageHeader::parse(&raw)?.commit_id, head)?;
+            same_extent(self.start_page, page_id, h.commit_id, head)?;
         }
         if let Some(c) = self.commit_id {
-            if let Ok(h) = PageHeader::parse(&raw) {
-                if h.encrypted() && h.commit_id != c {
-                    return Err(crate::error::Error::Tamper(format!(
-                        "page {page_id} of the segment at {} has commit {}, its head {c}: an older write replayed",
-                        self.start_page, h.commit_id
-                    )));
-                }
+            if h.encrypted() && h.commit_id != c {
+                return Err(crate::error::Error::Tamper(format!(
+                    "page {page_id} of the segment at {} has commit {}, its head {c}: an older write replayed",
+                    self.start_page, h.commit_id
+                )));
             }
         }
         Ok(open_page_with(self.ring.as_ref(), self.strict, page_id, raw)?.0)

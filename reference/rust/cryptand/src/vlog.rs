@@ -154,6 +154,11 @@ pub struct VlogStats {
     pub sealed_seq: u64,
     /// Uncompressed key + value bytes of the live records.
     pub live_raw: u64,
+    /// The part of (live_bytes, live_raw, live_records) whose entries are only
+    /// in the memtable. Tree 7 is written without it: under none/os a crash
+    /// loses those entries, and a count that outlived them could reach 0 on a
+    /// segment that still holds live records (F-291). Not on disk.
+    pub unflushed: (i64, i64, i64),
 }
 
 impl VlogStats {

@@ -485,6 +485,13 @@ public final class Pager {
         free.addAll(extents);
     }
 
+    /** A restore's free list: also forgets what the abandoned commits had pending or unpublished. */
+    public synchronized void resetFreeList(List<FreeExtent> extents) {
+        pendingFree.clear();
+        unpublished.clear();
+        loadFreeList(extents);
+    }
+
     /** The durable free list, for the committer to write back into tree 1. */
     public synchronized List<FreeExtent> freeList() {
         List<FreeExtent> all = new ArrayList<>(free);

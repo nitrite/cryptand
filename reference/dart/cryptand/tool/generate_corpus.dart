@@ -616,9 +616,10 @@ void main(List<String> args) async {
   final encRows = enc.rows();
   final encDigest = digest(encRows);
   await enc.save(encPath);
-  final encImage = File(encPath).readAsBytesSync();
-  // M5 holds the writer lock for the session: release it before LivePages reopens.
+  // Closed first: it releases the writer lock LivePages needs, and it commits,
+  // so an image read before it does not hold the pages LivePages names.
   await enc.db.engine.close();
+  final encImage = File(encPath).readAsBytesSync();
   await emit('v1.0-encrypted.cryptand', encImage, broken: false, key: corpusKey);
   entries.add(Entry('v1.0-encrypted.cryptand', 'read',
       documents: encRows.length,
@@ -741,11 +742,23 @@ void main(List<String> args) async {
             'unused and nothing is proven.'));
   }
 
+  // Rust derives the next three files from v1.0-core and v1.0-encrypted, so
+  // they are rebuilt with them.
+  for (final (test, fn) in [
+    ('convert_test', 'make_converting_vector'),
+    ('replay_test', 'make_replay_vector'),
+  ]) {
+    final r = Process.runSync(
+        'cargo',
+        ['test', '-q', '-p', 'cryptand', '--test', test, '--', '--ignored', fn],
+        workingDirectory: '../../rust',
+        environment: {'CRYPTAND_CORPUS_OUT': outDir.absolute.path});
+    if (r.exitCode != 0) throw StateError('$fn: ${r.stdout}${r.stderr}');
+  }
+
   {
-    // 14 section 13's half-encrypted file. Dart cannot convert yet (M5), so
-    // Rust writes it from v1.0-core (`convert_test::make_converting_vector`)
-    // and this only checks it and lists it. Regenerate it whenever v1.0-core
-    // changes.
+    // 14 section 13's half-encrypted file, by Rust's
+    // `convert_test::make_converting_vector`; checked and listed here.
     const name = 'v1.0-security-converting.cryptand';
     final findings = await readAll('${outDir.path}/$name', corpusKey);
     if (findings != 0) {
@@ -782,7 +795,7 @@ void main(List<String> args) async {
   }
   {
     // F-128, written by Rust's `replay_test::make_replay_vector` from
-    // v1.0-encrypted. Regenerate it whenever v1.0-encrypted changes.
+    // v1.0-encrypted.
     const name = 'v1.0-security-replay.cryptand';
     stdout.writeln('  ${name.padRight(36)} (from Rust)');
     entries.add(Entry(name, 'error',

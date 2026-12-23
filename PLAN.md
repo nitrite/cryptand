@@ -74,7 +74,7 @@ walks (F-240..F-251), so the three no longer run the same algorithm.
 | N2 | Deterministic trace conformance (G5 harness) | done |
 | N3 | Implement in R, J, D from the spec | done (12-23) |
 | N4 | Delete the old machinery | done (12-23) |
-| N5 | Correctness: vectors, interop, fuzz, crash torture | todo |
+| N5 | Correctness: vectors, interop, fuzz, crash torture | in progress: code done, long runs on the remote |
 | N6 | Measure G1–G4 at 40 GB, tune | todo |
 | N7 | Re-run scale and soak rungs | todo |
 

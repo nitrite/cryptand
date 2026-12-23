@@ -88,8 +88,8 @@ impl Superblock {
             return corrupt("superblock checksum mismatch");
         }
         let version_major = u16le(b, sb::VERSION_MAJOR);
-        if version_major != 1 {
-            return corrupt(format!("format major version {version_major} > 1"));
+        if version_major != 2 {
+            return corrupt(format!("format major version {version_major}, expected 2"));
         }
         let log2 = u16le(b, sb::PAGE_SIZE_LOG2);
         if !(12..=16).contains(&log2) {

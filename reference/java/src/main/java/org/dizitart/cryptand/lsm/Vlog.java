@@ -82,13 +82,6 @@ public final class Vlog {
         final NavigableMap<Long, Long> completed = new TreeMap<>();
         long watermark;
         long records;
-        long liveBytes;
-        long liveRecords;
-        long liveRaw;
-        long publishedLiveRaw;
-        /** What the last publish already folded into tree 7, so a republish adds a delta. */
-        long publishedLiveBytes;
-        long publishedLiveRecords;
 
         Open(VlogSegment seg) {
             this.seg = seg;
@@ -326,7 +319,7 @@ public final class Vlog {
         try {
             pager.writeAt(pager.offsetOf(r.open().seg.startPage) + r.offset(), r.record());
         } catch (RuntimeException x) {
-            abandon(r, rec.key().length + rec.value().length);
+            abandon(r, rec.key().length + rec.value().length, rec.seq());
             throw x;
         }
         completeWrite(r);
@@ -340,13 +333,11 @@ public final class Vlog {
      */
     // ponytail: tail-only rollback; mark mid-segment debris if concurrent
     // writers ever meet a full device.
-    private synchronized void abandon(Reservation r, long raw) {
+    private synchronized void abandon(Reservation r, long raw, long seq) {
         Open o = r.open();
         if (o.tail.compareAndSet(r.end(), r.offset())) {
             o.records--;
-            o.liveBytes -= r.size();
-            o.liveRecords--;
-            o.liveRaw -= raw;
+            countDead(new VlogPointer(o.seg.segmentId, r.offset(), r.size()), raw, 1, seq);
         }
     }
 
@@ -413,10 +404,8 @@ public final class Vlog {
                     + " but encoded to " + record.length);
         }
         open.records++;
-        open.liveBytes += size;
-        open.liveRecords++;
-        open.liveRaw += rec.key().length + rec.value().length;
-
+        // A new record is a negative subtraction: live once its entry is flushed.
+        countDead(new VlogPointer(open.seg.segmentId, offset, size), rec.key().length + rec.value().length, -1, rec.seq());
         return new Reservation(open, offset, end, size, record);
     }
 
@@ -553,6 +542,35 @@ public final class Vlog {
     public synchronized void retire(VlogStats st, long commit) {
         statsTree.remove(VlogStats.key(st.segmentId));
         retired.put(st.segmentId, new Retired(st, commit));
+    }
+
+    /**
+     * F-281: takes over from the log a checkpoint restore replaces. A segment
+     * open at the checkpoint was sealed since, and its unused tail freed as
+     * commit 0 and reused (04 §6.2): it is sealed here with the tail unclaimed.
+     * Segments the checkpoint does not name stay readable to live snapshots.
+     */
+    public synchronized void inherit(Vlog old, long commit) {
+        for (VlogStats s : allStats()) {
+            if (!s.sealed) {
+                s.sealed = true;
+                s.sealedSeq = nextSeq.getAsLong();
+                VlogSegment seg = segment(s.segmentId);
+                seg.pages = Math.min(seg.pages, (int) ((seg.dataOffset + s.bytes + pager.pageSize() - 1) / pager.pageSize()));
+                s.pages = seg.pages;
+                statsTree.put(s.key(), Cve.encode(s.toValue()));
+            }
+        }
+        old.retired.forEach((id, r) -> {
+            if (!exists(id)) {
+                retired.put(id, r);
+            }
+        });
+        for (VlogStats s : old.allStats()) {
+            if (!exists(s.segmentId)) {
+                retired.put(s.segmentId, new Retired(s, commit));
+            }
+        }
     }
 
     /** Whether a retired segment a snapshot may still read has this framing (14 §8.3). */
@@ -953,8 +971,10 @@ public final class Vlog {
 
     /** 04 §6.7: {bytes, raw, records} superseded since the last publish, per segment. */
     private final Map<Long, long[]> pendingDead = new HashMap<>();
-    /** Subtractions whose write is still only in the memtable: {seq, segment, bytes, raw, records}. */
+    /** Counts whose write is still only in the memtable: {seq, segment, bytes, raw, records} to subtract. */
     private final List<long[]> unflushed = new ArrayList<>();
+    /** {@link #unflushed} summed per segment: {bytes, raw, records}. */
+    private final Map<Long, long[]> unflushedSum = new HashMap<>();
     private long flushedSeq;
 
     synchronized long flushedSeq() {
@@ -977,6 +997,17 @@ public final class Vlog {
             d[2] += u[4];
             return true;
         });
+        unflushedSum.clear();
+        for (long[] u : unflushed) {
+            addUnflushed(u);
+        }
+    }
+
+    private void addUnflushed(long[] u) {
+        long[] d = unflushedSum.computeIfAbsent(u[1], k -> new long[3]);
+        d[0] += u[2];
+        d[1] += u[3];
+        d[2] += u[4];
     }
 
     /**
@@ -990,13 +1021,15 @@ public final class Vlog {
 
     /**
      * As {@link #countDead(VlogPointer, long, int)} for a write at {@code seq}:
-     * tree 7 takes the subtraction only once that write is in a segment, or a
-     * crash under none/os would keep the count and lose the write, understating
-     * a live record (FaultTest). The in-memory view applies it at once.
+     * tree 7 takes the count only once that write is in a segment, or a crash
+     * under none/os would keep the count and lose the write (F-291). The
+     * in-memory view applies it at once.
      */
     public synchronized void countDead(VlogPointer p, long raw, int sign, long seq) {
         if (seq > flushedSeq) {
-            unflushed.add(new long[]{seq, p.segmentId(), sign * (long) p.len(), sign * raw, sign});
+            long[] u = {seq, p.segmentId(), sign * (long) p.len(), sign * raw, sign};
+            unflushed.add(u);
+            addUnflushed(u);
             return;
         }
         long[] d = pendingDead.computeIfAbsent(p.segmentId(), k -> new long[3]);
@@ -1042,9 +1075,6 @@ public final class Vlog {
             if (o != null) {
                 s.bytes = o.watermark - o.seg.dataOffset;
                 s.records = o.records;
-                s.liveBytes += o.liveBytes - o.publishedLiveBytes;
-                s.liveRecords += o.liveRecords - o.publishedLiveRecords;
-                s.liveRaw += o.liveRaw - o.publishedLiveRaw;
                 long[] d = pendingDead.get(s.segmentId);
                 if (d != null) {
                     s.liveBytes = Math.max(0, s.liveBytes - d[0]);
@@ -1053,13 +1083,12 @@ public final class Vlog {
                 }
             }
         }
-        for (long[] u : unflushed) {
-            for (VlogStats st : out) {
-                if (st.segmentId == u[1]) {
-                    st.liveBytes = Math.max(0, st.liveBytes - u[2]);
-                    st.liveRaw = Math.max(0, st.liveRaw - u[3]);
-                    st.liveRecords = Math.max(0, st.liveRecords - u[4]);
-                }
+        for (VlogStats st : out) {
+            long[] u = unflushedSum.get(st.segmentId);
+            if (u != null) {
+                st.liveBytes = Math.max(0, st.liveBytes - u[0]);
+                st.liveRaw = Math.max(0, st.liveRaw - u[1]);
+                st.liveRecords = Math.max(0, st.liveRecords - u[2]);
             }
         }
         return out;
@@ -1068,8 +1097,8 @@ public final class Vlog {
     /** {@link #liveRawTotal()} with the unflushed subtractions too: the in-memory {@code L}. */
     public synchronized long liveRawCurrent() {
         long t = liveRawTotal();
-        for (long[] u : unflushed) {
-            t -= u[3];
+        for (long[] u : unflushedSum.values()) {
+            t -= u[1];
         }
         return t;
     }
@@ -1079,9 +1108,6 @@ public final class Vlog {
         long t = 0;
         for (VlogStats s : allStats()) {
             t += s.liveRaw;
-        }
-        for (Open o : opens()) {
-            t += o.liveRaw - o.publishedLiveRaw;
         }
         for (long[] d : pendingDead.values()) {
             t -= d[1];
@@ -1117,16 +1143,6 @@ public final class Vlog {
             trimTail(o.seg, s.bytes); // 04 §6.2: sealing frees the unused tail
         }
         s.pages = o.seg.pages;
-        // The delta since the last publish, not the maximum. Taking the maximum
-        // re-raises a count that a compaction has just decremented, which is
-        // "overstating" - safe by §6.7, and it also means an open segment can
-        // never be collected, because its liveness never falls.
-        s.liveBytes += o.liveBytes - o.publishedLiveBytes;
-        s.liveRecords += o.liveRecords - o.publishedLiveRecords;
-        s.liveRaw += o.liveRaw - o.publishedLiveRaw;
-        o.publishedLiveBytes = o.liveBytes;
-        o.publishedLiveRecords = o.liveRecords;
-        o.publishedLiveRaw = o.liveRaw;
         foldDead(s);
         s.stream = o.seg.stream;
         s.createdSeq = o.seg.createdSeq;

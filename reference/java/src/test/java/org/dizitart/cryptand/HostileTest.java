@@ -6,7 +6,6 @@ import org.dizitart.cryptand.lsm.Engine;
 import org.dizitart.cryptand.ops.Verify;
 import org.dizitart.cryptand.util.Crc32c;
 import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -81,6 +80,14 @@ class HostileTest {
         }
     }
 
+    @Test
+    @DisplayName("F-298: a field offset near 2^64 is refused")
+    void hugeFieldOffset() {
+        byte[] doc = {0x22, 16, 1, 1, 1, -2, -1, -1, -1, -1, -1, -1, -1, -1, 1, 1, 'a', 0};
+        org.junit.jupiter.api.Assertions.assertThrows(CryptandException.class,
+                () -> org.dizitart.cryptand.value.Cve.decode(doc));
+    }
+
     /** F-112 (M3 fuzz open_file): a blob length the file cannot hold is a typed error before any allocation. */
     @Test
     void aBlobLongerThanTheFileIsATypedError(@org.junit.jupiter.api.io.TempDir Path tmp) throws IOException {
@@ -118,7 +125,8 @@ class HostileTest {
                 try {
                     exercise(copy);
                 } catch (CryptandException typed) {
-                    // a named, typed refusal
+                    // a named, typed refusal; F-284: one at the version check would replay nothing
+                    assertTrue(!(typed instanceof UnsupportedFeatureException), f.getFileName() + ": " + typed);
                 }
                 // F-148: a read-only handle never changes the file.
                 assertTrue(java.util.Arrays.equals(Files.readAllBytes(f), Files.readAllBytes(copy)),
@@ -131,7 +139,6 @@ class HostileTest {
 
     @Test
     @DisplayName("every u32 field at every boundary yields a typed error and never a crash")
-    @Disabled("1.x vectors until N5")
     void fieldBoundarySweep() throws IOException {
         Path corpus = corpusFile();
         if (!Files.exists(corpus)) {

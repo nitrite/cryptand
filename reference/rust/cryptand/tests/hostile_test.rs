@@ -158,7 +158,6 @@ fn exercise(path: &Path) -> cryptand::Result<()> {
 }
 
 #[test]
-#[ignore = "1.x vectors until N5"]
 fn every_u32_field_at_every_boundary_yields_a_typed_error_and_never_a_panic() {
     let original = std::fs::read(corpus()).expect("the shared conformance corpus");
     let sb = Superblock::parse(&original[..4096]).expect("slot 0 parses");
@@ -359,9 +358,14 @@ fn every_fuzz_regress_file_is_refused_or_read() {
     let mut n = 0;
     for f in std::fs::read_dir(dir).unwrap() {
         let p = f.unwrap().path();
+        if p.extension().is_some_and(|x| x == "cryptand-lock") {
+            continue; // a 13 §8 sidecar a reader left beside it
+        }
         let tmp = std::env::temp_dir().join(format!("cryptand-regress-{}.cryptand", std::process::id()));
         std::fs::copy(&p, &tmp).unwrap();
-        let _ = exercise(&tmp);
+        let r = exercise(&tmp);
+        // F-284: a refusal at the version check would replay nothing.
+        assert!(!matches!(r, Err(cryptand::Error::UnsupportedVersion(_))), "{} is not CFF 2.0", p.display());
         // F-148: a read-only handle never changes the file.
         std::fs::copy(&p, &tmp).unwrap();
         if let Ok(mut e) = Engine::open_read_only(&tmp, None) {
@@ -376,7 +380,6 @@ fn every_fuzz_regress_file_is_refused_or_read() {
 /// F-107: an extent length from the file is checked against the file before
 /// the buffer exists (16 TB here; without the check the allocation aborts).
 #[test]
-#[ignore = "1.x vectors until N5"]
 fn an_extent_past_the_end_of_the_file_is_refused_before_allocating() {
     let mut e = Engine::open_read_only(&corpus(), None).unwrap();
     assert!(e.pager.read_extent(2, u32::MAX).is_err());
@@ -438,7 +441,6 @@ fn make_f111_segment_cycle() {
 /// F-112 (M3 fuzz `open_file`): a BLOB pointer's length is checked against
 /// the file before the buffer exists (4 GiB here aborted the fuzzer).
 #[test]
-#[ignore = "1.x vectors until N5"]
 fn a_blob_longer_than_the_file_is_refused_before_allocating() {
     let mut e = Engine::open_read_only(&corpus(), None).unwrap();
     let mut ptr = [0u8; 16];
@@ -452,7 +454,6 @@ fn a_blob_longer_than_the_file_is_refused_before_allocating() {
 /// F-215: a BLOB whose head page claims `flags.ENCRYPTED` in a file opened
 /// with no key is a typed refusal (it was an `unwrap` on the absent key ring).
 #[test]
-#[ignore = "1.x vectors until N5"]
 fn an_encrypted_blob_head_with_no_key_is_refused_not_a_panic() {
     let clean = std::fs::read(corpus()).unwrap();
     let ps = Superblock::parse(&clean[..4096]).unwrap().page_size();
@@ -513,6 +514,65 @@ fn make_f113_catalog_cycle() {
     std::fs::write(out, &b).unwrap();
 }
 
+/// Generator for the files whose 1.x originals no longer reach their bug under
+/// 2.0 (F-284): f107, f114, f148, f149. Needs f113's file. Run with
+/// `cargo test --test hostile_test -- --ignored make_f107`.
+#[test]
+#[ignore]
+fn make_f107_f114_f148_f149() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/files/fuzz-regress");
+    let edit = |name: &str, f: &dyn Fn(&mut Engine)| {
+        let out = dir.join(name);
+        std::fs::copy(corpus(), &out).unwrap();
+        let mut e = Engine::open(&out, None).unwrap();
+        f(&mut e);
+        e.commit(cryptand::container::Durability::Sync).unwrap();
+    };
+    // F-107: a manifest entry naming a 64 GB extent.
+    edit("f107-extent-past-eof.cryptand", &|e| {
+        let r = e.all_refs().unwrap().remove(0);
+        let huge = cryptand::manifest::SegmentRef { pages: 1 << 24, ..r.clone() };
+        e.manifest.remove(&mut e.pager, &r).unwrap();
+        e.manifest.add(&mut e.pager, &huge).unwrap();
+    });
+    // The bytes of `page` changed by `f`, its checksum repaired.
+    let patch = |b: &mut [u8], page: u64, ps: usize, f: &dyn Fn(&mut [u8])| {
+        let page = &mut b[page as usize * ps..][..ps];
+        f(page);
+        let end = PageHeader::checksum_range_end(page, &PageHeader::parse(page).unwrap());
+        let crc = cryptand::hash::crc32c(&page[4..end]);
+        page[..4].copy_from_slice(&crc.to_le_bytes());
+    };
+    let newest = |b: &[u8]| {
+        let a = Superblock::parse(&b[..4096]).unwrap();
+        let ps = a.page_size();
+        Superblock::parse(&b[ps..ps + 4096]).ok().filter(|t| t.commit_id > a.commit_id).unwrap_or(a)
+    };
+    // F-148: no `$tree_index` in the catalog.
+    let mut b = std::fs::read(corpus()).unwrap();
+    let ps = newest(&b).page_size();
+    let at = b.windows(11).position(|w| w == b"$tree_index").unwrap() + 10;
+    patch(&mut b, (at / ps) as u64, ps, &|p| p[at % ps] = b'y');
+    std::fs::write(dir.join("f148-readonly-tree-index.cryptand"), &b).unwrap();
+    // F-114: a free extent of 2^32 - 1 pages.
+    edit("f114-free-extent.cryptand", &|e| {
+        e.put(16, &Value::NitriteId(1), &[7u8; 24]).unwrap();
+    });
+    let mut b = std::fs::read(dir.join("f114-free-extent.cryptand")).unwrap();
+    let sb = newest(&b);
+    assert!(sb.freelist_root != 0, "no free extent to forge");
+    patch(&mut b, sb.freelist_root, sb.page_size(), &|p| {
+        let at = p.windows(6).position(|w| w == b"pages\x0a").unwrap() + 6;
+        p[at..at + 4].fill(0xff);
+    });
+    std::fs::write(dir.join("f114-free-extent.cryptand"), &b).unwrap();
+    // F-149: an internal catalog root with no cells.
+    let mut b = std::fs::read(dir.join("f113-catalog-cycle.cryptand")).unwrap();
+    let sb = newest(&b);
+    patch(&mut b, sb.catalog_root, sb.page_size(), &|p| p[40..42].fill(0));
+    std::fs::write(dir.join("f149-cow-empty-internal.cryptand"), &b).unwrap();
+}
+
 /// F-138: a record length near 2^64 must not wrap `n + len` past the bounds check.
 #[test]
 fn value_log_record_length_near_two_to_the_64_is_corrupt() {
@@ -521,6 +581,68 @@ fn value_log_record_length_near_two_to_the_64_is_corrupt() {
     b.extend_from_slice(&[0u8; 16]);
     for encrypted in [false, true] {
         assert!(matches!(cryptand::vlog::decode_record(0, &b, encrypted), Err(cryptand::Error::Corrupt(_))));
+    }
+}
+
+/// 04 §6.3: a record whose CRC is good but whose fields are not is corrupt,
+/// never a panic or a shortened value.
+#[test]
+fn value_log_record_with_a_good_crc_and_bad_fields_is_corrupt() {
+    // tree_id, seq, then `tail` = rflags | key_len | key | value_len | value.
+    let rec = |tail: &[u8]| {
+        let mut body = [&7u32.to_le_bytes()[..], &9u64.to_le_bytes()[..], tail].concat();
+        let crc = cryptand::hash::crc32c_seeded(5, &body);
+        body.extend_from_slice(&crc.to_le_bytes());
+        [&[body.len() as u8][..], &body].concat()
+    };
+    let good = cryptand::vlog::decode_record(5, &rec(b"\0\x01k\x02vv"), false).unwrap();
+    assert_eq!((good.tree_id, good.seq, &good.key[..], &good.value[..]), (7, 9, &b"k"[..], &b"vv"[..]));
+    let huge = [&[0u8][..], &[0xFF; 9], &[1]].concat();
+    for (what, tail) in [
+        ("no rflags", &b""[..]),
+        ("reserved rflags", b"\x02\x01k\x02vv"),
+        ("no key_len", b"\0"),
+        ("key_len past the end", b"\0\x09k\x02vv"),
+        ("key_len near 2^64", &huge),
+        ("no value_len", b"\0\x01k"),
+        ("value_len past the end", b"\0\x01k\x03vv"),
+    ] {
+        let r = cryptand::vlog::decode_record(5, &rec(tail), false);
+        assert!(matches!(r, Err(cryptand::Error::Corrupt(_))), "{what}: {r:?}");
+    }
+}
+
+/// F-297: nanos past 999,999,999 are refused in keys and values, both ways,
+/// not carried into seconds (which overflowed near i64::MAX).
+#[test]
+fn f297_out_of_range_nanos_are_refused() {
+    for bad in [Value::TimestampNs(i64::MAX, u32::MAX), Value::Duration(1, 1_000_000_000)] {
+        assert!(cke::encode(&bad).is_err() && cryptand::cve::check_writable(&bad).is_err(), "{bad:?}");
+        assert_eq!(cryptand::compare::compare_values(&bad, &bad).unwrap(), std::cmp::Ordering::Equal);
+    }
+    // The earliest millisecond floors without overflow, in key and order.
+    let first = Value::Timestamp(i64::MIN);
+    assert!(cke::encode(&first).unwrap() < cke::encode(&Value::Timestamp(0)).unwrap());
+    assert_eq!(cryptand::compare::compare_values(&first, &Value::Timestamp(0)).unwrap(), std::cmp::Ordering::Less);
+    let bad = 1_000_000_000u32;
+    for (sub, tag) in [(1u8, 0x15u8), (5, 0x19)] {
+        let key = [&[0x40, sub][..], &[0x80; 8], &bad.to_be_bytes()].concat();
+        assert!(cke::decode_all(&key).is_err());
+        let val = [&[tag][..], &[0; 8], &bad.to_le_bytes()].concat();
+        assert!(cryptand::cve::decode(&val, &|_| None).is_err());
+    }
+}
+
+/// F-298: a field offset or vector size near 2^64 must not wrap past its check.
+#[test]
+fn f298_offsets_near_two_to_the_64_are_corrupt() {
+    // One inline field "a": its offset is 2^64 - 2, which wraps back into the names.
+    let doc = [&[0x22, 16, 1, 1, 1, 0xFE][..], &[0xFF; 8], &[1, 1, b'a', 0]].concat();
+    // dim = 2^62: dim * 4 wraps to 0.
+    let vector = [&[0x23, 0][..], &[0x80; 8], &[0x40, 0, 0, 0, 0]].concat();
+    for b in [doc, vector] {
+        let r = cryptand::cve::decode(&b, &|_| None);
+        assert!(matches!(r, Err(cryptand::Error::Corrupt(_))), "{r:?}");
     }
 }
 

@@ -137,6 +137,11 @@ impl Engine {
                     continue;
                 }
                 let p = VlogPointer::parse(&rec.value)?;
+                // F-285: a dead record may name a segment collected since; `U`
+                // does not name it, so it holds no new bytes.
+                if self.vlog_stats.get(&p.segment_id).is_none_or(|v| v.retired()) {
+                    continue;
+                }
                 if s.vlog_from(p.segment_id).is_none_or(|from| (p.offset as u64) < DATA_OFFSET as u64 + from) {
                     continue;
                 }

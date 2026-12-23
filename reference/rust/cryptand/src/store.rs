@@ -62,6 +62,8 @@ pub struct Shared {
     pub woken: Condvar,
     pub stop: AtomicBool,
     pub commits: AtomicU64,
+    /// The committer's last cycle failed with this; cleared by the next good one.
+    failed: Mutex<Option<String>>,
     /// Read once at open. §2.2 forbids a database-wide lock on the write path,
     /// and taking the engine lock per `put` merely to read a superblock field
     /// would be exactly that.
@@ -146,6 +148,7 @@ impl Store {
             woken: Condvar::new(),
             stop: AtomicBool::new(false),
             commits: AtomicU64::new(0),
+            failed: Mutex::new(None),
             inline_max: engine.sb.inline_max,
         });
         Ok(Store { shared, engine: Arc::new(Mutex::new(engine)), committer: None, durability: Durability::Sync })
@@ -242,7 +245,12 @@ impl Store {
             while !shared.stop.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(window_ms));
                 // A failed commit leaves its rows in the memtable for the next.
-                let _ = shared.commit_cycle(&engine, durability);
+                let failed = shared.commit_cycle(&engine, durability).err().map(|e| e.to_string());
+                let wake = failed.is_some();
+                *shared.failed.lock().unwrap() = failed;
+                if wake {
+                    shared.woken.notify_all();
+                }
             }
         }));
     }
@@ -261,18 +269,22 @@ impl Store {
     }
 
     /// §2 step 7 — wait until `visible_seq >= seq`, per the durability mode.
-    /// `none` and `os` return immediately.
-    pub fn wait_durable(&self, seq: u64) {
+    /// `none` and `os` return immediately. `Err`: not durable now, though a
+    /// later cycle may still commit it (F-277).
+    pub fn wait_durable(&self, seq: u64) -> Result<()> {
         if self.durability <= Durability::Os {
-            return;
+            return Ok(());
         }
         let m = Mutex::new(());
         let mut g = m.lock().unwrap();
         while self.shared.visible_seq.load(Ordering::SeqCst) < seq {
-            if self.shared.stop.load(Ordering::SeqCst) {
-                return;
+            if let Some(why) = self.shared.failed.lock().unwrap().clone() {
+                return Err(Error::Io(format!("seq {seq} is not durable: {why}")));
             }
-            assert!(!self.committer_dead(), "committer thread died (F-162)");
+            if self.shared.stop.load(Ordering::SeqCst) {
+                return Err(Error::Io(format!("closed before seq {seq} was durable")));
+            }
+            self.check_committer()?;
             let (ng, _t) = self
                 .shared
                 .woken
@@ -280,6 +292,7 @@ impl Store {
                 .unwrap();
             g = ng;
         }
+        Ok(())
     }
 
     pub fn get(&self, tree: u32, key: &Value) -> Result<Option<Vec<u8>>> {

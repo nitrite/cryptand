@@ -223,17 +223,22 @@ impl Checkpoints for Engine {
         // F-280: both hold rows written after the checkpoint.
         self.abandon_running();
         self.clear_memtable();
+        self.spatial_indexes.clear();
+        self.vector_indexes.clear();
         self.catalog.tree.discard_pending();
-        self.catalog.by_id.discard_pending();
         self.attributes.tree.discard_pending();
-        self.catalog.tree.root = c.catalog_root;
-        self.freelist.root = c.freelist_root;
-        self.attributes.tree.root = c.attributes_root;
-        self.manifest.tree.root = c.manifest_root;
-        self.vlog_stats_tree.root = c.vlog_stats_root;
-        self.changefeed.root = c.changefeed_root;
+        for (t, root, nonce) in [
+            (&mut self.catalog.tree, c.catalog_root, c.root_nonces[0]),
+            (&mut self.attributes.tree, c.attributes_root, c.root_nonces[2]),
+            (&mut self.manifest.tree, c.manifest_root, c.root_nonces[3]),
+            (&mut self.vlog_stats_tree, c.vlog_stats_root, c.root_nonces[4]),
+            (&mut self.changefeed, c.changefeed_root, c.root_nonces[6]),
+        ] {
+            (t.root, t.root_nonce) = (root, nonce);
+        }
         self.visible_seq = c.seq;
         self.flushed_seq = c.seq;
+        self.reload_after_restore(c.commit_id)?;
         self.commit(crate::container::Durability::Sync)?;
         Ok(())
     }

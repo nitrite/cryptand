@@ -58,9 +58,6 @@ final Expando<int> _convPhase = Expando('cryptand conversion phase');
 /// The writer handles this process holds, by resolved path (01 §10).
 final Map<String, RandomAccessFile> _writers = {};
 
-/// The tree-7 record last written per value-log segment, so a commit writes
-/// only the ones that changed.
-final Expando<Map<int, Uint8List>> _vlogWritten = Expando('cryptand tree 7');
 
 bool _sameBytes(Uint8List a, Uint8List b) {
   if (a.length != b.length) return false;
@@ -213,22 +210,8 @@ abstract final class DatabaseFile {
     //    M5 step 5: edited, not rebuilt — only the entries whose record
     //    changed since the last commit are written (Rust writes dirty tree-7
     //    entries the same way); the copy-on-write path frees what it replaces.
-    final stats = e.outerTrees['tree 7'] ??=
-        CowTree(store, treeId: TreeId.vlogStats);
-    final written = _vlogWritten[e] ??= {};
-    for (final id in written.keys.toList()) {
-      if (!e.vlog.segments.containsKey(id)) {
-        stats.remove(encodeKey(CInt.of(NumType.u64, id)));
-        written.remove(id);
-      }
-    }
-    for (final v in e.vlog.segments.values) {
-      final rec = encodeVlogStats(v, startPage: v.startPage);
-      final was = written[v.id];
-      if (was != null && _sameBytes(was, rec)) continue;
-      stats.put(encodeKey(CInt.of(NumType.u64, v.id)), rec);
-      written[v.id] = rec;
-    }
+    e.writeVlogStats();
+    final stats = e.outerTrees['tree 7']!;
 
     // 3b. Tree 1, the free tree (§6). Written last of the trees, because
     //     writing the others is itself what frees pages. Without it a reader
@@ -352,7 +335,9 @@ abstract final class DatabaseFile {
       filterBitsLast: e.filterBitsLast,
       readaheadWindow: e.readaheadWindow,
       memtableShards: e.memtableShards,
-      liveKeyBytes: e.liveKeyBytes,
+      liveKeyBytes: e.flushedKeyBytes,
+      liveValueBytes: e.vlog.segments.values
+          .fold(0, (t, s) => t + s.liveRaw - s.unflushed.$2),
       writerId: writerId ?? e.writerId,
       // Set once at creation and carried, as Rust and Java do.
       createdUtcMs: e.superblock?.createdUtcMs ??
@@ -1035,7 +1020,7 @@ abstract final class DatabaseFile {
       // Value-log bytes past S's watermark of a segment unsealed in S.
       final from = <int, int>{}; // segment id -> first new offset
       for (final seg in ue.vlog.segments.values) {
-        final raw = se == null ? null : _vlogWritten[se]?[seg.id];
+        final raw = se == null ? null : se.vlogWritten[seg.id];
         var start = 0;
         if (raw != null) {
           final d = decodeValue(raw) as CDoc;
@@ -1224,7 +1209,7 @@ abstract final class DatabaseFile {
         rootNonces: sb.rootNonces,
       );
       e.vlog.valueCodec = sb.valueCodec;
-      e.liveKeyBytes = sb.liveKeyBytes;
+      e.liveKeyBytes = e.flushedKeyBytes = sb.liveKeyBytes;
       e
         ..databaseUuid = Uint8List.fromList(sb.databaseUuid)
         ..restoreCounters(
@@ -1232,6 +1217,7 @@ abstract final class DatabaseFile {
           nextSegmentId: sb.nextSegmentId,
           visibleSeq: sb.visibleSeq,
           commitId: sb.commitId,
+          encrypted: ring != null,
         );
       if (!e.writers.contains(sb.writerId)) e.writers.add(sb.writerId);
       // §6: `page_size` is fixed at creation, so a name whose page size does not
@@ -1320,56 +1306,11 @@ abstract final class DatabaseFile {
       }
 
       // Value-log segments, from tree 7.
-      final stats = CowTree(store,
+      e.outerTrees['tree 7'] = CowTree(store,
           treeId: TreeId.vlogStats,
           root: sb.vlogStatsRoot,
           rootNonce: sb.rootNonces[4]);
-      e.outerTrees['tree 7'] = stats;
-      for (final (k, v) in stats.scan()) {
-        final int id;
-        final VlogSegment seg;
-        // 14 §9.1 (F-117, as F-110): a stats entry of the wrong shape is
-        // corruption, not a `TypeError`.
-        try {
-          id = ((decodeKey(k) as CInt).magnitude).lo;
-          final d = decodeValue(v) as CDoc;
-          int u(String f) => ((d[f]! as CInt).magnitude).lo;
-          bool b(String f) => (d[f] as CBool?)?.value ?? false;
-          seg = VlogSegment.fromExtent(
-            store,
-            u('start_page'),
-            u('pages'),
-            bytes: u('bytes'),
-            records: u('records'),
-            sealed: b('sealed'),
-            sealedSeq: u('sealed_seq'),
-            liveBytes: u('live_bytes'),
-            liveRaw: u('live_raw'),
-            liveRecords: u('live_records'),
-          );
-          if (u('stream') != seg.stream) {
-            // 04 §11 invariant 8b: head page and tree 7 agree on identity.
-            throw CorruptionException('value-log segment $id: tree 7 stream '
-                '${u('stream')}, head page ${seg.stream}');
-          }
-        } on TypeError catch (e) {
-          throw CorruptionException(
-              'value-log stats entry has the wrong shape: $e');
-        }
-        // §4.3 of `spec/14-security.md` and §4 of `spec/10-transactions.md`: on
-        // open, every unsealed value-log segment is sealed at its durable
-        // watermark and a fresh segment is opened for new writes. Unencrypted
-        // that is housekeeping; encrypted, re-appending would reuse a nonce.
-        if (!seg.sealed) seg.seal(seq: sb.nextSeq);
-        if (seg.id != id) {
-          // §11 invariant 8b: a head page and a tree-7 entry that disagree on
-          // `segment_id` is corruption.
-          throw CorruptionException(
-              'value-log head page says segment ${seg.id}, tree 7 says $id');
-        }
-        e.vlog.adopt(seg);
-        (_vlogWritten[e] ??= {})[id] = v;
-      }
+      e.loadVlogStats();
       // F-045: ids are "globally unique, never reused" (04 §2.1). A collected
       // segment has no tree-7 entry, so the highest adopted id can be below the
       // superblock's counter, and reusing one gives a dead pointer a new record.
@@ -1543,22 +1484,6 @@ abstract final class DatabaseFile {
     fileWrite(f, sb.pageSize, image);
     fileSync(f);
   }
-}
-
-/// 04 §6.7's record (CFF 2.0): exactly the fields the chapter lists.
-Uint8List encodeVlogStats(VlogSegment v, {required int startPage}) {
-  return encodeValue(CDoc({
-    'bytes': CInt.of(NumType.u64, v.bytes),
-    'records': CInt.of(NumType.u64, v.records),
-    'sealed': CBool(v.sealed),
-    'sealed_seq': CInt.of(NumType.u64, v.sealed ? v.sealedSeq : 0),
-    'stream': CInt.of(NumType.u8, v.stream),
-    'start_page': CInt.of(NumType.u64, startPage),
-    'pages': CInt.of(NumType.u32, v.pageCount),
-    'live_bytes': CInt.of(NumType.u64, v.liveBytes),
-    'live_raw': CInt.of(NumType.u64, v.liveRaw),
-    'live_records': CInt.of(NumType.u64, v.liveRecords),
-  }));
 }
 
 bool _samePath(String a, String b) {

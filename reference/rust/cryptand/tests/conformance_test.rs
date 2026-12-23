@@ -326,7 +326,6 @@ fn an_unknown_tag_inside_an_array_round_trips_byte_for_byte() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "1.x vectors until N5"]
 fn the_recorded_superblock_parses_and_matches_its_expectations() {
     let v = load("container/layout");
     let sbv = &v["superblock"];
@@ -340,7 +339,6 @@ fn the_recorded_superblock_parses_and_matches_its_expectations() {
 }
 
 #[test]
-#[ignore = "1.x vectors until N5"]
 fn the_recorded_field_offsets_are_the_ones_this_code_uses() {
     let v = load("container/layout");
     let offs = &v["superblock"]["field_offsets"];
@@ -792,7 +790,6 @@ fn an_integer_type_code_over_a_fractional_region_is_refused() {
 /// superblock said the file was encrypted — which is the one field the MAC
 /// exists to protect.
 #[test]
-#[ignore = "1.x vectors until N5"]
 fn the_shared_conformance_corpus_passes() {
     // `support::ROOT` is `<manifest>/../../conformance/vectors`; the corpus is
     // its sibling.

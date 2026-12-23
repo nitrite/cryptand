@@ -1546,6 +1546,9 @@ impl Segment {
     /// `range` of the extent, which a lookup already read: a cell never
     /// crosses a page, and a loaded page is never dropped.
     pub fn bytes(&self, range: std::ops::Range<usize>) -> &[u8] {
+        if range.is_empty() {
+            return &[]; // at a page's end it names the next page, maybe unread
+        }
         let at = range.start / self.page_size * self.page_size;
         let page = self.pages[range.start / self.page_size].get().expect("a cell of a page a lookup read");
         &page[range.start - at..range.end - at]

@@ -550,3 +550,192 @@ fn f280_a_restore_drops_the_memtable_and_the_running_jobs() {
     check(&mut e);
     assert!(e.verify().unwrap().of(Class::Corruption).is_empty());
 }
+
+#[test]
+fn f281_restored_pages_are_not_reused_and_abandoned_ones_are_reclaimed() {
+    // Pages freed after the checkpoint are live again after a restore, so they
+    // must leave the free list; pages written after it are nobody's.
+    f281(None);
+    f281(Some([7; 32])); // the checkpoint's root nonces are bound too
+}
+
+fn f281(key: Option<[u8; 32]>) {
+    let (t, mut e) = match &key {
+        None => engine("f281", Profile::Mobile),
+        Some(k) => {
+            let t = TempDb::new("f281enc");
+            let e = Engine::create_encrypted(&t.path, Profile::Mobile, k, 0, 0, 0, 0).unwrap();
+            (t, e)
+        }
+    };
+    let val = |i: i64, r: u8| vec![r ^ i as u8; if i % 3 == 0 { 900 } else { 40 }];
+    for i in 0..2000i64 {
+        e.put(T, &Value::NitriteId(i), &val(i, 1)).unwrap();
+    }
+    e.commit(Durability::Sync).unwrap();
+    e.create_checkpoint("v1", None).unwrap();
+    e.commit(Durability::Sync).unwrap();
+    let churn = |e: &mut Engine, base: i64| {
+        for r in 2..5u8 {
+            for i in 0..2000i64 {
+                e.put(T, &Value::NitriteId(base + i), &val(i, r)).unwrap();
+                if i % 200 == 0 {
+                    e.commit(Durability::Sync).unwrap();
+                }
+            }
+        }
+        e.compact().unwrap();
+        e.commit(Durability::Sync).unwrap();
+    };
+    let check = |e: &mut Engine, when: &str| {
+        for i in 0..2000i64 {
+            assert_eq!(e.get(T, &Value::NitriteId(i)).unwrap(), Some(val(i, 1)), "row {i} {when}");
+        }
+        let r = e.verify().unwrap();
+        assert!(r.of(Class::Corruption).is_empty(), "{when}: {:?}", r.of(Class::Corruption).first());
+        let leaks = r.of(Class::Leak).len();
+        assert_eq!(leaks, 0, "{when}: leaked pages");
+    };
+    churn(&mut e, 0);
+    e.create_checkpoint("v2", None).unwrap(); // the later state must survive the restore
+    e.restore_checkpoint("v1").unwrap();
+    check(&mut e, "after the restore");
+    e.drop_checkpoint("v1").unwrap();
+    e.commit(Durability::Sync).unwrap();
+    churn(&mut e, 10_000);
+    check(&mut e, "after the space was reused");
+    e.restore_checkpoint("v2").unwrap();
+    for i in 0..2000i64 {
+        assert_eq!(e.get(T, &Value::NitriteId(i)).unwrap(), Some(val(i, 4)), "row {i} of the later checkpoint");
+    }
+    assert!(e.verify().unwrap().findings.iter().all(|f| f.class == Class::Warning));
+    e.close(true).unwrap();
+    drop(e);
+    let mut e = Engine::open(&t.path, key.as_ref().map(|k| &k[..])).unwrap();
+    assert_eq!(e.get(T, &Value::NitriteId(7)).unwrap(), Some(val(7, 4)));
+    assert!(e.verify().unwrap().findings.iter().all(|f| f.class == Class::Warning));
+}
+
+#[test]
+fn f287_a_checkpoint_holds_rows_not_yet_committed() {
+    for flushed in [false, true] {
+        let (_t, mut e) = engine("f287", Profile::Mobile);
+        e.put(T, &Value::NitriteId(1), &[1; 900]).unwrap();
+        if flushed {
+            e.flush().unwrap(); // tree 7's entry waits for the commit
+        }
+        e.create_checkpoint("c", None).unwrap();
+        e.put(T, &Value::NitriteId(1), &[2; 900]).unwrap();
+        e.commit(Durability::Sync).unwrap();
+        e.restore_checkpoint("c").unwrap();
+        assert_eq!(e.get(T, &Value::NitriteId(1)).unwrap().as_deref(), Some(&[1; 900][..]), "flushed {flushed}");
+        assert!(e.verify().unwrap().findings.iter().all(|f| f.class == Class::Warning));
+    }
+}
+
+#[test]
+fn f283_a_damaged_segment_does_not_stop_commits_outside_it() {
+    // 13 §4: every key outside the damaged range keeps being served.
+    let (t, mut e) = engine("f283", Profile::Mobile);
+    for i in 0..2000i64 {
+        e.put(T, &Value::NitriteId(i), &[1; 40]).unwrap();
+    }
+    e.flush().unwrap();
+    e.commit(Durability::Sync).unwrap();
+    let r = e.refs_at(0).unwrap().remove(0);
+    let ps = e.sb.page_size() as u64;
+    e.close(true).unwrap();
+    drop(e);
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+    f.write_all_at(&[0xff; 64], (r.start_page + 2) * ps + 1000).unwrap();
+    drop(f);
+    let mut e = Engine::open(&t.path, None).unwrap();
+    let mut failed = Vec::new();
+    for c in 0..40i64 {
+        for i in 0..200i64 {
+            e.put(T, &Value::NitriteId(10_000 + c * 200 + i), &[2; 40]).unwrap();
+        }
+        if let Err(x) = e.flush().and_then(|()| e.commit(Durability::Sync).map(drop)) {
+            failed.push(format!("{c}: {x}"));
+        }
+    }
+    assert!(failed.is_empty(), "{} commits failed: {:?}", failed.len(), failed.first());
+    for i in 0..8000i64 {
+        assert!(e.get(T, &Value::NitriteId(10_000 + i)).unwrap().is_some(), "row {i}");
+    }
+    let bad = (0..2000i64).filter(|&i| e.get(T, &Value::NitriteId(i)).is_err()).count();
+    assert!(bad > 0, "damage was never reported");
+    assert!((0..2000i64).all(|i| !matches!(e.get(T, &Value::NitriteId(i)), Ok(None))), "a damaged row read as absent");
+}
+
+#[test]
+fn f289_an_empty_value_at_a_page_end_reads() {
+    // Its range starts at the next page, which the lookup never loaded.
+    let (t, mut e) = engine("f289", Profile::Desktop);
+    for i in 0..3000i64 {
+        e.put(T, &Value::NitriteId(i), b"").unwrap();
+    }
+    e.close(true).unwrap();
+    drop(e);
+    let mut e = Engine::open(&t.path, None).unwrap();
+    let r = e.all_refs().unwrap().remove(0);
+    let ps = e.sb.page_size() as usize;
+    let seg = e.segment(&r).unwrap();
+    for p in 1..=seg.page_count() as usize {
+        assert_eq!(seg.bytes(p * ps..p * ps), b"");
+    }
+}
+
+#[test]
+fn f285_a_dead_pointer_to_a_collected_segment_does_not_refuse_an_unsynced_superblock() {
+    // 01 §2.2 rule 4 asks only pointers into new bytes to resolve. A record a
+    // snapshot keeps may name a value-log segment that is gone; a compaction
+    // since S writes it into a new segment.
+    let (t, mut e) = engine("f285", Profile::Mobile);
+    let fill = |e: &mut Engine, b: u8| {
+        for i in 0..300i64 {
+            e.put(T, &Value::NitriteId(i), &[b; 900]).unwrap();
+        }
+        e.flush().unwrap();
+        e.commit(Durability::Sync).unwrap();
+    };
+    fill(&mut e, 1);
+    let snap = e.snapshot().unwrap();
+    fill(&mut e, 2);
+    e.compact().unwrap();
+    e.commit(Durability::Sync).unwrap();
+    for r in 0..3u8 {
+        for i in 0..300i64 {
+            e.put(T, &Value::NitriteId(1000 + i), &[r; 40]).unwrap();
+        }
+        e.flush().unwrap();
+        e.commit(Durability::Os).unwrap();
+    }
+    e.compact().unwrap();
+    let mut dangling = 0;
+    for r in e.all_refs().unwrap() {
+        let seg = e.segment(&r).unwrap();
+        for rec in seg.iter() {
+            let rec = rec.unwrap();
+            if rec.value_kind == cryptand::segment::value_kind::VLOG {
+                let p = cryptand::vlog::VlogPointer::parse(&rec.value).unwrap();
+                dangling += e.vlog_stats.get(&p.segment_id).is_none_or(|v| v.retired()) as u32;
+            }
+        }
+    }
+    e.put(T, &Value::NitriteId(5000), b"last").unwrap();
+    e.flush().unwrap();
+    e.commit(Durability::Os).unwrap();
+    println!("dangling {dangling} durability {} commit {}", e.sb.durability_achieved, e.sb.commit_id);
+    // The process dies here: the file as it is, no close.
+    let copy = t.path.with_extension("killed");
+    std::fs::copy(&t.path, &copy).unwrap();
+    e.release(&snap);
+    let mut k = Engine::open(&copy, None).unwrap();
+    let got = k.get(T, &Value::NitriteId(5000)).unwrap();
+    drop(k);
+    let _ = std::fs::remove_file(&copy);
+    assert!(dangling > 0, "the case was not built");
+    assert_eq!(got.as_deref(), Some(&b"last"[..]), "an intact commit was dropped");
+}

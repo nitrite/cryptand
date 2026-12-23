@@ -527,10 +527,29 @@ public final class Verify {
     // §9 steps 4, 5 and 6
     // ==================================================================
 
+    /**
+     * As Rust's F-048: a version a checkpoint pins may name a segment collected
+     * since (the checkpoint's own tree 7 still does, 04 §6.8). It is corruption
+     * only if a read of the key fails.
+     */
+    private boolean readsNow(BtreePage.Leaf cell) {
+        try {
+            engine.get(Ikey.treeIdOf(cell.key()), Ikey.ckeOf(cell.key()));
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     private void verifyValuePointer(SegmentMeta m, BtreePage.Leaf cell) {
         switch (cell.kind()) {
             case BtreePage.Kind.VLOG: {
                 VlogPointer p = VlogPointer.decode(cell.value());
+                // F-285, 01 §2.2 rule 4: only pointers into new bytes. A dead
+                // record may name a segment collected since; U does not name it.
+                if (sCommit >= 0 && !engine.vlog().exists(p.segmentId())) {
+                    break;
+                }
                 try {
                     VlogSegment.Record rec = engine.vlog().read(p);
                     byte[] cke = Ikey.ckeOf(cell.key());
@@ -546,7 +565,7 @@ public final class Verify {
                                 + m.segmentId + " resolves to a record with a different key"));
                     }
                 } catch (RuntimeException e) {
-                    if (!isDead(cell)) {
+                    if (!isDead(cell) && (engine.vlog().exists(p.segmentId()) || !readsNow(cell))) {
                         report(e, "VLOG pointer in segment " + m.segmentId);
                     }
                 }
@@ -581,6 +600,10 @@ public final class Verify {
                 claim(open.startPage, open.pages, "open value-log segment " + open.segmentId);
             }
         }
+        java.util.Map<Long, VlogStats> current = new java.util.HashMap<>();
+        for (VlogStats s : engine.vlog().currentStats()) {
+            current.put(s.segmentId, s); // tree 7 lags unflushed overwrites on purpose (Vlog.countDead)
+        }
         for (VlogStats s : engine.vlog().allStats()) {
             claim(s.startPage, s.pages, "value-log segment " + s.segmentId);
             VlogSegment head;
@@ -607,9 +630,11 @@ public final class Verify {
                         + ", created " + head.createdSeq + ") tree7(" + s.segmentId + ", stream "
                         + s.stream + ", created " + s.createdSeq + ")"));
             }
-            long trueLive = 0;
+            long trueLive = 0, trueRaw = 0, trueRecords = 0;
+            boolean walked = true;
             long offset = head.dataOffset;
-            long end = head.dataOffset + s.bytes;
+            VlogStats now = current.get(s.segmentId);
+            long end = head.dataOffset + now.bytes;
             while (offset < end) {
                 VlogSegment.Record rec;
                 int total;
@@ -621,6 +646,7 @@ public final class Verify {
                     if (len < 0 || len > end - offset - r.consumed()) { // F-138: before the cast
                         findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId
                                 + " has a record running past its durable watermark"));
+                        walked = false;
                         break;
                     }
                     total = (int) (len + r.consumed());
@@ -629,25 +655,25 @@ public final class Verify {
                     rec = engine.vlog().decodeAt(head, buf, offset);
                 } catch (RuntimeException e) {
                     report(e, "value-log segment " + s.segmentId + " at " + offset);
+                    walked = false;
                     break;
                 }
-                BtreePage.Leaf live = engine.newestVersion(rec.treeId(), rec.key(), engine.visibleSeq());
+                BtreePage.Leaf live = engine.newestVersion(rec.treeId(), rec.key(), Long.MAX_VALUE);
                 if (live != null && live.kind() == BtreePage.Kind.VLOG) {
                     VlogPointer lp = VlogPointer.decode(live.value());
                     if (lp.segmentId() == s.segmentId && lp.offset() == offset) {
                         trueLive += total;
+                        trueRaw += rec.key().length + rec.value().length;
+                        trueRecords++;
                     }
                 }
                 offset += total;
             }
-            // Invariant 10: live_bytes is conservative. Overstating is always
-            // safe - GC merely skips the segment - and understating would have
-            // GC skip live data, which is the one failure this format cannot
-            // detect after the fact.
-            if (s.liveBytes < trueLive) {
-                findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId
-                        + " declares " + s.liveBytes + " live bytes but holds " + trueLive
-                        + "; liveness statistics MUST NOT understate"));
+            // Invariant 10 (04 §6.7, CFF 2.0): exact. A walk cut short proves nothing.
+            if (walked && (now.liveBytes != trueLive || now.liveRaw != trueRaw || now.liveRecords != trueRecords)) {
+                findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId + ": tree 7 counts live "
+                        + now.liveBytes + "/" + now.liveRaw + "/" + now.liveRecords + " (bytes/raw/records), the index holds "
+                        + trueLive + "/" + trueRaw + "/" + trueRecords));
             }
         }
     }

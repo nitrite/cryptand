@@ -122,11 +122,13 @@ extension EngineVerify on Engine {
   /// cannot see (F-079): `Database.indexClaims`.
   VerifyReport verifyStructure(
       {bool deep = true,
-      List<(int start, int pages, String what)> claims = const []}) {
+      List<(int start, int pages, String what)> claims = const [],
+      List<(int start, int end)>? leaks}) {
     flushOuter(); // F-211
     final f = <Finding>[];
     var segs = 0;
     var entries = 0;
+    final live = <int, (int, int, int)>{};
 
     final byLevel = <int, List<SegmentRef>>{};
     for (var l = 0; l <= lastLevel; l++) {
@@ -156,12 +158,13 @@ extension EngineVerify on Engine {
         }
 
         _checkHeaderAgainstManifest(f, ref, seg, entry.key);
-        if (deep) entries += _checkContents(f, ref, seg);
+        if (deep) entries += _checkContents(f, ref, seg, live);
       }
     }
 
+    if (deep) _checkLive(f, live);
     _checkDisjointness(f, byLevel);
-    _checkPageAccounting(f, claims);
+    _checkPageAccounting(f, claims, leaks);
     // 04 §11 invariant 11 (16841d6): the file cannot say whether no eligible
     // victim existed or the last commit alone carried it over: a warning.
     final (used, bound, _, _) = spaceState;
@@ -187,7 +190,8 @@ extension EngineVerify on Engine {
   /// A double-allocation is the finding that matters here and it is corruption:
   /// two live structures naming one page means one of them is about to be
   /// overwritten by a write to the other.
-  void _checkPageAccounting(List<Finding> f, List<(int, int, String)> claims) {
+  void _checkPageAccounting(List<Finding> f, List<(int, int, String)> claims,
+      List<(int, int)>? leaks) {
     // F-165: extents, not pages. A map entry per page cost ~500 MB at 10^8
     // documents (8.6M pages); this list grows with the structures instead:
     // one run per segment, value-log segment, free extent and tree page run.
@@ -296,6 +300,7 @@ extension EngineVerify on Engine {
     const maxListed = 64;
     var listed = 0;
     void leak(int from, int to) {
+      leaks?.add((from, to));
       for (var p = from; p < to && listed < maxListed; p++, listed++) {
         f.add(Finding('01§9.7', 'page $p is neither reachable nor free',
             kind: FindingClass.leak));
@@ -304,12 +309,23 @@ extension EngineVerify on Engine {
 
     var covered = 2; // every page below this is accounted for
     var ownedEnd = 0, ownedBy = -1; // furthest-reaching owned run so far
+    var freeEnd = 0; // and free run
     var leakTotal = 0;
     for (final (start, end, owner) in runs) {
       if (start > covered) {
         leakTotal += start - covered;
         leak(covered, start);
       }
+      // A page both free and in use is handed out again by the next allocation.
+      final other = owner >= 0 ? freeEnd : ownedEnd;
+      if (start < other) {
+        f.add(Finding(
+            '01§9.7',
+            'pages $start..${(end < other ? end : other) - 1} are both free '
+                'and in use by ${names[owner >= 0 ? owner : ownedBy]}',
+            kind: FindingClass.corruption));
+      }
+      if (owner < 0 && end > freeEnd) freeEnd = end;
       if (owner >= 0) {
         if (start < ownedEnd) {
           final to = end < ownedEnd ? end : ownedEnd;
@@ -384,8 +400,36 @@ extension EngineVerify on Engine {
     }
   }
 
+  /// Resolves [p], and adds its record to its segment's live sums (bytes, raw,
+  /// records) if the entry at internal key [k] is its key's current one.
+  void _tallyLive(Map<int, (int, int, int)> live, Uint8List k, VlogPointer p) {
+    final value = vlog.readValue(p);
+    final user = Uint8List.sublistView(k, 0, k.length - 9);
+    if (currentSeq(user) != parseInternalKey(k).seq) return;
+    final (b, r, n) = live[p.segmentId] ?? (0, 0, 0);
+    live[p.segmentId] = (b + p.len, r + user.length - 4 + value.length, n + 1);
+  }
+
+  /// §11.10 (04 §6.7): tree 7's live counters are exact. Damage already found
+  /// hides entries, so then nothing is compared.
+  void _checkLive(List<Finding> f, Map<int, (int, int, int)> live) {
+    if (f.isNotEmpty) return;
+    for (final (k, p) in memtablePointers) {
+      _tallyLive(live, k, p);
+    }
+    for (final s in vlog.segments.values) {
+      final want = live[s.id] ?? (0, 0, 0);
+      final have = (s.liveBytes, s.liveRaw, s.liveRecords);
+      if (have != want) {
+        f.add(Finding('11.10', 'value-log segment ${s.id}: tree 7 counts live '
+            '$have (bytes, raw, records), the index holds $want'));
+      }
+    }
+  }
+
   /// Invariants 1, 3, 4, 5 and 7 over a segment's entries.
-  int _checkContents(List<Finding> f, SegmentRef ref, Segment seg) {
+  int _checkContents(List<Finding> f, SegmentRef ref, Segment seg,
+      Map<int, (int, int, int)> live) {
     final h = seg.header;
     Uint8List? prev;
     var n = 0;
@@ -435,7 +479,7 @@ extension EngineVerify on Engine {
       // because the key side is intact.
       if (rec.valueKind == ValueKind.vlog) {
         try {
-          vlog.readValue(VlogPointer.decode(rec.value));
+          _tallyLive(live, k, VlogPointer.decode(rec.value));
         } on Exception catch (e) {
           // F-238 (Rust's F-048): collection frees a segment once no reader
           // resolves into it (04 §6.8), so a superseded, deleted or expired

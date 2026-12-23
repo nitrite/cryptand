@@ -163,10 +163,12 @@ final class _CJob implements _Job {
           // 04 §6.7: an expired current entry is subtracted when dropped. A
           // version a newer write or a range delete already retired moved
           // the counters then (F-255: counted twice, a live segment freed).
-          e.liveKeyBytes -= _Maintain._keyShare(
+          final share = _Maintain._keyShare(
               rec.op, rec.valueKind, rec.value.length, ik.length - 13);
+          e.liveKeyBytes -= share;
+          e.flushedKeyBytes -= share;
           if (rec.valueKind == ValueKind.vlog) {
-            e.vlog.markDead(VlogPointer.decode(rec.value));
+            e.vlog.markDead(VlogPointer.decode(rec.value), flushed: true);
           }
         }
       } else if (levelled && !isRd && _coveredByRd(user, rec.seq)) {
@@ -579,8 +581,15 @@ extension _Maintain on Engine {
         _flush2();
         continue;
       }
+      if (maintenanceStopped != null || quarantined.isNotEmpty) break;
       if (_running.isEmpty) {
-        final set = _pickCompactionSet();
+        final List<_Job> set;
+        try {
+          set = _pickCompactionSet();
+        } on CorruptionException catch (x) {
+          _stopMaintenance(x);
+          break;
+        }
         if (set.isNotEmpty) {
           _running.addAll(set);
         } else if (_collectDue) {
@@ -597,13 +606,18 @@ extension _Maintain on Engine {
           break;
         }
       }
-      for (final j in _running) {
-        final n = j.step(_stepBytes);
-        if (j is _CJob && n > maxCompactionSpendBytes) {
-          maxCompactionSpendBytes = n;
+      try {
+        for (final j in _running) {
+          final n = j.step(_stepBytes);
+          if (j is _CJob && n > maxCompactionSpendBytes) {
+            maxCompactionSpendBytes = n;
+          }
+          _credit -= n;
+          spent += n;
         }
-        _credit -= n;
-        spent += n;
+      } on CorruptionException catch (x) {
+        _stopMaintenance(x);
+        break;
       }
       while (_running.isNotEmpty && _running.first.done) {
         final j = _running.removeAt(0);
@@ -616,6 +630,11 @@ extension _Maintain on Engine {
       }
     }
     return spent;
+  }
+
+  void _stopMaintenance(CorruptionException x) {
+    _abandonRunning();
+    maintenanceStopped = x.message;
   }
 
   void _abandonRunning() {
@@ -663,6 +682,15 @@ extension _Maintain on Engine {
   /// first, each committed so the freed space can be allocated (10 §5 MUST
   /// 3), until it is under the bound or no eligible victim is left.
   void _waitForSpace() {
+    if (maintenanceStopped != null) return;
+    try {
+      _waitForSpace2();
+    } on CorruptionException catch (x) {
+      _stopMaintenance(x); // F-283
+    }
+  }
+
+  void _waitForSpace2() {
     final busy = {
       for (final j in _running)
         if (j is _GJob) j.victim.id
@@ -764,6 +792,7 @@ extension _Maintain on Engine {
     }
     _publish(b, level: 0, group: 0);
     _memtable.clear();
+    settleCounts();
     _memtableRangeDeletes = 0;
     _memBytes = 0;
   }

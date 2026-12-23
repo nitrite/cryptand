@@ -145,7 +145,7 @@ void main() {
     // would pass against a reader that validates nothing.
     expect(refused, greaterThan(0),
         reason: 'no mutation was refused — the sweep reaches no decoder');
-  }, timeout: const Timeout(Duration(minutes: 10)), skip: 'CFF 1.x corpus file: regenerated for 2.0 in PLAN N5');
+  }, timeout: const Timeout(Duration(minutes: 10)));
 
   // PLAN M3.5: every minimized fuzz file (page CRCs already repaired) is a
   // typed refusal or a clean read in Dart too. F-107: a segment ref asked for
@@ -160,8 +160,10 @@ void main() {
       f.copySync(scratch);
       try {
         await exercise(scratch);
-      } on CryptandException {
-        // A named, typed refusal.
+      } on CryptandException catch (x) {
+        // A named, typed refusal; F-284: one at the version check would replay
+        // nothing.
+        expect(x, isNot(isA<UnsupportedFeatureException>()), reason: f.path);
       }
     }
     // F-148: a read-only handle never changes the file (Dart threw EBADF).
@@ -212,5 +214,15 @@ void main() {
     db.engine.store.loadFree([FreeExtent(0, 2, 0xFFFFFFFF)]);
     final r = db.engine.verifyStructure();
     expect(r.of(FindingClass.corruption), isNotEmpty);
-  }, skip: 'CFF 1.x corpus file: regenerated for 2.0 in PLAN N5');
+  });
+
+  test('F-298: a field offset near 2^64 is corruption', () {
+    // One inline field "a": its offset is 2^64 - 2, which wraps back into the
+    // names. Rust and Java refuse the same bytes.
+    final doc = Uint8List.fromList(
+        [0x22, 16, 1, 1, 1, 0xFE, for (var i = 0; i < 8; i++) 0xFF, 1, 1, 0x61, 0]);
+    final corrupt = throwsA(isA<CorruptionException>());
+    expect(() => (decodeValue(doc) as DocView).valueAt(0), corrupt);
+    expect(() => (decodeValue(doc) as DocView).get('a'), corrupt);
+  });
 }

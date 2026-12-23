@@ -68,6 +68,25 @@ class SpaceBoundTest {
         e.close();
     }
 
+    /** F-258: victims half live take several steps, so a waiting writer finds one already being collected. */
+    @Test
+    void aWriterWaitsForTheVictimARunningCollectionHolds(@TempDir Path dir) {
+        Engine e = starved(dir.resolve("h.cff"));
+        Random r = new Random(4);
+        long worst = 0;
+        for (int i = 0; i < 90; i++) {
+            Engine.Batch b = e.batch();
+            for (int j = 0; j < BATCH; j++) {
+                b.put(1, key(r.nextInt(8 * KEYS)), value(r));
+            }
+            b.commit();
+            worst = Math.max(worst, e.spaceUsed() - e.spaceBound());
+        }
+        assertTrue(e.spaceWaitsOnRunningJob > 0, "no writer waited on a victim a running job held");
+        assertTrue(worst <= (long) BATCH * VALUE + e.superblock().vlogSegmentBytes, "used exceeded space_bound by " + worst);
+        e.close();
+    }
+
     @Test
     void pinnedFreeSpaceIsNotUsedSoAReaderNeverCausesAWait(@TempDir Path dir) {
         assertTimeoutPreemptively(Duration.ofSeconds(120), () -> {

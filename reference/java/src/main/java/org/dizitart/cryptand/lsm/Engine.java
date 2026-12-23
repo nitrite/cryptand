@@ -25,6 +25,7 @@ import org.dizitart.cryptand.key.Cke;
 import org.dizitart.cryptand.key.Ikey;
 import org.dizitart.cryptand.ops.ChangeFeed;
 import org.dizitart.cryptand.ops.Checkpoint;
+import org.dizitart.cryptand.ops.Verify;
 import org.dizitart.cryptand.ops.Metrics;
 import org.dizitart.cryptand.util.ByteReader;
 import org.dizitart.cryptand.util.ByteWriter;
@@ -322,6 +323,13 @@ public final class Engine implements AutoCloseable {
     private final AtomicLong pinnedBySnapshots = new AtomicLong();
     private final java.util.concurrent.atomic.LongAdder liveBytes =
             new java.util.concurrent.atomic.LongAdder();
+    // F-283, 13 §4: why background compaction and collection stopped, if a
+    // damaged input did it; commits and flushes go on. Merging around the
+    // damage is not safe: a tombstone could sink past an older row the damaged
+    // segment holds. ponytail: all maintenance stops, not one key range, until
+    // the segment is dropped or repaired and the file reopened.
+    private volatile String maintenanceStopped;
+
     private final List<String> unavailableRanges = new CopyOnWriteArrayList<>();
     private volatile long oldestSnapshotOpenedAtMs;
     private final AtomicLong flushes = new AtomicLong();
@@ -860,6 +868,7 @@ public final class Engine implements AutoCloseable {
             extents.add(new Pager.FreeExtent(commit, start, (int) SegmentMeta.longOf(d.field("pages"))));
         }
         pager.loadFreeList(extents);
+        refreshCheckpointPins();
         republishLevels();
     }
 
@@ -3104,13 +3113,16 @@ public final class Engine implements AutoCloseable {
      * allocatable (10 §5 MUST 3). A round that frees nothing (a snapshot pins
      * the freed extents) ends the wait: the bound yields rather than hang.
      */
+    /** Tests: writers that waited while a running collection held a victim (F-258). */
+    volatile long spaceWaitsOnRunningJob;
+
     private void waitForSpace() {
-        if (pagerUsed() <= spaceState[2]) {
+        if (maintenanceStopped != null || pagerUsed() <= spaceState[2]) {
             return; // fast path: the pager's own lock only; the bound moves only at commits
         }
         boolean waited = false;
         long last = Long.MAX_VALUE;
-        while (true) {
+        while (maintenanceStopped == null) {
             structure.lock();
             try {
                 publishSpaceState();
@@ -3125,10 +3137,47 @@ public final class Engine implements AutoCloseable {
                 waited = true;
                 spaceWaits.incrementAndGet();
             }
-            last = sp[0];
             // A finished victim waiting on the flush that covers its killers frees at a forced step D.
             commitNow(!deferredFree.isEmpty());
+            last = collectForWriter() ? Long.MAX_VALUE : sp[0];
         }
+    }
+
+    /**
+     * One round of a waiting writer's collection, to the end: the running jobs
+     * if there are any (one may hold the only victim; returns true), else one
+     * victim. One loop step per commit freed nothing and the writer gave up
+     * (F-290).
+     */
+    private boolean collectForWriter() {
+        structure.lock();
+        boolean was = inMaint;
+        inMaint = true;
+        boolean drained = !running.isEmpty();
+        try {
+            if (running.stream().anyMatch(j -> j instanceof CollectionJob)) {
+                spaceWaitsOnRunningJob++;
+            }
+            while (!running.isEmpty()) {
+                stepToEnd(running.peekFirst());
+                finish(running.pollFirst());
+            }
+            VlogStats v = drained || spaceRow()[0] <= spaceRow()[2] ? null : pickVictim(false);
+            if (v != null && v.liveBytes == 0) {
+                finishCollection(v);
+            } else if (v != null) {
+                runToEnd(new CollectionJob(v));
+            }
+        } catch (CorruptionException x) {
+            stopMaintenance(x);
+        } catch (RuntimeException | Error x) {
+            abandonRunning();
+            throw x;
+        } finally {
+            inMaint = was;
+            structure.unlock();
+        }
+        return drained;
     }
 
     private long pagerUsed() {
@@ -3361,6 +3410,11 @@ public final class Engine implements AutoCloseable {
      * normal state, and it has to be askable: without it a partially available
      * database looks identical to a healthy one until a read lands in the hole.
      */
+    /** 13 §4: the corruption that stopped background maintenance, or null. */
+    public String maintenanceStopped() {
+        return maintenanceStopped;
+    }
+
     public List<String> unavailableRanges() {
         return List.copyOf(unavailableRanges);
     }
@@ -3510,6 +3564,7 @@ public final class Engine implements AutoCloseable {
     public Checkpoint checkpoint(String name, Long expiresUtcMs, boolean overrideSpaceLimit) {
         structure.lock();
         try {
+            commitNow(true); // 10 §2: a checkpoint forces step D, or its roots lack rows its seq covers
             long pinned = pinnedBySnapshots();
             long live = Math.max(1, liveBytes());
             if (!overrideSpaceLimit && pinned * 100 > live * (long) options.checkpointSpaceLimitPct) {
@@ -3521,12 +3576,52 @@ public final class Engine implements AutoCloseable {
                     options.clock.getAsLong(), sb.catalogRoot, sb.freelistRoot, sb.attributesRoot,
                     sb.manifestRoot, sb.vlogStatsRoot, sb.changefeedRoot, expiresUtcMs, sb.rootNonces);
             checkpointTree.put(Checkpoint.key(name), Cve.encode(c.toValue()));
-            liveSnapshots.add(new long[]{c.seq(), c.commitId(), options.clock.getAsLong()});
+            refreshCheckpointPins();
             publishSuperblock(visibleSeq);
             return c;
         } finally {
             structure.unlock();
         }
+    }
+
+    /** 13 §1: each checkpoint's entry in {@link #liveSnapshots}, in this session and after a reopen. */
+    private final List<long[]> checkpointPins = new ArrayList<>();
+
+    private void refreshCheckpointPins() {
+        List<long[]> old = new ArrayList<>(checkpointPins);
+        checkpointPins.clear();
+        for (Checkpoint c : Checkpoint.all(checkpointTree)) {
+            checkpointPins.add(new long[]{c.seq(), c.commitId(), c.createdUtcMs()});
+        }
+        liveSnapshots.addAll(checkpointPins);
+        old.forEach(liveSnapshots::remove); // identity, as F-262
+    }
+
+    /** Drops a checkpoint; what it pinned is reclaimed by later commits. */
+    public boolean dropCheckpoint(String name) {
+        structure.lock();
+        try {
+            if (checkpointTree.get(Checkpoint.key(name)) == null) {
+                return false;
+            }
+            checkpointTree.remove(Checkpoint.key(name));
+            refreshCheckpointPins();
+            publishSuperblock(visibleSeq);
+            return true;
+        } finally {
+            structure.unlock();
+        }
+    }
+
+    /** 13 §1: drops every checkpoint whose {@code expires} is at or before {@code nowMs}. */
+    public List<String> dropExpiredCheckpoints(long nowMs) {
+        List<String> dropped = new ArrayList<>();
+        for (Checkpoint c : checkpoints()) {
+            if (c.expiresUtcMs() != null && c.expiresUtcMs() <= nowMs && dropCheckpoint(c.name())) {
+                dropped.add(c.name());
+            }
+        }
+        return dropped;
     }
 
     public List<Checkpoint> checkpoints() {
@@ -3576,13 +3671,47 @@ public final class Engine implements AutoCloseable {
             residentEntries.set(0);
             memtableBytes.set(0);
             pendingRangeDeletes.clear();
+            // Counters stay, and tree 1 too: the free list is the file's, not the checkpoint's (F-281).
+            long freeRoot = sb.freelistRoot;
+            long freeNonce = sb.rootNonces[1];
+            List<Pager.FreeExtent> free = pager.freeList();
+            Vlog abandoned = vlog;
+            sb.nextVlogSegmentId = vlog.nextSegmentId();
+            deferredFree.clear();
+            // Index handles opened before the restore would publish abandoned roots; reopen them.
+            commitHooks.clear();
             c.asSnapshot(sb.checkpointRoot, sb.rootNonces[5]).applyTo(sb);
+            sb.freelistRoot = freeRoot;
+            sb.rootNonces[1] = freeNonce;
             reloadTrees();
+            vlog.inherit(abandoned, sb.commitId);
+            rebuildFreeList(free, c.commitId());
             visibleSeq = c.seq();
             completeAll(c.seq());
             publishSuperblock(c.seq(), true);
         } finally {
             structure.unlock();
+        }
+    }
+
+    /**
+     * F-281: the free list that fits the roots a restore just put back. A page
+     * freed since the checkpoint at {@code commit} may be live again; a page
+     * written since belongs to nobody.
+     */
+    // ponytail: finds them with a full verify, so a restore reads the whole
+    // file; walk page references alone if restores of large files are slow.
+    private void rebuildFreeList(List<Pager.FreeExtent> free, long commit) {
+        List<Pager.FreeExtent> kept = new ArrayList<>(free);
+        kept.removeIf(x -> x.commitId() >= commit);
+        pager.resetFreeList(kept);
+        Verify.Report r = Verify.runLocked(this);
+        // Damage hides pages from the walk: leave them leaked, never free them.
+        if (r.of(Verify.Kind.CORRUPTION).isEmpty() && r.of(Verify.Kind.TAMPERING).isEmpty()
+                && r.of(Verify.Kind.DOUBLE_ALLOCATION).isEmpty()) {
+            for (Verify.Finding f : r.of(Verify.Kind.LEAK)) {
+                pager.freeExtent(Long.parseLong(f.message().split(" ")[1]), 1);
+            }
         }
     }
 
@@ -5124,8 +5253,17 @@ public final class Engine implements AutoCloseable {
                     publish2(true);
                     continue;
                 }
+                if (maintenanceStopped != null) {
+                    break;
+                }
                 if (running.isEmpty()) {
-                    List<CompactionJob> set = pickCompactionSet();
+                    List<CompactionJob> set;
+                    try {
+                        set = pickCompactionSet();
+                    } catch (CorruptionException x) {
+                        stopMaintenance(x);
+                        break;
+                    }
                     if (!set.isEmpty()) {
                         running.addAll(set);
                     } else if (spaceTrigger()) {
@@ -5142,11 +5280,16 @@ public final class Engine implements AutoCloseable {
                         break;
                     }
                 }
-                for (Object j : running) {
-                    long n = j instanceof CompactionJob ? ((CompactionJob) j).step(step)
-                            : ((CollectionJob) j).step(step);
-                    credit -= n;
-                    spent += n;
+                try {
+                    for (Object j : running) {
+                        long n = j instanceof CompactionJob ? ((CompactionJob) j).step(step)
+                                : ((CollectionJob) j).step(step);
+                        credit -= n;
+                        spent += n;
+                    }
+                } catch (CorruptionException x) {
+                    stopMaintenance(x);
+                    break;
                 }
                 while (!running.isEmpty() && done(running.peekFirst())) {
                     finish(running.pollFirst());
@@ -5859,7 +6002,7 @@ public final class Engine implements AutoCloseable {
                 }
                 vlog.countDead(old, raw, 1, s2);
             } else {
-                vlog.countDead(np, raw, 1); // born dead
+                vlog.countDead(np, raw, 1, s2); // born dead
             }
             completeRange(s2, s2, true);
         } finally {
@@ -5877,6 +6020,11 @@ public final class Engine implements AutoCloseable {
     }
 
     private void runToEnd(Object j) {
+        stepToEnd(j);
+        finish(j);
+    }
+
+    private static void stepToEnd(Object j) {
         while (!done(j)) {
             if (j instanceof CompactionJob) {
                 ((CompactionJob) j).step(Long.MAX_VALUE);
@@ -5884,7 +6032,6 @@ public final class Engine implements AutoCloseable {
                 ((CollectionJob) j).step(Long.MAX_VALUE);
             }
         }
-        finish(j);
     }
 
     /** 10 §6.2 {@code collect()}: seal, then one job at a time until no sealed segment has dead bytes. */
@@ -5956,6 +6103,11 @@ public final class Engine implements AutoCloseable {
     }
 
     /** 10 §10: abandons the running jobs; their outputs are owned by nothing. */
+    private void stopMaintenance(CorruptionException x) {
+        abandonRunning();
+        maintenanceStopped = x.getMessage();
+    }
+
     public void abandonRunning() {
         for (Object j : running) {
             if (j instanceof CompactionJob) {

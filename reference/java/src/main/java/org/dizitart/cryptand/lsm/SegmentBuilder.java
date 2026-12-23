@@ -128,7 +128,7 @@ public final class SegmentBuilder {
         minSeq = Math.min(minSeq, seq);
         maxSeq = Math.max(maxSeq, seq);
         entryCount++;
-        if (op == BtreePage.Op.DELETE || op == BtreePage.Op.RANGE_DELETE) {
+        if (op == BtreePage.Op.DELETE) { // as Rust and Dart; range deletes have their own flag
             tombstones++;
         }
         if (op == BtreePage.Op.RANGE_DELETE) {

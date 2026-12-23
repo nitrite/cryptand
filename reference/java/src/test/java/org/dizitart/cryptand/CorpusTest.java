@@ -14,7 +14,6 @@ import java.util.TreeMap;
 import org.dizitart.cryptand.tool.Interop;
 
 import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -49,7 +48,6 @@ class CorpusTest {
 
     @Test
     @DisplayName("the shared conformance corpus passes")
-    @Disabled("1.x vectors until N5")
     void corpus() throws IOException {
         Path dir = corpusDir();
         if (!Files.exists(dir.resolve("manifest.json"))) {

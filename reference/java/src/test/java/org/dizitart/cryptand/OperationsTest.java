@@ -131,6 +131,200 @@ class OperationsTest {
         }
     }
 
+    private static byte[] f281Val(int i, int r) {
+        byte[] b = new byte[i % 3 == 0 ? 900 : 40];
+        java.util.Arrays.fill(b, (byte) (r ^ i));
+        return b;
+    }
+
+    private static void f281Churn(Engine e, int base) {
+        for (int r = 2; r < 5; r++) {
+            for (int i = 0; i < 2000; i += 200) {
+                Engine.Batch b = e.batch();
+                for (int j = i; j < i + 200; j++) {
+                    b.put(TREE, key(base + j), f281Val(j, r));
+                }
+                b.commit();
+                e.commitNow();
+            }
+        }
+        e.compact();
+        e.commitNow();
+    }
+
+    private static void f281Check(Engine e, String when) {
+        for (int i = 0; i < 2000; i++) {
+            assertArrayEquals(f281Val(i, 1), e.get(TREE, key(i)), "row " + i + " " + when);
+        }
+        Verify.Report r = Verify.run(e);
+        assertEquals(List.of(), r.of(Verify.Kind.CORRUPTION), when);
+        assertEquals(0, r.of(Verify.Kind.LEAK).size(), when + ": leaked pages");
+    }
+
+    @Test
+    @DisplayName("F-287: a checkpoint holds rows not yet flushed (10 §2 forces step D)")
+    void checkpointHoldsUnflushedRows(@TempDir Path dir) {
+        try (Engine e = Engine.create(dir.resolve("u.cryptand"), options())) {
+            e.batch().put(TREE, key(1), f281Val(0, 1)).commit();
+            e.checkpoint("c", null, true);
+            e.batch().put(TREE, key(1), f281Val(0, 2)).commit();
+            e.commitNow();
+            e.restore("c");
+            assertArrayEquals(f281Val(0, 1), e.get(TREE, key(1)));
+            assertTrue(Verify.run(e).findings().stream().allMatch(x -> x.kind() == Verify.Kind.WARNING));
+        }
+    }
+
+    @Test
+    @DisplayName("F-283, 13 §4: a damaged segment does not stop commits outside its range")
+    void damageDoesNotStopCommits(@TempDir Path dir) throws java.io.IOException {
+        Engine.Options o = options();
+        o.profile = Profile.MOBILE;
+        Path f = dir.resolve("f283.cryptand");
+        long at;
+        try (Engine e = Engine.create(f, o)) {
+            Engine.Batch b = e.batch();
+            for (int i = 0; i < 2000; i++) {
+                b.put(TREE, key(i), f281Val(1, 1));
+            }
+            b.commit();
+            e.commitNow();
+            at = (e.manifest().at(0).get(0).startPage + 2) * e.superblock().pageSize() + 1000;
+        }
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(f,
+                java.nio.file.StandardOpenOption.WRITE)) {
+            ch.write(java.nio.ByteBuffer.wrap(new byte[64]), at);
+        }
+        try (Engine e = Engine.open(f, o)) {
+            for (int c = 0; c < 40; c++) {
+                Engine.Batch b = e.batch();
+                for (int i = 0; i < 200; i++) {
+                    b.put(TREE, key(10_000 + c * 200 + i), f281Val(1, 2));
+                }
+                b.commit();
+                e.commitNow();
+            }
+            for (int i = 0; i < 8000; i++) {
+                assertNotNull(e.get(TREE, key(10_000 + i)), "row " + i);
+            }
+            int bad = 0;
+            for (int i = 0; i < 2000; i++) {
+                try {
+                    assertNotNull(e.get(TREE, key(i)), "a damaged row read as absent");
+                } catch (CorruptionException x) {
+                    bad++;
+                }
+            }
+            assertTrue(bad > 0, "damage was never reported");
+        }
+    }
+
+    @Test
+    @DisplayName("F-285: a pointer to a collected segment does not refuse an unsynced superblock")
+    void deadPointerDoesNotRefuseUnsynced(@TempDir Path dir) throws java.io.IOException {
+        Engine.Options o = options();
+        o.profile = Profile.MOBILE;
+        Path f = dir.resolve("f285.cryptand");
+        Path killed = dir.resolve("killed.cryptand");
+        try (Engine e = Engine.create(f, o)) {
+            for (int r = 1; r < 3; r++) {
+                for (int i = 0; i < 300; i++) {
+                    e.batch().put(TREE, key(i), f281Val(0, r)).commit();
+                }
+                e.commitNow();
+                if (r == 1) {
+                    e.checkpoint("pin", null, true); // keeps the first versions
+                }
+            }
+            e.compact();
+            e.collect();
+            for (int r = 0; r < 3; r++) {
+                for (int i = 0; i < 300; i++) {
+                    e.batch().put(TREE, key(1000 + i), f281Val(1, r)).commit();
+                }
+                e.commitNow();
+            }
+            e.compact();
+            e.batch().put(TREE, key(5000), val("last")).commit();
+            e.commitNow();
+            assertTrue(e.sCommitId() < e.superblock().commitId, "the last superblock is synced: case not built");
+            // The process dies here: the file as it is, no close.
+            java.nio.file.Files.copy(f, killed);
+        }
+        try (Engine e = Engine.open(killed, o)) {
+            assertArrayEquals(val("last"), e.get(TREE, key(5000)), "an intact commit was dropped");
+        }
+    }
+
+    @Test
+    @DisplayName("F-286: a segment's tombstone count is its DELETEs; a range delete has its own flag")
+    void rangeDeletesAreNotTombstones(@TempDir Path dir) {
+        try (Engine e = Engine.create(dir.resolve("t.cryptand"), options())) {
+            e.batch().put(TREE, key(1), val("a")).commit();
+            e.batch().remove(TREE, key(2)).commit();
+            e.batch().removeRange(TREE, key(10), key(20)).commit();
+            e.commitNow();
+            assertEquals(1, e.manifest().all().stream().mapToLong(m -> m.tombstoneCount).sum());
+        }
+    }
+
+    @Test
+    @DisplayName("F-281: restored pages are not reused and abandoned ones are reclaimed")
+    void restoreFixesTheFreeList(@TempDir Path dir) {
+        restoreFixesTheFreeList(dir, null);
+    }
+
+    @Test
+    @DisplayName("F-281, encrypted: a restore binds the checkpoint's root nonces")
+    void restoreFixesTheFreeListEncrypted(@TempDir Path dir) {
+        restoreFixesTheFreeList(dir, new byte[32]);
+    }
+
+    private static void restoreFixesTheFreeList(Path dir, byte[] rawKey) {
+        Engine.Options o = options();
+        o.profile = Profile.MOBILE;
+        o.rawKey = rawKey;
+        o.encrypt = rawKey != null;
+        Path f = dir.resolve("f281.cryptand");
+        try (Engine e = Engine.create(f, o)) {
+            for (int i = 0; i < 2000; i++) {
+                e.batch().put(TREE, key(i), f281Val(i, 1)).commit();
+            }
+            e.commitNow();
+            e.checkpoint("v1", null, true);
+            f281Churn(e, 0);
+            e.checkpoint("v2", null, true); // the later state must survive the restore
+            e.restore("v1");
+            f281Check(e, "after the restore");
+            assertTrue(e.dropCheckpoint("v1"));
+            f281Churn(e, 10_000);
+            f281Check(e, "after the space was reused");
+        }
+        try (Engine e = Engine.open(f, o)) {
+            f281Check(e, "after a reopen");
+            f281Churn(e, 20_000); // the reopened engine still pins v2
+            e.restore("v2");
+            for (int i = 0; i < 2000; i++) {
+                assertArrayEquals(f281Val(i, 4), e.get(TREE, key(i)), "row " + i + " of the later checkpoint");
+            }
+            Verify.Report r = Verify.run(e);
+            assertTrue(r.findings().stream().allMatch(x -> x.kind() == Verify.Kind.WARNING), r.findings().toString());
+        }
+    }
+
+    @Test
+    @DisplayName("13 §1: a checkpoint past its expiry is dropped, others stay")
+    void expiredCheckpointsAreDropped(@TempDir Path dir) {
+        try (Engine e = Engine.create(dir.resolve("x.cryptand"), options())) {
+            e.batch().put(TREE, key(1), val("a")).commit();
+            e.checkpoint("old", 5_000L, true);
+            e.checkpoint("kept", null, true);
+            assertEquals(List.of(), e.dropExpiredCheckpoints(4_999));
+            assertEquals(List.of("old"), e.dropExpiredCheckpoints(5_000));
+            assertNotNull(e.checkpointNamed("kept"));
+        }
+    }
+
     @Test
     @DisplayName("restoring a checkpoint keeps the other checkpoints")
     void restoreKeepsCheckpoints(@TempDir Path dir) {

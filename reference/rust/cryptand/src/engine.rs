@@ -376,6 +376,14 @@ pub struct Engine {
     /// `13-operations.md` §4 — segments a checksum failure has taken out of
     /// service, and the key range each covered.
     pub quarantined: IdMap<SegmentRef>,
+    /// F-283, 13 §4: why background compaction and collection stopped, if a
+    /// damaged input did it; commits and flushes go on. Merging around the
+    /// damage is not safe: a tombstone could sink past an older row the damaged
+    /// segment holds. ponytail: all maintenance stops, not one key range, until
+    /// the segment is dropped or repaired and the file reopened.
+    pub maintenance_stopped: Option<String>,
+    /// `live_key_bytes` of entries only in the memtable (as [`VlogStats::unflushed`]).
+    pub(crate) unflushed_key_bytes: i64,
 
     /// Value-log segments: the open one per stream, and every one's stats.
     pub vlog_open: Option<u64>,
@@ -597,6 +605,8 @@ impl Engine {
             manifest_cache_epoch: (u64::MAX, u64::MAX),
             key_scratch: Vec::with_capacity(64),
             quarantined: IdMap::default(),
+            maintenance_stopped: None,
+            unflushed_key_bytes: 0,
             vlog_open: None,
             vlog_survivor_open: None,
             vlog_stats: BTreeMap::new(),
@@ -824,6 +834,8 @@ impl Engine {
             manifest_cache_epoch: (u64::MAX, u64::MAX),
             key_scratch: Vec::with_capacity(64),
             quarantined: IdMap::default(),
+            maintenance_stopped: None,
+            unflushed_key_bytes: 0,
             vlog_open: None,
             vlog_survivor_open: None,
             vlog_stats: BTreeMap::new(),
@@ -1029,6 +1041,63 @@ impl Engine {
                 _ => continue,
             };
             self.vlog_stats.insert(id, decode_vlog_stats(id, &v)?);
+        }
+        Ok(())
+    }
+
+    /// 13 §1: what an open reads, for the roots a restore just put back, and
+    /// a free list that fits them (F-281). A page freed since the checkpoint
+    /// at `commit` may be live again; a page written since belongs to nobody.
+    // ponytail: finds them with a full `verify`, so a restore reads the whole
+    // file; walk page references alone if restores of large files are slow.
+    pub(crate) fn reload_after_restore(&mut self, commit: u64) -> Result<()> {
+        use crate::verify::{Class, EngineVerify};
+        self.vlog_dirty.clear();
+        self.vlog_open = None;
+        self.vlog_survivor_open = None;
+        let old = std::mem::take(&mut self.vlog_stats);
+        self.reload_vlog_stats()?;
+        // A segment open at the checkpoint was sealed since, and its unused tail
+        // freed as commit 0 and reused (04 §6.2): seal it here, tail unclaimed.
+        let (ps, next_seq) = (self.pager.page_size as u64, self.next_seq);
+        for (&id, s) in self.vlog_stats.iter_mut().filter(|(_, s)| !s.sealed) {
+            s.sealed = true;
+            s.sealed_seq = next_seq;
+            s.pages = s.pages.min((DATA_OFFSET as u64 + s.bytes).div_ceil(ps) as u32);
+            self.vlog_dirty.insert(id);
+        }
+        // A live snapshot still reads segments the checkpoint does not name.
+        for (id, mut s) in old {
+            if !self.vlog_stats.contains_key(&id) {
+                s.last_gc_seq = s.last_gc_seq.max(self.next_seq);
+                s.sealed = true; // or a later seal frees its tail twice
+                self.vlog_stats.insert(id, s);
+            }
+        }
+        self.reload_tree_index()?;
+        self.reload_changefeed_trees()?;
+        for t in [
+            &mut self.catalog.tree,
+            &mut self.catalog.by_id,
+            &mut self.attributes.tree,
+            &mut self.manifest.tree,
+            &mut self.vlog_stats_tree,
+            &mut self.checkpoints,
+            &mut self.changefeed,
+            &mut self.freelist,
+        ] {
+            t.freed.clear();
+        }
+        let kept = self.pager.free_list().into_iter().filter(|e| e.commit_id < commit).collect::<Vec<_>>();
+        self.pager.set_free_list(kept);
+        let r = self.verify()?;
+        // Damage hides pages from the walk: leave them leaked, never free them.
+        if r.of(Class::Corruption).is_empty() && r.of(Class::Tampering).is_empty() {
+            for (start, end) in r.leaks {
+                for p in (start..end).step_by(u32::MAX as usize) {
+                    self.pager.free_extent(p, (end - p).min(u32::MAX as u64) as u32, self.sb.commit_id);
+                }
+            }
         }
         Ok(())
     }
@@ -1653,6 +1722,8 @@ impl Engine {
             s.live_bytes += p.len as u64;
             s.live_raw += raw;
             s.live_records += 1;
+            let u = &mut s.unflushed;
+            *u = (u.0 + p.len as i64, u.1 + raw as i64, u.2 + 1);
             self.vlog_dirty.insert(p.segment_id);
         }
     }
@@ -1663,6 +1734,8 @@ impl Engine {
             s.live_bytes = s.live_bytes.saturating_sub(p.len as u64);
             s.live_raw = s.live_raw.saturating_sub(raw);
             s.live_records = s.live_records.saturating_sub(1);
+            let u = &mut s.unflushed;
+            *u = (u.0 - p.len as i64, u.1 - raw as i64, u.2 - 1);
             self.vlog_dirty.insert(p.segment_id);
         }
     }
@@ -1713,8 +1786,20 @@ impl Engine {
         Ok(())
     }
 
+    /// The memtable is empty: every count is about an entry in a segment.
+    fn settle_counts(&mut self) {
+        self.unflushed_key_bytes = 0;
+        for (id, s) in self.vlog_stats.iter_mut().filter(|(_, s)| s.unflushed != (0, 0, 0)) {
+            s.unflushed = (0, 0, 0);
+            self.vlog_dirty.insert(*id);
+        }
+    }
+
     fn write_vlog_stats(&mut self, id: u64) -> Result<()> {
-        let Some(s) = self.vlog_stats.get(&id).cloned() else { return Ok(()) };
+        let Some(mut s) = self.vlog_stats.get(&id).cloned() else { return Ok(()) };
+        s.live_bytes = s.live_bytes.saturating_add_signed(-s.unflushed.0);
+        s.live_raw = s.live_raw.saturating_add_signed(-s.unflushed.1);
+        s.live_records = s.live_records.saturating_add_signed(-s.unflushed.2);
         let key = cke::encode(&Value::Int { w: NumType::U64, neg: false, mag: id as u128 })?;
         let mut t = std::mem::replace(&mut self.vlog_stats_tree, CowTree::new(tree_id::VLOG_STATS, 0, 0));
         t.commit_id = self.sb.commit_id + 1;
@@ -1901,6 +1986,7 @@ impl Engine {
     fn flush_untagged(&mut self) -> Result<()> {
         self.arm()?;
         if self.memtable_len() == 0 {
+            self.settle_counts();
             self.flushed_seq = self.next_seq.saturating_sub(1);
             self.visible_seq = self.flushed_seq;
             return Ok(());
@@ -1926,6 +2012,7 @@ impl Engine {
             b.add(SegEntry { internal_key: ik, value_kind: e.value_kind, value: e.value, expiry_ms: e.expiry_ms })?;
         }
         self.publish_flushed(b)?;
+        self.settle_counts();
         // A flush also advances the in-process value, as Dart's does: what a
         // published segment holds is visible, and compact()'s merge (10 §6)
         // floors at it (asked the parent: 10 §1 names only step G).
@@ -2472,6 +2559,15 @@ impl Engine {
         }
     }
 
+    /// The value-log pointers of unflushed entries: user key, seq, pointer.
+    pub(crate) fn memtable_pointers(&self) -> Result<Vec<(Vec<u8>, u64, VlogPointer)>> {
+        let mut out = Vec::new();
+        for (ik, e) in self.memtable.iter().flatten().filter(|(_, e)| e.value_kind == value_kind::VLOG) {
+            out.push((user_part(ik).to_vec(), parse_internal_key(ik)?.seq, VlogPointer::parse(&e.value)?));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn memtable_lookup(&self, prefix: &[u8], ceiling: Option<u64>) -> Option<SegRecord> {
         // One shard, not all of them — see `shard_of`. The range is taken over
         // the borrowed prefix: `Vec<u8>: Borrow<[u8]>`, so no bound is built at
@@ -2683,9 +2779,6 @@ impl Engine {
             sources.push(ScanSource { seg: None, batches: 0, buf, resume: Vec::new(), done: true });
         }
         for r in refs.iter() {
-            if self.quarantined.contains_key(&r.segment_id) {
-                continue;
-            }
             // F-171: unbounded still means this tree only. Opening a dozen-row
             // name dictionary opened every segment of the file (228 MB at 10^8).
             if let Some(u) = upper_uk.as_deref().or(tree_end.as_deref()) {
@@ -2695,6 +2788,10 @@ impl Engine {
             }
             if !r.max_key.is_empty() && r.max_key.as_slice() < start.as_slice() {
                 continue;
+            }
+            // 13 §4 step 4: never a silently incomplete answer.
+            if self.quarantined.contains_key(&r.segment_id) {
+                return Err(Error::Unavailable(format!("segment {} is quarantined and overlaps this scan", r.segment_id)));
             }
             let seg = match self.segment_hit(r) {
                 Some(s) => s,
@@ -3072,7 +3169,16 @@ impl Engine {
                     // it is still its key's newest version was never
                     // superseded, so it leaves the counters now.
                     if !same_key && self.current_entry(&uk)?.is_some_and(|c| c.internal_key == rec.internal_key) {
+                        // The entry is in a segment, so its count is no memtable's.
+                        let key_bytes = self.unflushed_key_bytes;
+                        let p = if rec.value_kind == value_kind::VLOG { Some(VlogPointer::parse(&rec.value)?) } else { None };
+                        let stats = |e: &Engine| p.and_then(|p| e.vlog_stats.get(&p.segment_id)).map(|s| s.unflushed);
+                        let was = stats(self);
                         self.drop_live(&uk, &rec)?;
+                        self.unflushed_key_bytes = key_bytes;
+                        if let (Some(p), Some(was)) = (p, was) {
+                            self.vlog_stats.get_mut(&p.segment_id).unwrap().unflushed = was;
+                        }
                     }
                     if rec.value_kind == value_kind::BLOB {
                         job.dead_blobs.push(rec.value.clone());
@@ -3964,7 +4070,13 @@ impl Engine {
         // 01 §1: the field says whether *this* superblock is synced — open
         // reads it to find S.
         self.sb.durability_achieved = achieved as u8;
+        // F-291: the superblock's counters are tree 7's and the segments', as written.
+        self.sb.live_value_bytes = self.vlog_stats.values().filter(|s| !s.retired())
+            .map(|s| s.live_raw.saturating_add_signed(-s.unflushed.1)).sum();
+        let live_key_bytes = self.sb.live_key_bytes;
+        self.sb.live_key_bytes = live_key_bytes.saturating_add_signed(-self.unflushed_key_bytes);
         let mut image = self.sb.encode();
+        self.sb.live_key_bytes = live_key_bytes;
         if let Some(ring) = &self.keys {
             ring.seal_superblock(&mut image);
             // The MAC just written is now the file's, so it has to be the

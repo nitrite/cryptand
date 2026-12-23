@@ -803,7 +803,15 @@ final class PageStore {
     if (crypto == null) {
       final head = _open(startPage, rawHead);
       if (readCeiling == null) {
-        return (head: head, page: (i) => read(startPage + i));
+        // 01 §3: checked here, as [_open] leaves a bad checksum to its caller.
+        return (
+          head: head,
+          page: (i) {
+            final id = startPage + i;
+            final raw = readClear(id);
+            return _open(id, raw, PageHeader.read(raw, pageId: id));
+          }
+        );
       }
       // F-220, 04 §2.1: every headed page of a segment carries its head's
       // commit id, encrypted or not; for a reader another is reuse.
@@ -836,13 +844,8 @@ final class PageStore {
     Uint8List page(int i) {
       final id = startPage + i;
       final raw = readClear(id);
-      PageHeader? p;
-      try {
-        p = PageHeader.read(raw, pageId: id);
-      } on CorruptionException {
-        p = null;
-      }
-      if (p != null && p.isEncrypted && p.commitId != h.commitId) {
+      final p = PageHeader.read(raw, pageId: id);
+      if (p.isEncrypted && p.commitId != h.commitId) {
         throw TamperException(
             'page $id of the segment at $startPage has commit '
             '${p.commitId}, its head ${h.commitId}: an older write replayed',

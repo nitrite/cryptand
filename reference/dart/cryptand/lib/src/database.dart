@@ -27,6 +27,7 @@ import 'analyzer.dart';
 import 'fulltext.dart';
 import 'rtree.dart';
 import 'vector.dart';
+import 'file.dart';
 import 'index.dart';
 import 'stats.dart';
 import 'value.dart';
@@ -61,6 +62,14 @@ final class Database {
       ..['the catalog'] = catalog.tree
       ..['tree 3'] = catalog.byId
       ..['the attributes'] = attributes.tree;
+    this.engine.afterRestore = () {
+      catalog.byId
+        ..discardPending()
+        ..root = 0
+        ..rootNonce = 0;
+      catalog.loadTreeIndex();
+      return indexClaims();
+    };
     if (initStoreMetadata) {
       attributes.initStore(
           formatVersion: kFormatVersion, nitriteVersion: 'reference-dart');

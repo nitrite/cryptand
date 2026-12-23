@@ -9,7 +9,6 @@ import org.dizitart.cryptand.util.Crc32c;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.util.Iterator;
@@ -45,7 +44,7 @@ class ContainerConformanceTest {
         assertEquals(8, offsets.get("version_major").asInt());
         assertEquals(14, offsets.get("page_size_log2").asInt());
         assertEquals(16, offsets.get("commit_id").asInt());
-        assertEquals(184, offsets.get("vlog_min").asInt());
+        assertEquals(184, offsets.get("inline_max").asInt());
         assertEquals(216, offsets.get("profile").asInt());
         assertEquals(288, offsets.get("next_nonce").asInt());
         assertEquals(296, offsets.get("sb_mac").asInt());
@@ -55,7 +54,6 @@ class ContainerConformanceTest {
 
     @Test
     @DisplayName("the published superblock re-encodes byte for byte")
-    @Disabled("1.x vectors until N5")
     void superblockRoundTrips() {
         JsonNode node = Vectors.load("container/layout.json").get("superblock");
         byte[] expected = Vectors.hex(node.get("bytes").asText());
@@ -71,7 +69,7 @@ class ContainerConformanceTest {
         assertArrayEquals(Vectors.hex("000102030405060708090a0b0c0d0e0f"), decoded.databaseUuid);
 
         JsonNode expectedFields = node.get("expected");
-        assertEquals(expectedFields.get("vlog_min").asInt(), decoded.vlogMin);
+        assertEquals(expectedFields.get("inline_max").asInt(), decoded.vlogMin);
         assertEquals(expectedFields.get("page_size").asInt(), decoded.pageSize());
     }
 
@@ -84,7 +82,6 @@ class ContainerConformanceTest {
      */
     @Test
     @DisplayName("the published mobile superblock carries the mobile constants")
-    @Disabled("1.x vectors until N5")
     void mobileConstants() {
         Superblock sb = Superblock.decode(
                 Vectors.hex(Vectors.load("container/layout.json").get("superblock").get("bytes").asText()));
@@ -114,7 +111,6 @@ class ContainerConformanceTest {
      */
     @Test
     @DisplayName("a mobile superblock built from scratch matches the Dart-written one")
-    @Disabled("1.x vectors until N5")
     void buildsTheSameSuperblock() {
         byte[] expected = Vectors.hex(
                 Vectors.load("container/layout.json").get("superblock").get("bytes").asText());

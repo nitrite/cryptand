@@ -145,7 +145,7 @@ fn number_region(v: &Value) -> Vec<u8> {
 /// §5 — every instant-valued tag canonicalizes into subclass 0x01.
 fn instant_of(millis: i64) -> (i64, u32) {
     let secs = millis.div_euclid(1000);
-    let nanos = ((millis - secs * 1000) * 1_000_000) as u32;
+    let nanos = (millis.rem_euclid(1000) * 1_000_000) as u32;
     (secs, nanos)
 }
 
@@ -210,11 +210,12 @@ pub fn encode_into(v: &Value, out: &mut Vec<u8>) -> Result<()> {
         }
         Value::Zoned(ms, _) => return encode_into(&Value::Timestamp(*ms), out),
         Value::TimestampNs(s, n) => {
-            // §5: nanos normalized to 0..999_999_999.
-            let (s, n) = (s + (*n / 1_000_000_000) as i64, n % 1_000_000_000);
+            if *n > 999_999_999 {
+                return Err(crate::Error::Invalid(format!("nanos {n} out of range"))); // F-297
+            }
             out.push(TEMPORAL);
             out.push(0x01);
-            put_u64_flipped(out, s);
+            put_u64_flipped(out, *s);
             out.extend_from_slice(&n.to_be_bytes());
         }
         Value::Date(d) => {
@@ -228,6 +229,9 @@ pub fn encode_into(v: &Value, out: &mut Vec<u8>) -> Result<()> {
             out.extend_from_slice(&n.to_be_bytes());
         }
         Value::Duration(s, n) => {
+            if *n > 999_999_999 {
+                return Err(crate::Error::Invalid(format!("nanos {n} out of range"))); // F-297
+            }
             out.push(TEMPORAL);
             out.push(0x05);
             put_u64_flipped(out, *s);
@@ -345,6 +349,15 @@ pub fn decode(b: &[u8]) -> Result<(Value, usize)> {
     }
 }
 
+/// F-297: `nanos` is 0..999_999_999 (§5), in keys and values, as in Java and
+/// Dart. Carrying the excess into `secs` could overflow it.
+pub(crate) fn check_nanos(n: u32) -> Result<()> {
+    if n > 999_999_999 {
+        return corrupt(format!("nanos {n} out of range"));
+    }
+    Ok(())
+}
+
 fn decode_temporal(b: &[u8]) -> Result<(Value, usize)> {
     if b.len() < 2 {
         return corrupt("truncated TEMPORAL");
@@ -364,6 +377,7 @@ fn decode_temporal(b: &[u8]) -> Result<(Value, usize)> {
             want(12)?;
             let secs = flipped_i64(2);
             let nanos = u32::from_be_bytes(b[10..14].try_into().unwrap());
+            check_nanos(nanos)?;
             Ok((Value::TimestampNs(secs, nanos), 14))
         }
         0x02 => corrupt("temporal subclass 0x02 is reserved and MUST NOT be written"),
@@ -380,6 +394,7 @@ fn decode_temporal(b: &[u8]) -> Result<(Value, usize)> {
             want(12)?;
             let secs = flipped_i64(2);
             let nanos = u32::from_be_bytes(b[10..14].try_into().unwrap());
+            check_nanos(nanos)?;
             Ok((Value::Duration(secs, nanos), 14))
         }
         s => corrupt(format!("unknown temporal subclass 0x{s:02x}")),

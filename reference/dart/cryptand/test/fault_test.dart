@@ -491,6 +491,39 @@ void main() {
       }
       expect(out, isEmpty, reason: out.take(5).join('\n'));
     }, timeout: const Timeout(Duration(minutes: 20)));
+    test('F-266: the commit a nonce raise interrupts is synced', () async {
+      nonceGap = 16;
+      final dir = Directory.systemTemp.createTempSync('fault-');
+      try {
+        final path = '${dir.path}/r.cryptand';
+        final db = await _create(path, true);
+        final e = db.engine;
+        // The session publish raises the id too: out of the way first.
+        await e.put(700, CNitriteId(99), Uint8List(9));
+        await e.commit(durability: Durability.os);
+        var raised = 0;
+        for (var i = 0; i < 40; i++) {
+          final before = e.commitId;
+          for (var j = 0; j < 12; j++) {
+            await e.put(700, CNitriteId(i), Uint8List(5000));
+          }
+          final raise = e.commitId > before; // the raise's own superblock
+          final synced = e.syncedSuperblocks;
+          await e.commit(durability: Durability.os);
+          if (raise) {
+            raised++;
+            // Its pages carry ids at or below the raise's: 01 §2.2 would
+            // reject it as an unsynced U.
+            expect(e.syncedSuperblocks, greaterThan(synced), reason: 'commit $i');
+          }
+        }
+        expect(raised, greaterThan(0), reason: 'no commit was interrupted');
+        _abandon(db);
+      } finally {
+        nonceGap = kNonceGap;
+        dir.deleteSync(recursive: true);
+      }
+    });
     test('F-267: a power cut at every write keeps a prefix, and a second cut too',
         () async {
       // Java UnsyncedCutTest.aPowerCutKeepsAPrefixAndASecondCutToo: seed 0

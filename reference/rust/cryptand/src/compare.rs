@@ -139,13 +139,12 @@ pub fn is_ordered(v: &Value) -> bool {
 
 /// The instant an instant-valued tag denotes (§8 rule 7), at nanosecond
 /// resolution, so the three tags compare across each other.
-fn instant(v: &Value) -> Option<(i64, u32)> {
+fn instant(v: &Value) -> Option<(i128, u32)> {
     match v {
         Value::Timestamp(ms) | Value::Zoned(ms, _) => {
-            let s = ms.div_euclid(1000);
-            Some((s, ((ms - s * 1000) * 1_000_000) as u32))
+            Some((ms.div_euclid(1000) as i128, (ms.rem_euclid(1000) * 1_000_000) as u32))
         }
-        Value::TimestampNs(s, n) => Some((s + (n / 1_000_000_000) as i64, n % 1_000_000_000)),
+        Value::TimestampNs(s, n) => Some((*s as i128 + (n / 1_000_000_000) as i128, n % 1_000_000_000)),
         _ => None,
     }
 }

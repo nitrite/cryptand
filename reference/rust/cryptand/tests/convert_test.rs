@@ -332,7 +332,9 @@ fn converts_under_live_snapshot() {
 #[test]
 #[ignore]
 fn make_converting_vector() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/files");
+    let dir = std::env::var_os("CRYPTAND_CORPUS_OUT").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/files")
+    });
     let out = dir.join("v1.0-security-converting.cryptand");
     std::fs::copy(dir.join("v1.0-core.cryptand"), &out).unwrap();
     let key: Vec<u8> = (1..=32).collect(); // the manifest's corpus key, 0102…20
