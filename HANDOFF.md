@@ -60,9 +60,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N5: `gate.sh full` is green with F-304..F-306 fixed. The remote reruns the fault seeds (3000 per language) and kills 2001..3001
-   on that code: `~/n5-logs/n5d/*.log`, each must end in `exit 0`. Then mark N5 done.
-2. N6.
+1. N6: P2 40 GB runs on the remote since 12-24 04:12 (`~/n6.sh run`, clone `~/n6` at 451cac8, logs and STATUS in `~/n6-logs`): 12 runs
+   (R/J/D, 1000 and 4096 B, random and JSON), then RocksDB twice; about a day. It holds `~/disk.lock`. Each log must end in `exit 0`.
+   Then the 11 §6 aged scan (Rust and Dart have `p8_aged_scan`; Java has none), and the results against G1–G4 in RESULTS.md.
 
 Carried to later milestones:
 - N6: `design/` and `adoption/rollout.md` still describe 1.x promotion and `locality_debt`; rewrite them with N6's numbers.
@@ -72,6 +72,7 @@ Carried to later milestones:
 ## Log (older entries: git log -p HANDOFF.md)
 
 - 12-24: F-304..F-306 (writes that fail on a full disk) fixed. `gate.sh`, `fuzz.sh` and `torture.py` delete their temporary files.
+  N5 done: full gate green, 3000 fault seeds and 1000 kills per language with 0 failures on 451cac8's code.
   Never run two `torture.py` on the same seeds at once: they share file names.
 - 12-23: F-300 backup rewritten; F-296 and F-299 fixed; F-301 (D) and F-302 (J) handle leaks; F-303: the fault harnesses and the
   attack tool could pass on nothing.

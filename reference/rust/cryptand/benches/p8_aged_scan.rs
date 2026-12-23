@@ -26,8 +26,10 @@ fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, u64) {
         // The floor case: a window of one is no window at all.
         e.sb.readahead_window = 1;
     }
-    let value = vec![7u8; value_bytes];
-    let load = |e: &mut Engine, id: i64| {
+    // Random bytes: a repeated one compresses to nothing, below `inline_max`.
+    let mut fill = Rng::new(0xF111);
+    let mut load = |e: &mut Engine, id: i64| {
+        let value: Vec<u8> = (0..value_bytes).map(|_| fill.below(256) as u8).collect();
         e.put(16, &Value::NitriteId(id), &value).unwrap();
         if e.memtable_len() >= 4_000 {
             e.flush().unwrap();
