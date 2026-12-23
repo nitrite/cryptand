@@ -52,7 +52,7 @@ fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, f64, u64) {
     if shape.promote {
         e.compact().unwrap();
     } else {
-        e.drain_compaction().unwrap();
+        e.maybe_compact(None).unwrap();
     }
 
     let r0 = e.pager.reads();
@@ -71,7 +71,7 @@ fn measure(n: i64, value_bytes: usize, shape: &Shape) -> (f64, f64, f64, u64) {
     if shape.promote {
         e.compact().unwrap();
     } else {
-        e.drain_compaction().unwrap();
+        e.maybe_compact(None).unwrap();
     }
     if shape.collect {
         e.collect().unwrap();

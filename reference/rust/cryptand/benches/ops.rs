@@ -124,7 +124,7 @@ fn main() {
     // `13-operations.md` §6's own required metrics, not the file length: the
     // file is grown in large chunks, so its size is preallocated space.
     let device = db.engine.pager.bytes_written_device;
-    db.engine.drain_compaction().unwrap();
+    db.engine.maybe_compact(None).unwrap();
     db.commit(Durability::Os).unwrap();
     let device_after_compaction = db.engine.pager.bytes_written_device;
 
@@ -236,7 +236,7 @@ fn main() {
     db2.engine.pager.page_codec = codec::LZ4;
     db2.engine.sb.page_codec = codec::LZ4;
     let (_, _, _) = fill(&mut db2, n, true);
-    db2.engine.drain_compaction().unwrap();
+    db2.engine.maybe_compact(None).unwrap();
     db2.commit(Durability::Os).unwrap();
     let device_on = db2.engine.pager.bytes_written_device;
     let bytes_on = device_on;

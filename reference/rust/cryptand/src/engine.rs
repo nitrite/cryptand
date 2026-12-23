@@ -3352,18 +3352,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Runs the whole cascade. `12-profiles.md` §4 exempts an explicitly
-    /// requested bulk operation from the foreground stall budget, and this is
-    /// one; `step_compaction` is the bounded path.
-    pub fn drain_compaction(&mut self) -> Result<()> {
-        for _ in 0..64 {
-            let Some(mut job) = self.pick_compaction()? else { break };
-            while self.step_compaction(&mut job, Some(u64::MAX))? {}
-            self.finish_compaction(job)?;
-        }
-        Ok(())
-    }
-
     /// Whether a running compaction has placed outputs the manifest does not
     /// name yet.
     pub fn unpublished_outputs(&self) -> bool {

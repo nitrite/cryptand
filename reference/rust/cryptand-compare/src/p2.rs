@@ -163,9 +163,10 @@ impl Kv for C {
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
         format!(
-            " vlog={} keyidx={} gc={} file={f}{lv} | dev_vlog_user={} dev_gc={} dev_flush={} dev_compaction={} dev_cow={} dev_superblock={} used={used} free={free} free_reusable={reusable} free_waiting={waiting} free_extents={free_extents} pages_bytes={pages} L={live} rss_mb={} cache_mb={} memtable_mb={}",
+            " vlog={} keyidx={} gc={} file={f}{lv} | dev_vlog_user={} dev_gc={} dev_flush={} dev_compaction={} dev_cow={} dev_superblock={} used={used} free={free} free_reusable={reusable} free_waiting={waiting} free_extents={free_extents} pages_bytes={pages} L={live} rss_mb={} cache_mb={} memtable_mb={} syncs={} synced_sb={}",
             c.write_amp_value, c.write_amp_key_index, c.write_amp_gc, w[1], w[2], w[3], w[4], w[0], w[5],
-            rss_kb >> 10, self.0.page_cache_resident_bytes() >> 20, self.0.memtable_cell_bytes() >> 20
+            rss_kb >> 10, self.0.page_cache_resident_bytes() >> 20, self.0.memtable_cell_bytes() >> 20,
+            self.0.pager.sync_calls, self.0.pager.synced_superblocks
         )
     }
     fn free_report(&self) -> String {

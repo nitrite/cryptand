@@ -247,9 +247,11 @@ impl ConvertApi for Engine {
         }
         self.conv_pending = false;
         self.conv_phase = 0;
-        // A compaction in flight laid its pages out for plaintext; finish it
-        // before the tag reserve changes under it.
-        self.drain_compaction()?;
+        // 14 §8.3 (49665d3), as shrink() starts: one ordinary sync commit in
+        // the old mode, then the running jobs finish (their pages were laid
+        // out for the old tag reserve) before the seal.
+        self.commit(Durability::Sync)?;
+        self.drain_running()?;
         // Their records would be the wrong kind for an encrypted tail.
         self.seal_unsealed_vlog_segments()?;
         let master = random_bytes::<32>();
@@ -274,7 +276,9 @@ impl ConvertApi for Engine {
         }
         self.conv_pending = false;
         self.conv_phase = 0;
-        self.drain_compaction()?;
+        // 14 §8.3 (49665d3): as encrypt() above.
+        self.commit(Durability::Sync)?;
+        self.drain_running()?;
         self.seal_unsealed_vlog_segments()?;
         self.arm()?; // the cipher stays installed: encrypted pages must still read
         self.pager.write_clear = true;

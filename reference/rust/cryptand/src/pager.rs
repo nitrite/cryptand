@@ -150,6 +150,8 @@ pub struct Pager {
     pub written_since_s: u64,
     /// Superblocks written synced (tests: 10 §7's window).
     pub synced_superblocks: u64,
+    /// fsync-family calls made (`sync_data` / `sync_all`).
+    pub sync_calls: u64,
     /// Tests: `(b'f', carrying commit, start)` per value-log free,
     /// `(b's', commit_id, synced)` per superblock, `(b'a', start, pages)` per allocation.
     pub events: Option<Vec<(u8, u64, u64)>>,
@@ -300,6 +302,7 @@ impl Pager {
             last_slot: 1,
             written_since_s: 0,
             synced_superblocks: 0,
+            sync_calls: 0,
             events: None,
             region_written: false,
             page_reads: 0,
@@ -1350,6 +1353,9 @@ impl Pager {
         #[cfg(feature = "faults")]
         if let (Some(p), Durability::Sync | Durability::Full) = (&self.path, requested) {
             crate::fault::before_sync(p)?;
+        }
+        if matches!(requested, Durability::Sync | Durability::Full) {
+            self.sync_calls += 1;
         }
         Ok(match requested {
             Durability::None | Durability::Os => requested,

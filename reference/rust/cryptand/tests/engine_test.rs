@@ -89,7 +89,7 @@ fn compaction_preserves_every_answer() {
         }
     }
     e.flush().unwrap();
-    e.drain_compaction().unwrap();
+    e.maybe_compact(None).unwrap();
     e.commit(Durability::Sync).unwrap();
     for (id, v) in &want {
         assert_eq!(
@@ -565,7 +565,7 @@ fn a_bounded_scan_examines_the_range_and_not_the_tree() {
         e.put(T, &Value::NitriteId(i), format!("v{i}").as_bytes()).unwrap();
     }
     e.flush().unwrap();
-    e.drain_compaction().unwrap();
+    e.maybe_compact(None).unwrap();
 
     let one = cryptand::cke::encode(&Value::NitriteId(9_000)).unwrap();
     let upper = cryptand::cke::successor(&one).unwrap();

@@ -79,7 +79,7 @@ fn concurrency_n_writers_m_scanners_and_a_compaction_throughout() {
     store.commit_once().unwrap();
     {
         let mut e = store.engine.lock().unwrap();
-        e.drain_compaction().unwrap();
+        e.maybe_compact(None).unwrap();
         e.commit(Durability::Sync).unwrap();
         // "the final database must pass `cryptand verify`"
         let r = e.verify().unwrap();
