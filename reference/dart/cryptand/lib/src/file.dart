@@ -1861,11 +1861,12 @@ extension ConvertApi on Database {
       if (kdf != Keyslot.kdfRaw) DatabaseFile._wipe(credential);
       rethrow;
     }
-    // A quiet state; the open value-log segments sealed so none mixes
-    // plaintext and encrypted framing.
+    // 14 §8.3: one sync commit, the running jobs finished, the open value-log
+    // segments sealed (none mixes plaintext and encrypted framing); the sync
+    // commit that switches the mode comes below.
     e.commitSync();
+    e.finishRunning();
     e.vlog.sealOpen();
-    e.commitSync();
     final master = randomBytes(32);
     final uuid = Uint8List.fromList(e.databaseUuid);
     final slot = _wrapSlot(master, uuid, 0, credential, kdf, tCost, mCostKib,
@@ -1919,7 +1920,8 @@ extension ConvertApi on Database {
       throw const InvalidArgumentException(
           'the file is not encrypted, or is not unlocked');
     }
-    e.commitSync();
+    e.commitSync(); // 14 §8.3: ordinary sync commit, jobs finished, seal
+    e.finishRunning();
     e.vlog.sealOpen();
     e.featuresOptional |= _converting;
     _convPhase[e] = null; // 14 §8.3 starts at (a)

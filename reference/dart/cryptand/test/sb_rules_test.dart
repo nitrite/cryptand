@@ -34,6 +34,8 @@ void main() {
   superblockConstants();
   syncWindowTiming();
   collectionFreeSynced();
+  convertFinishesJobs();
+  tailCutWaitsForBothSlots();
   test('01 §2.2: the session publish precedes the first write, synced', () async {
     final (path, e) = await _fresh(64 << 20);
     final (a0, b0) = _slots(path, 4096);
@@ -580,6 +582,53 @@ void collectionFreeSynced() {
     expect(frees, greaterThan(0), reason: 'no collection ran');
     expect(osAfter, greaterThan(0), reason: 'commits after a free stay os');
     expect(reused, isTrue, reason: 'a freed extent was reused');
+    await e.close();
+  });
+}
+
+void convertFinishesJobs() {
+  test('14 §8.3: encrypt() finishes a running job before the switch', () async {
+    final path =
+        '${Directory.systemTemp.createTempSync('sbconv-').path}/db.cryptand';
+    await DatabaseFile.save(
+        Database(engine: Engine(valueCodec: 0, pageSize: 4096)), path);
+    final db = await DatabaseFile.open(path);
+    final e = db.engine
+      ..vlog.segmentBytes = 64 << 10
+      ..maintPace = 0; // no credit: maintain() leaves dead bytes alone
+    for (var n = 0; n < 150; n++) {
+      await e.put(16, CNitriteId(n % 30), Uint8List(5000)..[0] = n);
+      await e.commit(durability: Durability.os);
+    }
+    expect(e.startCollection(), isTrue); // one step of a collection job
+    expect(e.jobsRunning, isTrue);
+    await db.encrypt(List<int>.filled(32, 3), kdf: Keyslot.kdfRaw);
+    expect(e.jobsRunning, isFalse);
+    expect(e.verifyStructure(claims: db.indexClaims()).findings
+        .where((f) => f.kind != FindingClass.warning), isEmpty);
+    await e.close();
+  });
+}
+
+void tailCutWaitsForBothSlots() {
+  test('01 §6: a tail cut the other slot blocks lands at the next synced commit',
+      () async {
+    final (_, e) = await _fresh(64 << 10);
+    final ps = e.store.pageSize;
+    await e.put(16, CNitriteId(1), Uint8List(10));
+    await e.commit(durability: Durability.sync);
+    // As if S named 100 more pages, since freed: the file still holds them.
+    final raf = e.store.file!;
+    raf.truncateSync((e.store.pageCount + 100) * ps);
+    e.syncedPageCount = e.store.pageCount + 100;
+    await e.put(16, CNitriteId(2), Uint8List(10));
+    await e.commit(durability: Durability.sync);
+    expect(raf.lengthSync(), greaterThan(e.store.pageCount * ps),
+        reason: 'S still names the longer file, so the cut waits');
+    await e.put(16, CNitriteId(3), Uint8List(10));
+    await e.commit(durability: Durability.sync);
+    expect(raf.lengthSync(), e.store.pageCount * ps,
+        reason: 'both slots are within page_count now: the cut lands');
     await e.close();
   });
 }

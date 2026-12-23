@@ -723,6 +723,10 @@ final class Engine {
   Durability _maintDurability = Durability.sync;
   Durability get maintDurability => _maintDurability; // tests
 
+  /// 14 §8.3: encrypt()/decrypt() finish the running jobs before the switch.
+  void finishRunning() => _finishRunning();
+  bool get jobsRunning => _running.isNotEmpty;
+
   /// Superblock `compaction_jobs` (04 §5.1).
   int compactionJobs = Profile.desktop.compactionJobs;
 
