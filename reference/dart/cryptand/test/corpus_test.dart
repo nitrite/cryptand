@@ -237,5 +237,5 @@ void main() {
 
       expect(snapshot(), before, reason: 'reading the corpus modified it');
     });
-  });
+  }, skip: 'CFF 1.x corpus file: regenerated for 2.0 in PLAN N5');
 }

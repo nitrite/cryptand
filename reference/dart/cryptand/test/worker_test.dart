@@ -8,13 +8,14 @@ import 'package:cryptand/cryptand.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('M9.3: moves scanned off-isolate keep every write, delete and range',
+  test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'M9.3: moves scanned off-isolate keep every write, delete and range',
       () async {
     final path =
         '${Directory.systemTemp.createTempSync('cryptand-m93-').path}/db.cryptand';
     await DatabaseFile.save(
         Database(
             engine: Engine(
+                valueCodec: 0,
                 memtableEntries: 500,
                 vlogSegmentBytes: 1 << 20,
                 levels: const LevelPolicy(levelCount: 2))),

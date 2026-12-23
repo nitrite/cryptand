@@ -45,21 +45,18 @@ extension EngineSpaceApi on Engine {
   /// which `12-profiles.md` §4 exempts from the stall budget because the
   /// caller asked for it.
   Future<MaintenanceStep> compactStep({int? budgetBytes}) async {
-    final budget = budgetBytes ?? compactionStepBytes;
-    final before = _totalMerged(this);
+    final budget =
+        budgetBytes ?? stepBytes;
     flushSync();
-    maybeCompact(budgetBytes: budget);
-    final done = !hasPendingCompaction && _levelsSettled(this);
+    final n = maybeCompact(budgetBytes: budget);
     return MaintenanceStep(
-        done: done, bytesProcessed: _totalMerged(this) - before);
+        done: maintIdle && _levelsSettled(this), bytesProcessed: n);
   }
 
   /// `collect()`, §5 — a value-log GC pass (`04-segments.md` §6.8).
   Future<MaintenanceStep> collect() async {
     final before = vlog.allocatedBytes;
-    vlog
-      ..sealOpen()
-      ..reclaimEmpty(referenced: referencedVlogSegments);
+    collectSync(); // 10 §6.2
     return MaintenanceStep(
         done: true, bytesProcessed: before - vlog.allocatedBytes);
   }
@@ -162,8 +159,6 @@ bool _levelsSettled(Engine e) {
   }
   return true;
 }
-
-int _totalMerged(Engine e) => e.vlog.allocatedBytes;
 
 /// Re-exported so callers of the space API do not need a second import.
 Uint8List ckeOf(CValue v) => encodeKey(v);

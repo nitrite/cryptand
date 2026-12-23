@@ -16,6 +16,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
+import 'package:cryptand/src/security.dart' show kNonceGap, nonceGap;
 import 'package:cryptand/src/cow.dart';
 import 'package:test/test.dart';
 
@@ -166,10 +167,11 @@ Future<Database> _create(String path, bool encrypted) async {
       Database(
           engine: Engine(
               pageSize: Profile.desktop.pageSize,
-              memtableEntries: 64,
-              vlogMin: Profile.desktop.vlogMin,
+              memtableEntries: _memEntries,
+              inlineMax: Profile.desktop.inlineMax,
               vlogSegmentBytes: Profile.desktop.vlogSegmentBytes)
-            ..setProfile(Profile.desktop)),
+            ..setProfile(Profile.desktop)
+            ..vlog.segmentBytes = _vlogBytes ?? Profile.desktop.vlogSegmentBytes),
       path);
   return await DatabaseFile.open(path);
 }
@@ -191,17 +193,52 @@ int _nonceBound(Engine e) {
 
 CValue _k(int n) => CBytes(Uint8List(8)..buffer.asByteData().setUint64(0, n));
 
+/// The commit modes a workload draws from, and its value-log segment size
+/// (10 §7 sync_window = vlog_segment_bytes); set per test.
+var _modes = const [Durability.sync];
+int? _vlogBytes;
+int? _memEntries = 64;
+
 final class _Run {
   var acked = <int, Uint8List>{};
   var inflight = <int, Uint8List>{};
+
+  /// os/none runs: every write by seq, over [base]. With no write-ahead log a
+  /// reopen lands on the superblock's visible_seq, the last flush (10 §1), so
+  /// the state must be the replay up to it, and that seq must be at least the
+  /// last synced superblock's (power cut) or the last superblock's (kill).
+  var base = <int, Uint8List>{};
+  final ops = <(int, int, Uint8List?)>[];
+  int syncedVis = 0, lastVis = 0;
+
+  /// Each batch's (first, last) seq: 10 §2.3 makes a batch atomic, so a
+  /// reopen never lands inside one (F-264). Maintenance uses seqs too, so
+  /// landing between batches is fine.
+  final batches = <(int, int)>[];
+
+  Map<int, Uint8List> upTo(int seq) {
+    final m = Map.of(base);
+    for (final (q, k, v) in ops) {
+      if (q > seq) break;
+      v == null ? m.remove(k) : m[k] = v;
+    }
+    return m;
+  }
   int nonceBound = 0;
 }
 
-Future<_Run> _workload(Engine e, int seed) async {
+Future<_Run> _workload(Engine e, int seed,
+    {Map<int, Uint8List> from = const {}}) async {
   final rng = [seed];
-  final model = <int, Uint8List>{};
-  final run = _Run();
+  final model = Map.of(from);
+  final run = _Run()
+    ..acked = Map.of(from)
+    ..base = Map.of(from)
+    ..syncedVis = e.superblockVisibleSeq
+    ..lastVis = e.superblockVisibleSeq;
   for (var batch = 0; batch < 12; batch++) {
+    final jump = e.needJump;
+    final first = e.nextSeq;
     try {
       final n = 1 + _mod(_mix(rng), 40);
       for (var i = 0; i < n; i++) {
@@ -210,16 +247,23 @@ Future<_Run> _workload(Engine e, int seed) async {
         if (_mod(r, 5) == 0) {
           model.remove(key);
           await e.remove(_tree, _k(key));
+          run.ops.add((e.nextSeq - 1, key, null));
         } else {
           final len = _mod(r, 7) == 0 ? 3000 : 1 + _mod(r >>> 20, 60);
           final v = Uint8List(len)..fillRange(0, len, (r >>> 8) & 0xff);
           model[key] = v;
           await e.put(_tree, _k(key), v);
+          run.ops.add((e.nextSeq - 1, key, v));
         }
       }
       run.inflight = Map.of(model);
+      run.batches.add((first, e.nextSeq - 1));
+      if (jump && !e.needJump) run.syncedVis = e.superblockVisibleSeq;
       final r = _mix(rng);
-      await e.commit(durability: Durability.sync);
+      final mode = _modes[_mod(r >>> 3, _modes.length)];
+      await e.commit(durability: mode);
+      run.lastVis = e.superblockVisibleSeq;
+      if (e.durabilityAchieved == Durability.sync) run.syncedVis = run.lastVis;
       if (_mod(r, 4) == 0) await e.compact();
     } on Object {
       return run;
@@ -244,7 +288,8 @@ bool _same(Map<int, Uint8List> a, Map<int, Uint8List> b) =>
     });
 
 Future<String?> _one(Directory dir, String name, int seed,
-    Plan Function((int, int) counts, List<int> rng) planOf) async {
+    Plan Function((int, int) counts, List<int> rng) planOf,
+    {bool kill = false, bool twice = false}) async {
   final encrypted = seed.isOdd;
   final rng = [seed * 31 + 1];
 
@@ -262,8 +307,19 @@ Future<String?> _one(Directory dir, String name, int seed,
   Faults.arm(p, plan);
   final run = await _workload(live.engine, seed);
   _abandon(live);
-  final dropped = Faults.crash(p, _mix(rng));
-  final ctx = 'seed $seed enc=$encrypted $plan writes=${counts.$1} dropped=$dropped';
+  return _cutAndCheck(p, seed, encrypted, plan, counts, run, rng,
+      kill: kill, twice: twice);
+}
+
+Future<String?> _cutAndCheck(String p, int seed, bool encrypted, Plan plan,
+    (int, int) counts, _Run run, List<int> rng,
+    {required bool kill, required bool twice}) async {
+  // A process kill keeps every write (the OS has them); a power cut keeps a
+  // random subset of the unsynced ones.
+  final dropped = kill ? 0 : Faults.crash(p, _mix(rng));
+  if (kill) Faults.disarm(p);
+  final ctx = 'seed $seed enc=$encrypted $plan writes=${counts.$1} '
+      'dropped=$dropped${kill ? ' kill' : ''}${twice ? ' twice' : ''}';
 
   final Database back;
   try {
@@ -284,28 +340,55 @@ Future<String?> _one(Directory dir, String name, int seed,
       final v = e.get(_tree, _k(i));
       if (v != null) got[i] = v;
     }
-    if (!_same(got, run.acked) && !_same(got, run.inflight)) {
-      return '$ctx: state is neither the acked batch (${run.acked.length} keys) '
-          'nor the in-flight one (${run.inflight.length}): ${got.length}';
+    // 10 §7: a kill loses nothing any mode promises; a power cut returns
+    // os/none commits to S (01 §2.2).
+    if (_modes.length == 1) {
+      if (!_same(got, run.acked) && !_same(got, run.inflight)) {
+        return '$ctx: state is neither the acked batch (${run.acked.length} '
+            'keys) nor the in-flight one (${run.inflight.length}): ${got.length}';
+      }
+    } else {
+      final v = e.visibleSeq;
+      final floor = kill ? run.lastVis : run.syncedVis;
+      if (v < floor) return '$ctx: reopened at seq $v, below $floor';
+      for (final (a, b) in run.batches) {
+        if (a <= v && v < b) return '$ctx: seq $v splits batch $a..$b';
+      }
+      if (!_same(got, run.upTo(v))) {
+        return '$ctx: state is not the replay up to visible_seq $v';
+      }
     }
     if (encrypted && _nonceBound(e) < run.nonceBound) {
       return '$ctx: nonce cursor ${_nonceBound(e)} below ${run.nonceBound}';
     }
+    if (twice) {
+      // The same workload again after a fall-back, and a second cut: lost
+      // records of the first life must not pass in the second (crc_seed).
+      Faults.arm(p, Plan());
+      final run2 = await _workload(back.engine, seed, from: got);
+      _abandon(back);
+      return await _cutAndCheck(p, seed, encrypted, Plan(), counts, run2, rng,
+          kill: false, twice: false);
+    }
   } on Object catch (x) {
     return '$ctx: threw $x';
   } finally {
-    await back.engine.close(flushMemtable: false);
+    if (!twice) await back.engine.close(flushMemtable: false);
   }
   return null;
 }
 
 Future<List<String>> _sweep(String name, int from, int to,
-    Plan Function((int, int), List<int>) planOf) async {
+    Plan Function((int, int), List<int>) planOf,
+    {bool kill = false, bool twice = false}) async {
   final dir = Directory.systemTemp.createTempSync('fault-');
   try {
     final out = <String>[];
     for (var s = from; s < to; s++) {
-      if (await _one(dir, name, s, planOf) case final f?) out.add(f);
+      if (await _one(dir, name, s, planOf, kill: kill, twice: twice)
+          case final f?) {
+        out.add(f);
+      }
     }
     return out;
   } finally {
@@ -313,9 +396,11 @@ Future<List<String>> _sweep(String name, int from, int to,
   }
 }
 
-Future<void> _check(String name, Plan Function((int, int), List<int>) planOf) async {
+Future<void> _check(String name, Plan Function((int, int), List<int>) planOf,
+    {bool kill = false, bool twice = false}) async {
   final r = (Platform.environment['CRYPTAND_FAULT_SEEDS'] ?? '0..40').split('..');
-  final failures = await _sweep(name, int.parse(r[0]), int.parse(r[1]), planOf);
+  final failures = await _sweep(name, int.parse(r[0]), int.parse(r[1]), planOf,
+      kill: kill, twice: twice);
   expect(failures, isEmpty, reason: '$name: ${failures.length} failures:\n${failures.join('\n')}');
 }
 
@@ -327,6 +412,108 @@ void main() {
   test('power cut at a random write', () async {
     await _check('crash', (c, rng) => Plan()..crashAtWrite = _below(rng, c.$1));
   }, timeout: const Timeout(Duration(minutes: 10)));
+
+  group('f0c4f7d: os/none commits survive a power cut', () {
+    setUp(() {
+      _modes = const [
+        Durability.os,
+        Durability.none,
+        Durability.os,
+        Durability.none,
+        Durability.sync
+      ];
+      _vlogBytes = 64 << 10; // sync_window reached within a run
+      _memEntries = null; // no flush mid-batch: commits are the boundaries
+    });
+    tearDown(() {
+      _modes = const [Durability.sync];
+      _vlogBytes = null;
+      _memEntries = 64;
+    });
+    test('power cut after the run', () async {
+      await _check('cut-end', (c, rng) => Plan());
+    }, timeout: const Timeout(Duration(minutes: 10)));
+    test('power cut at a random write', () async {
+      await _check('cut-os', (c, rng) => Plan()..crashAtWrite = _below(rng, c.$1));
+    }, timeout: const Timeout(Duration(minutes: 10)));
+    test('a process kill loses nothing', () async {
+      await _check('kill', (c, rng) => Plan(), kill: true);
+    }, timeout: const Timeout(Duration(minutes: 10)));
+    test('the same workload after a fall-back, then a second cut', () async {
+      await _check('twice', (c, rng) => Plan(), twice: true);
+    }, timeout: const Timeout(Duration(minutes: 10)));
+    test('F-266: a power cut at every write, nonce raises mid-commit',
+        () async {
+      nonceGap = 16; // a rule-3 raise every 16 allocations
+      final dir = Directory.systemTemp.createTempSync('fault-');
+      final out = <String>[];
+      try {
+        for (final modes in [_modes, const [Durability.sync]]) {
+          _modes = modes;
+          for (final seed in [1, 3]) {
+            final dry = '${dir.path}/n${modes.length}-$seed.cryptand';
+            final d = await _create(dry, true);
+            Faults.arm(dry, Plan());
+            await _workload(d.engine, seed);
+            final writes = Faults.counts(dry).$1;
+            Faults.disarm(dry);
+            _abandon(d);
+            for (var k = 0; k < writes; k++) {
+              if (await _one(dir, 'n${modes.length}-$k', seed,
+                      (c, rng) => Plan()..crashAtWrite = k)
+                  case final f?) {
+                out.add('modes=${modes.length} k=$k $f');
+              }
+            }
+          }
+        }
+      } finally {
+        nonceGap = kNonceGap;
+        dir.deleteSync(recursive: true);
+      }
+      expect(out, isEmpty, reason: out.take(5).join('\n'));
+    }, timeout: const Timeout(Duration(minutes: 20)));
+    test('F-267: a power cut at every write keeps a prefix, and a second cut too',
+        () async {
+      // Java UnsyncedCutTest.aPowerCutKeepsAPrefixAndASecondCutToo: seed 0
+      // (plain), os, small segments so tails are freed and cut; verify finds
+      // any tree-1 extent past page_count or a cut below a tree-1 page.
+      final keep = (_modes, _vlogBytes);
+      // Two entries, both os: the harness then checks the replay up to the
+      // reopened visible_seq (a power cut returns os commits to S, 01 §2.2).
+      _modes = const [Durability.os, Durability.os];
+      _vlogBytes = 16 << 10;
+      final dir = Directory.systemTemp.createTempSync('fault-');
+      final out = <String>[];
+      try {
+        final dry = '${dir.path}/dry.cryptand';
+        final d = await _create(dry, false);
+        Faults.arm(dry, Plan());
+        await _workload(d.engine, 0);
+        final writes = Faults.counts(dry).$1;
+        Faults.disarm(dry);
+        _abandon(d);
+        for (var k = 0; k < writes; k++) {
+          if (await _one(dir, 'f267-$k', 0, (c, rng) => Plan()..crashAtWrite = k,
+                  twice: true)
+              case final f?) {
+            out.add('k=$k $f');
+          }
+        }
+      } finally {
+        _modes = keep.$1;
+        _vlogBytes = keep.$2;
+        dir.deleteSync(recursive: true);
+      }
+      expect(out, isEmpty, reason: out.take(5).join('\n'));
+    }, timeout: const Timeout(Duration(minutes: 20)));
+    test('F-264: a kill never splits a batch larger than the memtable cap',
+        () async {
+      _memEntries = 8; // batches run to 40 writes
+      await _check('kill-cap', (c, rng) => Plan(), kill: true);
+      await _check('cut-cap', (c, rng) => Plan());
+    }, timeout: const Timeout(Duration(minutes: 10)));
+  });
 
   test('fsync EIO, then a power cut', () async {
     await _check('eio', (c, rng) => Plan()..eioAtSync = _below(rng, c.$2));

@@ -161,8 +161,14 @@ extension EngineVerify on Engine {
     }
 
     _checkDisjointness(f, byLevel);
-    _checkLocalityDebt(f);
     _checkPageAccounting(f, claims);
+    // 04 §11 invariant 11 (16841d6): the file cannot say whether no eligible
+    // victim existed or the last commit alone carried it over: a warning.
+    final (used, bound, _, _) = spaceState;
+    if (used > bound) {
+      f.add(Finding('11.11', 'used $used B > space_bound $bound B',
+          kind: FindingClass.warning));
+    }
     return VerifyReport(f, segs, entries);
   }
 
@@ -566,18 +572,5 @@ extension EngineVerify on Engine {
       }
     }
     return f;
-  }
-
-  /// §11.11 — `locality_debt` is at or below `locality_debt_pct`.
-  void _checkLocalityDebt(List<Finding> f) {
-    final debt = vlog.localityDebt * 100;
-    if (debt > localityDebtPct) {
-      // F-141: a bound the format permits exceeding (§6.9 holds it only
-      // when not under write pressure), so a warning, as Rust and Java.
-      f.add(Finding('11.11',
-          'locality_debt ${debt.toStringAsFixed(1)}% exceeds '
-          'locality_debt_pct $localityDebtPct%',
-          kind: FindingClass.warning));
-    }
   }
 }

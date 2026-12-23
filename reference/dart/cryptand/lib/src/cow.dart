@@ -41,14 +41,31 @@ abstract interface class FileHook {
 
 FileHook? fileHook;
 
+/// Bytes written per kind (bench diagnostics, tool/p2.dart); [writeKind]
+/// is set around the writer's own call sites.
+final Map<String, int> writeTally = {};
+String writeKind = 'cow';
+
+/// 10 §7 `sync_window`: bytes written to each file, superblocks excluded.
+final Expando<int> _written = Expando();
+int bytesWrittenTo(RandomAccessFile f) => _written[f] ?? 0;
+
 void fileWrite(RandomAccessFile f, int pos, List<int> bytes) {
   fileHook?.beforeWrite(f, pos, bytes);
+  writeTally[writeKind] = (writeTally[writeKind] ?? 0) + bytes.length;
+  if (writeKind != 'superblock') {
+    _written[f] = bytesWrittenTo(f) + bytes.length;
+  }
   f
     ..setPositionSync(pos)
     ..writeFromSync(bytes);
 }
 
+/// Every fsync this process issued (tool/p2.dart reports it).
+int fileSyncs = 0;
+
 void fileSync(RandomAccessFile f) {
+  fileSyncs++;
   fileHook?.beforeSync(f);
   f.flushSync();
 }
@@ -175,8 +192,7 @@ final class PageStore {
   int _pageCount = 0;
 
   /// §6's free tree, in memory. Keyed `(commit_id, start_page)`.
-  final SplayTreeMap<(int, int), int> _free = SplayTreeMap((a, b) =>
-      a.$1 != b.$1 ? a.$1.compareTo(b.$1) : a.$2.compareTo(b.$2));
+  final _FreeMap _free = _FreeMap();
 
   /// §6's reclamation rule: "an extent freed at `commit_id = N` may be
   /// reallocated once `N <= min_retained_commit`". Until a caller sets this,
@@ -186,6 +202,17 @@ final class PageStore {
   /// The commit a `free()` is attributed to. Starts at 1 for the same reason
   /// [Engine.commitId] does: commit 0 is the empty database nothing wrote.
   int commitId = 1;
+
+  /// 01 §6 (CFF 2.0): S, the last synced superblock's commit_id. Nothing S
+  /// references — an extent tagged at or above it — is reused until a later
+  /// synced superblock, so a power cut can always fall back to S. In sync
+  /// mode it equals the published id, which the `commitId - 1` guard already
+  /// covers. Unbounded in memory, where nothing survives a cut.
+  int syncedCommit = 1 << 62;
+
+  /// The next commit is synced: a vector-region byte was written since the
+  /// last synced superblock (09 §6), or a nonce raise ran mid-commit (F-266).
+  bool syncNext = false;
 
   /// §5.2's page cipher. `null` on an unencrypted database.
   PageCrypto? crypto;
@@ -230,7 +257,19 @@ final class PageStore {
   /// tree (F-220) is one reused under a reader.
   Uint8List readBound(int pageId, int nonce, {int? treeId}) {
     final raw = readClear(pageId);
-    final h = PageHeader.read(raw, pageId: pageId);
+    final PageHeader h;
+    try {
+      h = PageHeader.read(raw, pageId: pageId);
+    } on CorruptionException {
+      // A linked page now zero, under a reader's snapshot: freed, cut off the
+      // file and regrown since (F-220), not damage.
+      if (readCeiling != null && raw.every((b) => b == 0)) {
+        throw CorruptionException(
+            'page $pageId is zero: reclaimed under this reader (13 §8): reopen',
+            pageId: pageId);
+      }
+      rethrow;
+    }
     readNonce = h.nonce;
     // Tampering (a replayed write) is reported as such before anything else.
     checkNonce(pageId, nonce);
@@ -370,9 +409,14 @@ final class PageStore {
   /// Allocation order is §6's: "best-fit from the free tree among extents with
   /// `commit_id <= min_retained_commit`; failing that, extend the file at
   /// `page_count`."
+  /// Allocation log for the cross-engine order check (Rust alloc_trace).
+  List<(int, int)>? allocTrace;
+
   int allocExtent(int pages) {
     final at = _allocExtent(pages);
+    allocTrace?.add((at, pages));
     _unpublished[at] = pages;
+    _allocS[at] = syncedCommit;
     return at;
   }
 
@@ -383,7 +427,22 @@ final class PageStore {
   final Map<int, int> _unpublished = {};
 
   /// A superblock naming everything allocated so far is durable.
-  void published() => _unpublished.clear();
+  void published() {
+    _unpublished.clear();
+    _allocS.removeWhere((k, _) => !held.containsKey(k));
+  }
+
+  /// 01 §6 (ceff981d): unpublished extents, start -> S when allocated.
+  final Map<int, int> _allocS = {};
+
+  /// Whether the next superblock is the first to name an extent whose writing
+  /// began before S: it MUST then be synced (01 §6). Value-log segments are
+  /// exempt (S's watermark separates their bytes): see [exemptFromSync].
+  bool get namesAcrossSync => _allocS.entries
+      .any((e) => e.value < syncedCommit && !held.containsKey(e.key));
+
+  /// 01 §6: a value-log segment's appends are exempt from the spanning rule.
+  void exemptFromSync(int start) => _allocS.remove(start);
 
   int _allocExtent(int pages) {
     if (lowFirst) {
@@ -405,7 +464,11 @@ final class PageStore {
       // prefix and the first one past it ends the search. `continue` walked
       // every unreclaimable extent on each allocation: quadratic in a
       // session's frees (4000 vector puts with early write-backs, 206 s).
-      if (e.key.$1 > minRetainedCommit || e.key.$1 >= commitId - 1) break;
+      if (e.key.$1 > minRetainedCommit ||
+          e.key.$1 >= commitId - 1 ||
+          e.key.$1 >= syncedCommit) {
+        break;
+      }
       if (e.value >= pages && e.value < bestPages) {
         bestKey = e.key;
         bestPages = e.value;
@@ -438,7 +501,11 @@ final class PageStore {
   int? allocBelow(int pages, int limit) {
     (int, int)? best;
     for (final e in _free.entries) {
-      if (e.key.$1 > minRetainedCommit || e.key.$1 >= commitId - 1) continue;
+      if (e.key.$1 > minRetainedCommit ||
+          e.key.$1 >= commitId - 1 ||
+          e.key.$1 >= syncedCommit) {
+        continue;
+      }
       if (e.value >= pages &&
           e.key.$2 < limit &&
           (best == null || e.key.$2 < best.$2)) {
@@ -469,6 +536,35 @@ final class PageStore {
     _pageCount = top;
   }
 
+  /// 01 §6 tail truncation (CFF 2.0, F-261): while the extent ending at
+  /// `page_count` is free and reclaimable, lower `page_count` past it.
+  /// Whether [page] lies in a free extent (01 §2.2's "free in S's tree 1").
+  bool isFreePage(int page) {
+    final start = _free.byStart.lastKeyBefore(page + 1);
+    if (start == null) return false;
+    final k = _free.byStart[start]!;
+    return page < start + _free[k]!;
+  }
+
+  void cutFreeTail() {
+    while (true) {
+      // F-199: the extent ending at page_count is the one with the highest
+      // start, found through [_FreeMap.byStart] rather than a scan.
+      final last = _free.byStart.lastKey();
+      if (last == null) return;
+      final k = _free.byStart[last]!;
+      if (k.$2 + _free[k]! != _pageCount ||
+          k.$1 > minRetainedCommit ||
+          k.$1 >= commitId - 1 ||
+          k.$1 >= syncedCommit) {
+        return;
+      }
+      _free.remove(k);
+      _pageCount = k.$2;
+      if (file == null) _pages.length = _pageCount;
+    }
+  }
+
   void truncateFile() => file?.truncateSync(_pageCount * pageSize);
 
   /// F-163 (F-080's Rust `take_for_free_tree`): the lowest reclaimable
@@ -477,7 +573,11 @@ final class PageStore {
   (int, int, int)? takeForFreeTree(int pages) {
     (int, int)? best;
     for (final e in _free.entries) {
-      if (e.key.$1 > minRetainedCommit || e.key.$1 >= commitId - 1) continue;
+      if (e.key.$1 > minRetainedCommit ||
+          e.key.$1 >= commitId - 1 ||
+          e.key.$1 >= syncedCommit) {
+        continue;
+      }
       if (e.value > pages && (best == null || e.key.$2 < best.$2)) {
         best = e.key;
       }
@@ -499,6 +599,7 @@ final class PageStore {
     final start = _pageCount;
     _grow(1);
     _unpublished[start] = 1;
+    _allocS[start] = syncedCommit;
     return start;
   }
 
@@ -515,12 +616,11 @@ final class PageStore {
     if (file!.lengthSync() < want) file!.truncateSync(want);
   }
 
+  /// A reused page starts blank in memory. On a file it is left as it was:
+  /// every reader is bounded by what was written since (a segment's `bytes`,
+  /// a node's link), and zeroing doubled every value-log byte (F-254).
   void _zero(int pageId) {
-    if (file == null) {
-      _pages[pageId] = Uint8List(pageSize);
-    } else {
-      fileWrite(file!, pageId * pageSize, Uint8List(pageSize));
-    }
+    if (file == null) _pages[pageId] = Uint8List(pageSize);
   }
 
   /// §6 — records a freed extent under the last *published* `commit_id`
@@ -530,7 +630,30 @@ final class PageStore {
   void freeExtent(int startPage, int pages) {
     if (startPage < 2 || pages <= 0) return;
     final fresh = _unpublished.remove(startPage) == pages;
-    _free[(fresh ? 0 : commitId - 1, startPage)] = pages;
+    _allocS.remove(startPage);
+    // 01 §6 (ceff981d): on a file, an extent allocated and freed between two
+    // superblocks was written, so it too waits for the next synced one (§2.2
+    // needs every place written at most once between syncs).
+    _free[(fresh && file == null ? 0 : commitId - 1, startPage)] = pages;
+  }
+
+  /// 01 §6 (CFF 2.0): placed but unpublished job outputs, start page ->
+  /// (commit tag, pages). Written into tree 1 as free; never allocated here.
+  final Map<int, (int, int)> held = {};
+
+  /// 04 §6.2 / 01 §6 exception: pages a value-log seal trims are reclaimable
+  /// in the same commit (no snapshot reads past `bytes`); at the file end they
+  /// are cut off at once, so the next allocation reuses them.
+  void freeTrimmed(int startPage, int pages, int segStart) {
+    if (pages <= 0) return;
+    final u = _unpublished[segStart];
+    if (u != null) _unpublished[segStart] = startPage - segStart;
+    if (startPage + pages == _pageCount) {
+      _pageCount = startPage;
+      if (file == null) _pages.length = startPage;
+      return;
+    }
+    _free[(0, startPage)] = pages;
   }
 
   void free(int pageId) {
@@ -545,7 +668,8 @@ final class PageStore {
   /// allocation grew the file, and tree 1 (rebuilt at the end of the file
   /// each commit) grew with the list.
   void coalesceReclaimable() {
-    bool ok((int, int) k) => k.$1 <= minRetainedCommit && k.$1 < commitId - 1;
+    bool ok((int, int) k) =>
+        k.$1 <= minRetainedCommit && k.$1 < commitId - 1 && k.$1 < syncedCommit;
     final runs = [
       for (final e in _free.entries)
         if (ok(e.key)) (e.key.$2, e.key.$2 + e.value, e.key.$1)
@@ -1316,6 +1440,16 @@ final class CowTree {
   (int, int) _write(_Node n) => _writeAt(store.alloc(), n);
 
   (int, int) _writeAt(int id, _Node n) {
+    final k = writeKind;
+    if (k == 'cow') writeKind = 'cow-tree$treeId';
+    try {
+      return _writeAt2(id, n);
+    } finally {
+      writeKind = k;
+    }
+  }
+
+  (int, int) _writeAt2(int id, _Node n) {
     store.write(
         id,
         encodeNodePage(
@@ -1408,6 +1542,26 @@ final class CowTree {
   /// against the free tree and report leaks (neither reachable nor free) and
   /// double-allocations". A verifier cannot do that without asking each tree
   /// which pages it holds, and there was no way to ask.
+  /// 01 §2.2: the pages reachable from the root, descending only into pages
+  /// [descend] accepts (the "new" ones); each is loaded, so checked.
+  Iterable<int> pagesWhere(bool Function(int) descend) sync* {
+    _published();
+    if (root == 0 || !descend(root)) return;
+    final todo = [_rootLink];
+    final seen = <int>{};
+    while (todo.isNotEmpty) {
+      final link = todo.removeLast();
+      _visit(seen, link.$1); // a cycle is corruption
+      yield link.$1;
+      final n = _load(link);
+      if (n.isLeaf) continue;
+      for (var i = 0; i < n.count; i++) {
+        final c = _Node.link(n.payloads[i]);
+        if (descend(c.$1)) todo.add(c);
+      }
+    }
+  }
+
   Iterable<int> reachablePages() sync* {
     _published();
     if (root == 0) return;
@@ -2105,3 +2259,49 @@ final class _Posix {
 /// Unsigned 64-bit `a > b` (commit ids are `u64`, Dart `int` is signed).
 bool _gtU64(int a, int b) => (a ^ _signBit) > (b ^ _signBit);
 const int _signBit = -0x8000000000000000;
+
+/// The free list keyed `(commit_id, start_page)`, with an index by start page
+/// so [PageStore.cutFreeTail] finds the tail extent without a scan (F-199).
+final class _FreeMap extends MapBase<(int, int), int> {
+  final SplayTreeMap<(int, int), int> _m = SplayTreeMap((a, b) =>
+      a.$1 != b.$1 ? a.$1.compareTo(b.$1) : a.$2.compareTo(b.$2));
+
+  final SplayTreeMap<int, (int, int)> byStart = SplayTreeMap();
+
+  @override
+  int? operator [](Object? key) => _m[key];
+
+  @override
+  void operator []=((int, int) key, int value) {
+    _m[key] = value;
+    byStart[key.$2] = key;
+  }
+
+  @override
+  int? remove(Object? key) {
+    final v = _m.remove(key);
+    if (v != null && key is (int, int)) byStart.remove(key.$2);
+    return v;
+  }
+
+  @override
+  void clear() {
+    _m.clear();
+    byStart.clear();
+  }
+
+  @override
+  Iterable<(int, int)> get keys => _m.keys;
+
+  @override
+  Iterable<MapEntry<(int, int), int>> get entries => _m.entries;
+
+  @override
+  Iterable<int> get values => _m.values;
+
+  @override
+  void removeWhere(bool Function((int, int) key, int value) test) {
+    _m.removeWhere(test);
+    byStart.removeWhere((_, k) => !_m.containsKey(k));
+  }
+}

@@ -93,7 +93,7 @@ void main() {
     });
 
     test('a scan honours the snapshot too', () async {
-      final e = Engine(memtableEntries: 50, vlogMin: 1024);
+      final e = Engine(memtableEntries: 50, inlineMax: 1024);
       for (var i = 0; i < 20; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -116,7 +116,7 @@ void main() {
       // that, a long-running reader's next lookup returns a NEWER row than its
       // own snapshot -- the same class of wrong answer as resolving a point
       // read by segment order.
-      final e = Engine(memtableEntries: 10, vlogMin: 1024);
+      final e = Engine(memtableEntries: 10, inlineMax: 1024);
       await e.put(tree, const CNitriteId(1), doc(dict, 1));
       await e.flush();
       final s = e.snapshot();
@@ -142,7 +142,7 @@ void main() {
       // versions the tombstone hides cannot be dropped, so dropping the
       // tombstone alone would resurrect them for every reader at or after the
       // delete."
-      final e = Engine(memtableEntries: 10, vlogMin: 1024);
+      final e = Engine(memtableEntries: 10, inlineMax: 1024);
       await e.put(tree, const CNitriteId(1), doc(dict, 1));
       await e.flush();
       final s = e.snapshot();
@@ -175,7 +175,7 @@ void main() {
     });
 
     test('pinned space is reported, and the warning has a threshold', () async {
-      final e = Engine(memtableEntries: 100, vlogMin: 128)
+      final e = Engine(memtableEntries: 100, inlineMax: 128)
         ..snapshotPinWarningBytes = 1024;
       for (var i = 0; i < 300; i++) {
         await e.put(tree, CNitriteId(i % 20), doc(dict, i));
@@ -327,7 +327,7 @@ void main() {
       // sealing per commit gives a database one value-log run per commit — the
       // surplus section 6.9 bounds — and a freshly written 400-document
       // database read 45 % locality debt against a 20 % bound.
-      final e = Engine(memtableEntries: 1000, vlogMin: 64);
+      final e = Engine(memtableEntries: 1000, inlineMax: 64);
       for (var i = 0; i < 50; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -399,7 +399,7 @@ void main() {
       final e = Engine(memtableEntries: 100);
       final names = e.bounds.map((b) => b.name).toList();
       expect(names, contains('l0_segment_count'));
-      expect(names, contains('memtable_entries'));
+      expect(names, contains('memtable_bytes'));
       expect(names, contains('vlog_space_amplification'));
       expect(names, contains('locality_debt'));
       expect(e.backpressure.delayMs, 0);

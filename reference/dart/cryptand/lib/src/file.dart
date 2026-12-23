@@ -28,7 +28,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'bytes.dart';
-import 'catalog.dart' show IndexType;
+import 'catalog.dart' show IndexType, TreeKind;
 import 'cke.dart';
 import 'crc32c.dart';
 import 'container.dart';
@@ -42,6 +42,7 @@ import 'errors.dart';
 import 'profile.dart';
 import 'rtree.dart' show RTreeNode;
 import 'security.dart';
+import 'segment.dart' show ValueKind, parseInternalKey;
 import 'txn.dart';
 import 'value.dart';
 import 'vlog.dart';
@@ -51,6 +52,9 @@ import 'vlog.dart';
 /// engine rather than stored on it because keyslots are file-level state: an
 /// in-memory engine has none.
 final Expando<Uint8List> _keyslots = Expando('cryptand keyslots');
+
+/// 14 §8.3 conversion phase per engine: 0 value log, 1 segments, 2 finish.
+final Expando<int> _convPhase = Expando('cryptand conversion phase');
 
 /// The writer handles this process holds, by resolved path (01 §10).
 final Map<String, RandomAccessFile> _writers = {};
@@ -115,21 +119,65 @@ abstract final class DatabaseFile {
 
   /// M5 step 5, Rust `Engine::commit` step G: [Engine.commit] has written and
   /// synced the data; write the trees, sync them, write the superblock to
-  /// the slot `commit_id`'s parity names, and sync again. The other slot
-  /// keeps the previous commit for a crash in between.
+  /// the slot not holding S, the last synced superblock (01 §1, CFF 2.0),
+  /// and sync again if the commit is synced. S's slot is never overwritten,
+  /// so a crash in between leaves it intact.
   static void _publishInPlace(Database db) {
     final e = db.engine;
     final store = e.store;
     final raf = store.file!;
-    final sb = _superblock(db, achieved: e.durabilityAchieved);
+    var sb = _superblock(db, achieved: e.durabilityAchieved);
+    // 10 §7: `w` read after this commit's own tree pages are written, just
+    // before the superblock, so no commit passes the window unsynced.
+    if (e.durabilityAchieved.code < Durability.sync.code && e.syncWindowDue) {
+      e.durabilityAchieved = Durability.sync;
+      sb = _superblock(db, achieved: Durability.sync);
+    }
+    while (sb.commitId <= e.slotCeiling) {
+      // F-266: a nonce raise ran while the trees were written (the rebuild
+      // writes pages too, so it can happen again: loop). This commit
+      // takes the next id above it, synced: its earlier pages carry an id
+      // at or below the raise's, which 01 §2.2 would reject in an unsynced U.
+      e
+        ..commitId = e.slotCeiling + 1
+        ..durabilityAchieved = Durability.sync;
+      sb = _superblock(db, achieved: Durability.sync);
+    }
     final image = sb.encode();
     sealSuperblock(image, e.keys);
     final want = store.pageCount * store.pageSize;
     if (raf.lengthSync() < want) raf.truncateSync(want);
+    final prevPages = e.superblock?.pageCount ?? 0;
     final durable = e.durabilityAchieved == Durability.sync;
     if (durable) store.sync();
-    fileWrite(raf, sb.commitId.isOdd ? 0 : store.pageSize, image);
-    if (durable) store.sync();
+    // 01 §1 (CFF 2.0): the slot not holding S; unsynced commits overwrite it.
+    final slot = 1 - e.syncedSlot;
+    final k = writeKind;
+    writeKind = 'superblock';
+    try {
+      fileWrite(raf, slot * store.pageSize, image);
+    } finally {
+      writeKind = k;
+    }
+    if (durable) {
+      store.sync();
+      e
+        ..syncedSlot = slot
+        ..writtenAtSync = bytesWrittenTo(raf);
+      store..syncedCommit = sb.commitId..syncNext = false;
+    }
+    // 01 §6 (F-261): the filesystem sees the cut once a synced superblock
+    // names it, and never below the other slot's page_count, so a torn
+    // newest slot falls back to a superblock whose pages are all in the file.
+    // CFF 2.0: the other slot holds S, the last synced superblock.
+    final other = durable ? e.syncedPageCount : prevPages;
+    final keep =
+        (other > store.pageCount ? other : store.pageCount) * store.pageSize;
+    if (durable && raf.lengthSync() > keep) raf.truncateSync(keep);
+    if (durable) {
+      e.syncedPageCount = sb.pageCount;
+      e.syncedSuperblocks++;
+    }
     // The nonce floor rewrites both slots from this, so it must be the latest.
     e.superblock = sb;
   }
@@ -207,16 +255,24 @@ abstract final class DatabaseFile {
       store.free(p);
     }
     store.coalesceReclaimable();
+    // 01 §6: the first commit after an output is placed lists it as free.
+    for (final r in e.unpublishedOutputs) {
+      store.held.putIfAbsent(r.startPage, () => (store.commitId - 1, r.pages));
+    }
+    (Uint8List, Uint8List) row(int commit, int start, int pages) => (
+          encodeKey(CArray([
+            CInt.of(NumType.u64, commit),
+            CInt.of(NumType.u64, start),
+          ])),
+          encodeValue(CDoc({'pages': CInt.of(NumType.u32, pages)}))
+        );
     List<(Uint8List, Uint8List)> rows() => [
           for (final x in store.freeExtents)
-            (
-              encodeKey(CArray([
-                CInt.of(NumType.u64, x.commitId),
-                CInt.of(NumType.u64, x.startPage),
-              ])),
-              encodeValue(CDoc({'pages': CInt.of(NumType.u32, x.pages)}))
-            )
+            row(x.commitId, x.startPage, x.pages),
+          for (final h in store.held.entries) row(h.value.$1, h.key, h.value.$2),
         ]..sort((a, b) => compareKeys(a.$1, b.$1));
+    // 01 §6 (F-261): the free reclaimable tail goes before tree 1 records it.
+    store.cutFreeTail();
     // F-163 (Rust F-080): tree 1 goes into an extent taken off the list
     // before the snapshot; fresh end-of-file pages grew the file each save.
     final need = free.pagesNeeded(rows());
@@ -233,7 +289,7 @@ abstract final class DatabaseFile {
       pageSize: store.pageSize,
       commitId: e.commitId,
       pageCount: store.pageCount,
-      visibleSeq: e.visibleSeq,
+      visibleSeq: e.superblockVisibleSeq,
       nextSeq: e.nextSeq,
       catalogRoot: db.catalogRoot,
       freelistRoot: e.freelist.root,
@@ -257,7 +313,8 @@ abstract final class DatabaseFile {
       nextVlogSegmentId: e.vlog.nextId,
       databaseUuid: e.databaseUuid,
       minRetainedCommit: e.minRetainedCommit,
-      minRetainedSeq: e.minRetainedSeq,
+      // 10 §1: never above the superblock's visible_seq.
+      minRetainedSeq: math.min(e.minRetainedSeq, e.superblockVisibleSeq),
       // §7 of `spec/10-transactions.md`: record what was **performed**;
       // claiming more than that is the one thing §7 forbids.
       durabilityAchieved: achieved.code,
@@ -281,13 +338,22 @@ abstract final class DatabaseFile {
       featuresOptional: e.featuresOptional,
       nextNonce: e.nonces?.publishedWatermark ?? 0,
       keyslots: keyslots ?? _keyslots[db.engine],
-      vlogMin: e.vlogMin,
+      inlineMax: e.inlineMax,
       l0Trigger: e.levels.l0Trigger,
       tierWidth: e.levels.tierWidth,
       overlapBound: e.levels.overlapBound,
+      fanout: e.levels.fanout,
       vlogSegmentBytes: e.vlog.segmentBytes,
-      vlogSpaceTargetPct: e.vlogSpaceTargetPct,
-      localityDebtPct: e.localityDebtPct,
+      spaceBudgetPct: e.spaceBudgetPct,
+      valueCodec: e.vlog.valueCodec,
+      segmentTargetBytes: e.segmentTargetBytes ?? e.profile.segmentTargetBytes,
+      maintPace: e.maintPace ?? e.profile.maintPace,
+      compactionJobs: e.compactionJobs,
+      filterBitsUpper: e.filterBitsUpper,
+      filterBitsLast: e.filterBitsLast,
+      readaheadWindow: e.readaheadWindow,
+      memtableShards: e.memtableShards,
+      liveKeyBytes: e.liveKeyBytes,
       writerId: writerId ?? e.writerId,
       // Set once at creation and carried, as Rust and Java do.
       createdUtcMs: e.superblock?.createdUtcMs ??
@@ -314,15 +380,15 @@ abstract final class DatabaseFile {
     required List<int> credential,
     int kdf = Keyslot.kdfArgon2id,
     Profile profile = Profile.desktop,
-    int memtableEntries = 4096,
+    int? memtableEntries,
     int tCost = 3,
     int mCostKib = 65536,
     int parallelism = 1,
     String label = 'keyslot 0',
     int? vlogSegmentBytes,
-    int? vlogMin,
+    int? inlineMax,
   }) async {
-    vlogMin ??= profile.vlogMin;
+    inlineMax ??= profile.inlineMax;
     final uuid = randomBytes(16);
     uuid[6] = (uuid[6] & 0x0F) | 0x40;
     uuid[8] = (uuid[8] & 0x3F) | 0x80;
@@ -336,7 +402,7 @@ abstract final class DatabaseFile {
     final e = Engine(
         pageSize: profile.pageSize,
         memtableEntries: memtableEntries,
-        vlogMin: vlogMin,
+        inlineMax: inlineMax,
         // The profile's value unless the caller names one. A value-log segment
         // extent is *preallocated*, so `mobile`'s 4 MiB is 4 MiB of file for
         // one separated value — which is right for a device and wrong for a
@@ -354,7 +420,7 @@ abstract final class DatabaseFile {
       pageCount: 2,
       profile: profile,
       pageCodec: profile.pageCodec,
-      vlogMin: vlogMin,
+      inlineMax: inlineMax,
       cipher: 1,
       featuresRequired: (1 << Feature.core) | (1 << Feature.cipher),
       databaseUuid: uuid,
@@ -410,15 +476,30 @@ abstract final class DatabaseFile {
     // the store-metadata attributes. Building it first would leave those pages
     // in the clear for the life of the file: §8.3's conversion mixture, on a
     // database nobody converted.
+    var atCreate = true;
     e
       ..superblock = sb
       ..installKeys(
           ring,
-          NonceAllocator.open(
-              0,
-              (floor) => _publishNonceFloor(raf, e.superblock!, ring, floor)));
+          NonceAllocator.open(0, (floor) {
+            // The first floor goes in both slots of the new file; every later
+            // raise is rule 3's, one synced slot (F-266).
+            if (atCreate) {
+              atCreate = false;
+              _publishNonceFloor(raf, e.superblock!, ring, floor);
+            } else {
+              _raiseNonce(raf, e, ring, floor);
+            }
+          }));
     final db = Database(engine: e);
-    e.publisher = (_) => _publishInPlace(db);
+    // Both slots hold the first superblock, synced (01 §2.2: it MUST be).
+    e
+      ..syncedPageCount = sb.pageCount
+      ..slotCeiling = sb.commitId
+      ..writtenAtSync = bytesWrittenTo(raf)
+      ..store.syncedCommit = sb.commitId
+      ..publisher = ((_) => _publishInPlace(db))
+      ..releaseTail = () => _releaseTail(raf, e);
     _attachWriter(e, path);
     return db;
   }
@@ -560,11 +641,11 @@ abstract final class DatabaseFile {
       throw const UnsupportedFeatureException(
           'rotateMasterKey() does not re-seal vector regions');
     }
-    // A quiet, durable state: memtable flushed, value-log segments sealed;
-    // close()'s own steps, so the live pages can be read before the handle goes.
+    // 13 §5: one ordinary sync commit, then close()'s own steps (10 §10: no
+    // maintain() after the seal), so the live pages can be read before the
+    // handle goes.
     e.commitSync();
-    e.vlog.sealOpen();
-    e.commitSync();
+    e.closeSteps();
     // F-143: as Rust, only live pages must open under the old key. A dead
     // page may be sealed under a master key since replaced by
     // decrypt-then-encrypt; it is re-sealed only if it opens.
@@ -668,16 +749,21 @@ abstract final class DatabaseFile {
           final body = r.position, crcAt = body + len - 4;
           final next = body + len;
           // F-132: a converting file's plaintext records stay as they are.
-          if (crc32c(raw, body, crcAt) != bd.getUint32(crcAt, Endian.little)) {
+          if (crc32cSeeded(v.crcSeed, raw, body, crcAt) !=
+              bd.getUint32(crcAt, Endian.little)) {
             final counter = bd.getUint64(body, Endian.little);
             final treeId = bd.getUint32(body + 8, Endian.little);
+            final seq = bd.getUint64(body + 12, Endian.little);
+            final rflags = raw[body + 20];
             final pt = decryptVlogRecord(
                 keys: old,
                 segmentId: v.id,
                 recordOffset: off,
                 treeId: treeId,
+                seq: seq,
+                rflags: rflags,
                 nonceCounter: counter,
-                ciphertext: Uint8List.sublistView(raw, body + 12, crcAt - 16),
+                ciphertext: Uint8List.sublistView(raw, body + 21, crcAt - 16), // 04 §6.2: + seq, rflags
                 tag: Uint8List.sublistView(raw, crcAt - 16, crcAt));
             if (pt == null) {
               throw CorruptionException(
@@ -688,12 +774,15 @@ abstract final class DatabaseFile {
                 segmentId: v.id,
                 recordOffset: off,
                 treeId: treeId,
+                seq: seq,
+                rflags: rflags,
                 nonceCounter: counter,
                 body: pt);
             raw
-              ..setRange(body + 12, crcAt - 16, c.ciphertext)
+              ..setRange(body + 21, crcAt - 16, c.ciphertext)
               ..setRange(crcAt - 16, crcAt, c.tag);
-            bd.setUint32(crcAt, crc32c(raw, body + 8, crcAt), Endian.little);
+            bd.setUint32(
+                crcAt, crc32cSeeded(v.crcSeed, raw, body + 8, crcAt), Endian.little);
             write(base + off, Uint8List.sublistView(raw, off, next));
           }
           off = next;
@@ -834,12 +923,53 @@ abstract final class DatabaseFile {
       // 13 §8: a reader pins its superblock before it reads a page of it.
       Superblock? pinned;
       if (readOnly) (mp, pinned) = _attachReader(raf, path);
+      // 01 §2.1 step 3 (CFF 2.0): an unsynced newest superblock U is used only
+      // if it passes §2.2 against S; a reader joining a writer skips it.
+      var sSlot = 0;
+      Superblock? s;
+      var fellBack = false;
+      var ceiling = 0;
+      if (!readOnly) {
+        final (newest, a, b) = _readSlots(raf);
+        ceiling = [a?.commitId ?? 0, b?.commitId ?? 0].reduce(math.max);
+        final uSlot = newest.commitId == a?.commitId ? 0 : 1;
+        final other = uSlot == 0 ? b : a;
+        if (newest.durabilityAchieved >= Durability.sync.code) {
+          (s, sSlot) = (newest, uSlot);
+        } else {
+          final sValid = other != null &&
+              other.durabilityAchieved >= Durability.sync.code &&
+              other.commitId < newest.commitId;
+          if (_unsyncedHolds(raf, path, key, newest, sValid ? other : null)) {
+            (s, sSlot) = sValid ? (other, 1 - uSlot) : (newest, uSlot);
+          } else if (sValid) {
+            (s, sSlot, pinned, fellBack) = (other, 1 - uSlot, other, true);
+          } else {
+            throw const CorruptionException('01 §2.2: the unsynced superblock '
+                'fails its check and no synced superblock is left');
+          }
+        }
+      }
       final db = _openOn(raf, path, key, readOnly: readOnly, pinned: pinned);
+      if (s != null) {
+        final e = db.engine
+          ..syncedSlot = sSlot
+          ..syncedPageCount = s.pageCount
+          ..slotCeiling = ceiling
+          ..writtenAtSync = bytesWrittenTo(raf);
+        e.store.syncedCommit = s.commitId;
+        if (e.nonces != null) {
+          _sessionSuperblock(raf, e);
+        } else if (fellBack) {
+          e.jumpPublish(); // 10 §2 F: after a fall-back
+        }
+      }
       if (mp != null) {
         db.engine
           ..multiproc = mp
           ..currentFloor = () => _readSuperblock(raf).minRetainedCommit;
       } else if (!readOnly) {
+        db.engine.releaseTail = () => _releaseTail(raf, db.engine);
         _attachWriter(db.engine, path);
       }
       return db
@@ -854,9 +984,128 @@ abstract final class DatabaseFile {
     }
   }
 
+  /// 01 §2.2: whether the unsynced superblock [u] holds against [s], the last
+  /// synced one (null: none valid, so every location reachable is checked).
+  /// Only what was written after S is read: pages at "new" locations (free in
+  /// S's tree 1 or at or past its page_count) must pass checksum/tag and carry
+  /// S < commit_id <= U; new value-log bytes must parse; a VLOG pointer into
+  /// them must resolve to its own key and seq. Dart writes no blobs.
+  static bool _unsyncedHolds(RandomAccessFile raf, String path, List<int>? key,
+      Superblock u, Superblock? s) {
+    try {
+      final udb = _openOn(raf, path, key, readOnly: true, pinned: u);
+      final ue = udb.engine;
+      final se = s == null
+          ? null
+          : _openOn(raf, path, key, readOnly: true, pinned: s).engine;
+      final lo = s?.commitId ?? 0;
+      bool isNew(int p) =>
+          se == null || p >= s!.pageCount || se.store.isFreePage(p);
+      bool pageOk(int p) {
+        final h = PageHeader.read(ue.store.readClear(p), pageId: p);
+        return h.commitId > lo && h.commitId <= u.commitId;
+      }
+
+      final trees = <CowTree>[
+        ue.manifest.tree,
+        ue.freelist,
+        ue.checkpoints.tree,
+        ue.changeFeed.tree,
+        ...ue.outerTrees.values,
+      ];
+      // Copy-on-write trees rooted in catalog descriptors, and the head page
+      // of a new vector region (09 §6: its other bytes are synced).
+      final rtrees = <(int, int)>[];
+      for (final (_, d) in udb.catalog.all) {
+        final root = d.root ?? 0;
+        if (d.kind == TreeKind.rtree && root != 0) {
+          rtrees.add((root, d.rootNonce));
+        } else if (d.kind == TreeKind.vectorGraph) {
+          trees.add(CowTree(ue.store,
+              treeId: d.treeId, root: root, rootNonce: d.rootNonce));
+          final r = (d.param('vector_region') as CInt?)?.magnitude.lo ?? 0;
+          if (r != 0 && isNew(r) && !pageOk(r)) return false;
+        }
+      }
+      while (rtrees.isNotEmpty) {
+        final (p, nonce) = rtrees.removeLast();
+        if (!isNew(p)) continue;
+        if (!pageOk(p)) return false;
+        final n = RTreeNode.decode(ue.store.readBound(p, nonce));
+        if (!n.isLeaf) {
+          for (final c in n.entries) {
+            rtrees.add((c.childPage, c.childNonce));
+          }
+        }
+      }
+      for (final t in trees) {
+        for (final p in t.pagesWhere(isNew)) {
+          if (!pageOk(p)) return false;
+        }
+      }
+      // Value-log bytes past S's watermark of a segment unsealed in S.
+      final from = <int, int>{}; // segment id -> first new offset
+      for (final seg in ue.vlog.segments.values) {
+        final raw = se == null ? null : _vlogWritten[se]?[seg.id];
+        var start = 0;
+        if (raw != null) {
+          final d = decodeValue(raw) as CDoc;
+          if ((d['sealed'] as CBool?)?.value ?? false) continue;
+          start = ((d['bytes']! as CInt).magnitude).lo;
+        } else if (!pageOk(seg.startPage)) {
+          return false;
+        }
+        from[seg.id] = start;
+        var off = VlogSegment.dataOffset + start;
+        while (off < VlogSegment.dataOffset + seg.bytes) {
+          off += seg.recordAt(off, crypto: ue.vlog.crypto).$1.len;
+        }
+      }
+      // New LSM segments: every page, and their pointers into new bytes.
+      for (final ref in ue.manifest.all) {
+        if (!isNew(ref.startPage)) continue;
+        for (var p = ref.startPage; p < ref.startPage + ref.pages; p++) {
+          if (!pageOk(p)) return false;
+        }
+        final c = ue.segment(ref).cursor()..seekFirst();
+        while (c.isValid) {
+          final rec = c.record();
+          // A new blob matches its pointer's crc32c (readBlob checks it).
+          if (rec.valueKind == ValueKind.blob &&
+              isNew(ByteData.sublistView(rec.value).getUint64(0, Endian.little))) {
+            ue.readBlob(rec.value);
+          }
+          if (rec.valueKind == ValueKind.vlog) {
+            final ptr = VlogPointer.decode(rec.value);
+            final f = from[ptr.segmentId];
+            if (f != null && ptr.offset >= VlogSegment.dataOffset + f) {
+              final k = parseInternalKey(c.key());
+              final r = ue.vlog.segments[ptr.segmentId]!
+                  .recordAt(ptr.offset, crypto: ue.vlog.crypto)
+                  .$2;
+              if (r.seq != k.seq ||
+                  r.treeId != k.treeId ||
+                  !_sameBytes(r.key, k.cke)) {
+                return false;
+              }
+            }
+          }
+          c.next();
+        }
+      }
+      return true;
+    } on CryptandException {
+      return false;
+    }
+  }
+
   /// `01-container.md` §2.1 steps 1-3: the valid slot with the greater
   /// `commit_id`.
-  static Superblock _readSuperblock(RandomAccessFile raf) {
+  static Superblock _readSuperblock(RandomAccessFile raf) => _readSlots(raf).$1;
+
+  /// [_readSuperblock], with both slots as decoded (null where invalid).
+  static (Superblock, Superblock?, Superblock?) _readSlots(
+      RandomAccessFile raf) {
     final fileLen = raf.lengthSync();
     final head = (1 << 16) + Sb.size;
     raf.setPositionSync(0);
@@ -891,9 +1140,12 @@ abstract final class DatabaseFile {
     if (fileLen < 2 * pageSize) {
       throw const CorruptionException('file is shorter than its two slots');
     }
-    return Superblock.open(
-      Uint8List.sublistView(bytes, 0, Sb.size),
-      Uint8List.sublistView(bytes, pageSize, pageSize + Sb.size),
+    final ra = Uint8List.sublistView(bytes, 0, Sb.size);
+    final rb = Uint8List.sublistView(bytes, pageSize, pageSize + Sb.size);
+    return (
+      Superblock.open(ra, rb),
+      Superblock.tryDecode(ra),
+      Superblock.tryDecode(rb)
     );
   }
 
@@ -964,7 +1216,7 @@ abstract final class DatabaseFile {
 
       final e = Engine(
         pageSize: sb.pageSize,
-        vlogMin: sb.vlogMin,
+        inlineMax: sb.inlineMax,
         levels: LevelPolicy(
           l0Trigger: sb.l0Trigger,
           tierWidth: sb.tierWidth,
@@ -972,9 +1224,9 @@ abstract final class DatabaseFile {
           levelCount: sb.levelCount,
           fanout: sb.fanout,
         ),
-        vlogSpaceTargetPct: sb.vlogSpaceTargetPct,
-        localityDebtPct: sb.localityDebtPct,
+        spaceBudgetPct: sb.spaceBudgetPct,
         vlogSegmentBytes: sb.vlogSegmentBytes,
+        segmentTargetBytes: sb.segmentTargetBytes, // F-257: 01 §2 offset 228
         store: store,
         manifestRoot: sb.manifestRoot,
         freelistRoot: sb.freelistRoot,
@@ -982,6 +1234,8 @@ abstract final class DatabaseFile {
         changefeedRoot: sb.changefeedRoot,
         rootNonces: sb.rootNonces,
       );
+      e.vlog.valueCodec = sb.valueCodec;
+      e.liveKeyBytes = sb.liveKeyBytes;
       e
         ..databaseUuid = Uint8List.fromList(sb.databaseUuid)
         ..restoreCounters(
@@ -995,6 +1249,23 @@ abstract final class DatabaseFile {
       // match this file is advisory metadata that cannot be adopted; the values
       // in the superblock are what the engine already runs on.
       if (sb.profile.pageSize == sb.pageSize) e.setProfile(sb.profile);
+      // F-257: the file's schedule constants, not the profile's.
+      e
+        ..levels = LevelPolicy(
+          l0Trigger: sb.l0Trigger,
+          tierWidth: sb.tierWidth,
+          overlapBound: sb.overlapBound,
+          levelCount: sb.levelCount,
+          fanout: sb.fanout,
+        )
+        ..segmentTargetBytes = sb.segmentTargetBytes
+        ..maintPace = sb.maintPace
+        ..compactionJobs = sb.compactionJobs
+        ..filterBitsUpper = sb.filterBitsUpper
+        ..filterBitsLast = sb.filterBitsLast
+        ..readaheadWindow = sb.readaheadWindow
+        ..memtableShards = sb.memtableShards;
+      e.vlog.segmentBytes = sb.vlogSegmentBytes;
       e.durabilityAchieved = Durability.fromCode(sb.durabilityAchieved);
       e
         ..superblock = sb
@@ -1002,6 +1273,7 @@ abstract final class DatabaseFile {
       _keyslots[e] = Uint8List.fromList(sb.keyslots);
 
       if (ring != null) {
+        var atOpen = true; // the first call is rule 1's, at construction
         // §4.1 rule 1: "on open, before allocating anything, a writer MUST
         // durably publish a superblock whose `next_nonce` is
         // `persisted_next_nonce + 2^20`." Rule 1 is what makes the watermark
@@ -1016,9 +1288,15 @@ abstract final class DatabaseFile {
             ring,
             readOnly
                 ? NonceAllocator.readOnly(sb.nextNonce)
-                : NonceAllocator.open(sb.nextNonce,
-                    (floor) =>
-                        _publishNonceFloor(raf, e.superblock!, ring, floor)));
+                : NonceAllocator.open(_persistedNonce(raf), (floor) {
+                    // §4.1 rule 1 is the session publish, one write for
+                    // both: [_open] writes it ([_sessionSuperblock]).
+                    if (atOpen) {
+                      atOpen = false;
+                      return;
+                    }
+                    _raiseNonce(raf, e, ring!, floor);
+                  }));
       }
 
       // §6: the free tree, read back so this session reuses space rather than
@@ -1068,7 +1346,6 @@ abstract final class DatabaseFile {
           final d = decodeValue(v) as CDoc;
           int u(String f) => ((d[f]! as CInt).magnitude).lo;
           bool b(String f) => (d[f] as CBool?)?.value ?? false;
-          Uint8List? by(String f) => (d[f] as CBytes?)?.value;
           seg = VlogSegment.fromExtent(
             store,
             u('start_page'),
@@ -1076,12 +1353,16 @@ abstract final class DatabaseFile {
             bytes: u('bytes'),
             records: u('records'),
             sealed: b('sealed'),
-            clustered: b('clustered'),
-            minKey: by('min_key'),
-            maxKey: by('max_key'),
+            sealedSeq: u('sealed_seq'),
             liveBytes: u('live_bytes'),
+            liveRaw: u('live_raw'),
             liveRecords: u('live_records'),
           );
+          if (u('stream') != seg.tier) {
+            // 04 §11 invariant 8b: head page and tree 7 agree on identity.
+            throw CorruptionException('value-log segment $id: tree 7 stream '
+                '${u('stream')}, head page ${seg.tier}');
+          }
         } on TypeError catch (e) {
           throw CorruptionException(
               'value-log stats entry has the wrong shape: $e');
@@ -1090,7 +1371,7 @@ abstract final class DatabaseFile {
         // open, every unsealed value-log segment is sealed at its durable
         // watermark and a fresh segment is opened for new writes. Unencrypted
         // that is housekeeping; encrypted, re-appending would reuse a nonce.
-        if (!seg.sealed) seg.seal(claimClustered: seg.clustered);
+        if (!seg.sealed) seg.seal(claimClustered: false, seq: sb.nextSeq);
         if (seg.id != id) {
           // §11 invariant 8b: a head page and a tree-7 entry that disagree on
           // `segment_id` is corruption.
@@ -1146,8 +1427,119 @@ abstract final class DatabaseFile {
     return m;
   }
 
-  /// §4.1's publish: the superblock, with the new floor, made durable before
-  /// the value it names is allowed to be handed out.
+  /// 10 §10 step 4: see [Engine.releaseTail].
+  static void _releaseTail(RandomAccessFile raf, Engine e) {
+    final (_, a, b) = _readSlots(raf);
+    final sb = e.superblock!;
+    if (((e.syncedSlot == 0 ? b : a)?.pageCount ?? 0) <= sb.pageCount) return;
+    final id = e.commitId + 1;
+    final image = sb.encode();
+    ByteData.view(image.buffer, image.offsetInBytes, image.length)
+        .setUint64(Sb.commitId, id, Endian.little);
+    sealSuperblock(image, e.keys);
+    final slot = 1 - e.syncedSlot;
+    final k = writeKind;
+    writeKind = 'superblock';
+    try {
+      fileWrite(raf, slot * sb.pageSize, image);
+    } finally {
+      writeKind = k;
+    }
+    fileSync(raf);
+    e
+      ..commitId = id
+      ..syncedSlot = slot;
+    raf.truncateSync(sb.pageCount * sb.pageSize); // 01 §6
+  }
+
+  /// 14 §4.1: the persisted `next_nonce` is the greatest of either valid slot.
+  static int _persistedNonce(RandomAccessFile raf) {
+    final (_, a, b) = _readSlots(raf);
+    return math.max(a?.nextNonce ?? 0, b?.nextNonce ?? 0);
+  }
+
+  /// 01 §2.2 + 14 §4.1 rule 1 on an encrypted writer's open: one synced
+  /// superblock, the one opened with commit_id jumped past 2^32 and the raised
+  /// `next_nonce`, to the slot not holding S, before any nonce is allocated.
+  static void _sessionSuperblock(RandomAccessFile raf, Engine e) {
+    final n = e.nonces!;
+    if (n.next != _persistedNonce(raf)) {
+      throw StateError('a nonce was allocated before the rule-1 floor');
+    }
+    final sb = e.superblock!;
+    final id = math.max(e.slotCeiling, sb.commitId) + (1 << 32);
+    final image = sb.encode();
+    ByteData.view(image.buffer, image.offsetInBytes, image.length)
+      ..setUint64(Sb.commitId, id, Endian.little)
+      ..setUint64(Sb.nextNonce, n.publishedWatermark, Endian.little)
+      ..setUint8(Sb.durabilityAchieved, Durability.sync.code);
+    sealSuperblock(image, e.keys);
+    final slot = 1 - e.syncedSlot;
+    final k = writeKind;
+    writeKind = 'superblock';
+    try {
+      fileWrite(raf, slot * sb.pageSize, image);
+    } finally {
+      writeKind = k;
+    }
+    fileSync(raf);
+    e
+      ..superblock = Superblock.tryDecode(image)
+      ..commitId = id
+      ..needJump = false
+      ..syncedSlot = slot
+      ..syncedPageCount = sb.pageCount // F-266: the image written, maybe U's
+      ..slotCeiling = id
+      ..writtenAtSync = bytesWrittenTo(raf);
+    e.store
+      ..commitId = id + 1 // F-266: pages of the next commit carry its id
+      ..syncedCommit = id;
+  }
+
+  /// 14 §4.1 rule 3 (F-266): data synced first, then one superblock (the last
+  /// published, with the raised `next_nonce` and the next commit_id, marked
+  /// synced) to the slot not holding S, then synced. Nothing allocates from
+  /// the new range before this returns.
+  ///
+  /// A raise inside a commit: that commit's pages already carry this id, so
+  /// the commit itself is synced ([PageStore.syncNext]) and §2.2 never
+  /// checks them. `syncedCommit` stays put: this image names what the
+  /// pending commit freed, so those extents stay blocked until it lands.
+  static void _raiseNonce(
+      RandomAccessFile raf, Engine e, KeyRing ring, int floor) {
+    fileSync(raf);
+    final sb = e.superblock!;
+    final id = math.max(e.slotCeiling, e.commitId) + 1;
+    final image = sb.encode();
+    ByteData.view(image.buffer, image.offsetInBytes, image.length)
+      ..setUint64(Sb.commitId, id, Endian.little)
+      ..setUint64(Sb.nextNonce, floor, Endian.little)
+      ..setUint8(Sb.durabilityAchieved, Durability.sync.code);
+    sealSuperblock(image, ring);
+    final slot = 1 - e.syncedSlot;
+    final k = writeKind;
+    writeKind = 'superblock';
+    try {
+      fileWrite(raf, slot * sb.pageSize, image);
+    } finally {
+      writeKind = k;
+    }
+    fileSync(raf);
+    e
+      ..superblock = Superblock.tryDecode(image)
+      ..commitId = id
+      ..syncedSlot = slot
+      ..syncedPageCount = sb.pageCount // F-266: the image written, maybe U's
+      ..slotCeiling = id
+      ..writtenAtSync = bytesWrittenTo(raf);
+    e.store
+      ..commitId = id + 1
+      ..syncNext = true;
+  }
+
+  /// §4.1's first floor, at create only (later raises: [_raiseNonce]): the
+  /// superblock, with the new floor, made durable before the value it names
+  /// is allowed to be handed out.
   ///
   /// Both slots, because the floor is the one field a crash must never see go
   /// backwards, and a slot that still holds the old value is a slot §2.1 step
@@ -1164,28 +1556,20 @@ abstract final class DatabaseFile {
   }
 }
 
-/// §6.7's record. Every field the chapter lists, with `min_key`/`max_key`
-/// present iff `clustered`.
+/// 04 §6.7's record (CFF 2.0): exactly the fields the chapter lists.
 Uint8List encodeVlogStats(VlogSegment v, {required int startPage}) {
-  final f = <String, CValue>{
+  return encodeValue(CDoc({
     'bytes': CInt.of(NumType.u64, v.bytes),
     'records': CInt.of(NumType.u64, v.records),
     'sealed': CBool(v.sealed),
-    'clustered': CBool(v.clustered),
+    'sealed_seq': CInt.of(NumType.u64, v.sealed ? v.sealedSeq : 0),
+    'stream': CInt.of(NumType.u8, v.tier),
     'start_page': CInt.of(NumType.u64, startPage),
     'pages': CInt.of(NumType.u32, v.pageCount),
     'live_bytes': CInt.of(NumType.u64, v.liveBytes),
+    'live_raw': CInt.of(NumType.u64, v.liveRaw),
     'live_records': CInt.of(NumType.u64, v.liveRecords),
-    'tier': CInt.of(NumType.u8, v.tier),
-    'heat': CInt.of(NumType.u8, v.heatClass),
-    'created_seq': CInt.of(NumType.u64, v.createdSeq),
-    'last_gc_seq': CInt.of(NumType.u64, 0),
-  };
-  if (v.clustered) {
-    if (v.minKey != null) f['min_key'] = CBytes(v.minKey!);
-    if (v.maxKey != null) f['max_key'] = CBytes(v.maxKey!);
-  }
-  return encodeValue(CDoc(f));
+  }));
 }
 
 bool _samePath(String a, String b) {
@@ -1459,6 +1843,18 @@ extension ConvertApi on Database {
       int parallelism = 1,
       String label = 'keyslot 0'}) async {
     final e = engine;
+    // 14 §8.3: a decrypt still waiting for a snapshot's pinned encrypted
+    // segments has its keys and cipher = 1; encrypting again converts back
+    // under the same master key (the credential is not needed).
+    if (e.afterCommit != null && _decrypting && e.keys != null) {
+      if (kdf != Keyslot.kdfRaw) DatabaseFile._wipe(credential);
+      e.afterCommit = null;
+      _convPhase[e] = null;
+      e.store.writePlain = false;
+      e.vlog.writePlain = false;
+      e.commitSync();
+      return;
+    }
     try {
       _requireFile();
       if (e.keys != null || e.superblock!.cipher != 0) {
@@ -1468,11 +1864,12 @@ extension ConvertApi on Database {
       if (kdf != Keyslot.kdfRaw) DatabaseFile._wipe(credential);
       rethrow;
     }
-    // A quiet state; the open value-log segments sealed so none mixes
-    // plaintext and encrypted framing.
+    // 14 §8.3: one sync commit, the running jobs finished, the open value-log
+    // segments sealed (none mixes plaintext and encrypted framing); the sync
+    // commit that switches the mode comes below.
     e.commitSync();
+    e.finishRunning();
     e.vlog.sealOpen();
-    e.commitSync();
     final master = randomBytes(32);
     final uuid = Uint8List.fromList(e.databaseUuid);
     final slot = _wrapSlot(master, uuid, 0, credential, kdf, tCost, mCostKib,
@@ -1481,6 +1878,8 @@ extension ConvertApi on Database {
       ..setRange(0, Keyslot.size, slot.encode());
     _keyslots[e] = area;
     e.featuresOptional |= _converting;
+    _convPhase[e] = null; // 14 §8.3 starts at (a)
+    e.afterCommit = null;
     // The switch is durable before the first nonce is handed out (14 §4.1
     // rule 1): the floor publish installKeys makes writes this superblock,
     // cipher = 1 with its keyslot, sealed, to both slots.
@@ -1503,8 +1902,7 @@ extension ConvertApi on Database {
       ..installKeys(
           ring,
           NonceAllocator.open(sb.nextNonce,
-              (floor) => DatabaseFile._publishNonceFloor(
-                  raf, e.superblock!, ring, floor)));
+              (floor) => DatabaseFile._raiseNonce(raf, e, ring, floor)));
     e.commitSync();
   }
 
@@ -1525,9 +1923,12 @@ extension ConvertApi on Database {
       throw const InvalidArgumentException(
           'the file is not encrypted, or is not unlocked');
     }
-    e.commitSync();
+    e.commitSync(); // 14 §8.3: ordinary sync commit, jobs finished, seal
+    e.finishRunning();
     e.vlog.sealOpen();
     e.featuresOptional |= _converting;
+    _convPhase[e] = null; // 14 §8.3 starts at (a)
+    e.afterCommit = null;
     e.installKeys(ring, nonces); // strict off: plaintext is now expected
     e.store.writePlain = true;
     e.vlog.writePlain = true;
@@ -1582,7 +1983,7 @@ extension ConvertApi on Database {
         throw CorruptionException('value-log segment ${v.id} first record');
       }
       final raw = store.readAt(at + r.position, len);
-      final plain = crc32c(raw, 0, len - 4) ==
+      final plain = crc32cSeeded(v.crcSeed, raw, 0, len - 4) ==
           ByteData.sublistView(raw).getUint32(len - 4, Endian.little);
       if (plain != want) {
         converted++;
@@ -1618,27 +2019,50 @@ extension ConvertApi on Database {
       throw const InvalidArgumentException(
           'the file is not encrypted, or is not unlocked; call encrypt() first');
     }
-    e.commitSync();
+    // 14 §8.3: a segment is in the old mode when its framing is not the
+    // target's.
+    final want = !_decrypting;
+    bool oldMode(VlogSegment v) => v.encrypted != want;
+    final trees = [
+      e.manifest.tree,
+      e.checkpoints.tree,
+      e.changeFeed.tree,
+      ...e.outerTrees.values,
+    ];
+    switch (_convPhase[e] ?? 0) {
+      case 0: // (a)-(d): value-log moves of current old-mode records
+        e.convertValueLog(oldMode);
+        _convPhase[e] = 1;
+        return true;
+      case 1: // (e): every segment to the last level, tree pages rewritten
+        e.convertSegments(trees);
+        _convPhase[e] = 2;
+        return true;
+    }
     final c = _census();
-    if (c.segments.isNotEmpty || c.vlogs > 0) {
-      // Every segment, every level, into the last level in one job, values
-      // moved (recluster): never a subset, or stale versions win (Rust M2.1).
-      final all = [for (var l = 0; l <= e.lastLevel; l++) ...e.refsAt(l)];
-      final job = e.beginCompaction(all, e.lastLevel, forceRecluster: true);
-      if (job != null) {
-        while (!e.stepCompaction(job)) {}
-        e.finishCompaction(job);
-      }
-    } else if (c.treePages > 0) {
-      for (final t in [
-        e.manifest.tree,
-        e.checkpoints.tree,
-        e.changeFeed.tree,
-        ...e.outerTrees.values,
-      ]) {
-        t.relocate();
-      }
-    } else if (_decrypting) {
+    if (c.segments.isNotEmpty || c.treePages > 0 || c.vlogs > 0) {
+      _convPhase[e] = 0; // written in the old mode since: go round again
+      return true;
+    }
+    // CONVERTING clears with no current object and no pinned retired segment
+    // in the old mode; a snapshot's pinned versions keep the old mode (and
+    // key) until it is released, and the first commit after finishes it.
+    _convPhase[e] = null;
+    if (e.retiredIn(oldMode)) {
+      e.afterCommit = () {
+        if (e.retiredIn(oldMode)) return;
+        e.afterCommit = null;
+        _finishConversion();
+      };
+      return false;
+    }
+    _finishConversion();
+    return false;
+  }
+
+  void _finishConversion() {
+    final e = engine;
+    if (_decrypting) {
       // Nothing encrypted remains: one superblock drops the cipher and the
       // keyslots together (14 §6.1), twice so neither slot keeps them; with
       // cipher = 0 `sb_mac` is written as zero (§6.2).
@@ -1650,19 +2074,14 @@ extension ConvertApi on Database {
         ..commitSync();
       e.store.writePlain = false;
       e.vlog.writePlain = false;
-      return false;
-    } else {
+    } else if (e.featuresOptional & _converting != 0) {
       // F-127: nothing plaintext remains; the MAC'd superblock now says so,
       // and from here a plaintext object is tampering.
-      if (e.featuresOptional & _converting != 0) {
-        e.featuresOptional &= ~_converting;
-        e
-          ..installKeys(e.keys!, e.nonces!)
-          ..commitSync();
-      }
-      return false;
+      e.featuresOptional &= ~_converting;
+      e
+        ..installKeys(e.keys!, e.nonces!)
+        ..commitSync();
     }
-    e.commitSync();
-    return true;
   }
+
 }

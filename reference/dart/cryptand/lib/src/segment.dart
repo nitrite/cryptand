@@ -318,18 +318,31 @@ class _PendingPage {
 
   int get count => keys.length;
 
-  /// Exact encoded size of this page's payload, given the current prefix.
+  /// Σ uvar(suffix_len) at the current [prefixLen].
+  int sumUvar = 0;
+
+  /// Exact encoded size of this page's payload with one more key of
+  /// [extraKeyLen] (or none, < 0) at [newPrefixLen]: 04 §2.3's greedy fill
+  /// test is exact (CFF 2.0), so the page count is a function of the stream.
   int sizeWith(int extraKeyLen, int extraPayloadLen, int newPrefixLen) {
-    final n = count + (extraKeyLen >= 0 ? 1 : 0);
+    final extra = extraKeyLen >= 0 ? 1 : 0;
+    final n = count + extra;
     if (n == 0) return 16;
-    final totalKey = sumKeyLen + (extraKeyLen >= 0 ? extraKeyLen : 0);
-    final totalPayload =
-        sumPayloadLen + (extraPayloadLen >= 0 ? extraPayloadLen : 0);
-    final suffixBytes = totalKey - n * newPrefixLen;
-    // Worst-case uvar for suffix_len; keys are capped at 4 KiB so it is 1-2
-    // bytes, and using the bound keeps the fill decision O(1).
-    final lenBytes = n * 2;
-    return 16 + newPrefixLen + n * 2 + suffixBytes + lenBytes + totalPayload;
+    final totalKey = sumKeyLen + (extra == 1 ? extraKeyLen : 0);
+    final totalPayload = sumPayloadLen + (extra == 1 ? extraPayloadLen : 0);
+    var uv = 0;
+    if (newPrefixLen == prefixLen) {
+      uv = sumUvar;
+    } else {
+      // ponytail: O(page) on a prefix shrink, which happens at most
+      // prefix-length times per page.
+      for (final k in keys) {
+        uv += _uvarLen(k.length - newPrefixLen);
+      }
+    }
+    if (extra == 1) uv += _uvarLen(extraKeyLen - newPrefixLen);
+    return 16 + newPrefixLen + n * 2 + (totalKey - n * newPrefixLen) + uv +
+        totalPayload;
   }
 }
 
@@ -411,6 +424,9 @@ final class SegmentBuilder {
 
   int get entryCount => _entryCount;
 
+  /// Leaf pages emitted so far (10 §6.1 step boundary).
+  int get leavesEmitted => _emitted[0] ?? 0;
+
   /// Bytes of pages emitted so far, the head included: §3.1's cap.
   int get bytes => _pages.length * pageSize;
 
@@ -473,8 +489,15 @@ final class SegmentBuilder {
   }
 
   void _pushInto(_PendingPage p, Uint8List k, Uint8List payload) {
-    p.prefixLen =
-        p.keys.isEmpty ? k.length : _commonPrefix(p.keys.first, k);
+    final np = p.keys.isEmpty ? k.length : _commonPrefix(p.keys.first, k);
+    if (np != p.prefixLen) {
+      p.sumUvar = 0;
+      for (final o in p.keys) {
+        p.sumUvar += _uvarLen(o.length - np);
+      }
+    }
+    p.sumUvar += _uvarLen(k.length - np);
+    p.prefixLen = np;
     p.keys.add(k);
     p.payloads.add(payload);
     p.sumKeyLen += k.length;
@@ -570,6 +593,8 @@ final class SegmentBuilder {
 
   /// Serializes one page and returns its index within the extent.
   int _emitPage(_PendingPage p) {
+    assert(nodePageBytes(p.keys, p.payloads) - PageHeader.size ==
+        p.sizeWith(-1, -1, p.prefixLen));
     _pages.add(encodeNodePage(
       pageSize: pageSize,
       payloadSize: _payloadSize,

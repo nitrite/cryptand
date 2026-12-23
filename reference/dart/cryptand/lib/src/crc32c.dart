@@ -81,12 +81,11 @@ int crc32c(List<int> bytes, [int start = 0, int? end]) {
 /// F-211: [crc32c] over a [Uint8List], the page path: little-endian words
 /// read whole and the tables held in locals. A third of a copy-on-write page
 /// write went to the generic `List<int>` loop.
-int _crcTyped(Uint8List bytes, int start, int stop) {
+int _crcTyped(Uint8List bytes, int start, int stop, [int crc = 0xFFFFFFFF]) {
   RangeError.checkValidRange(start, stop, bytes.length);
   final bd = ByteData.sublistView(bytes);
   final t0 = _tables[0], t1 = _tables[1], t2 = _tables[2], t3 = _tables[3];
   final t4 = _tables[4], t5 = _tables[5], t6 = _tables[6], t7 = _tables[7];
-  var crc = 0xFFFFFFFF;
   var i = start;
   while (stop - i >= 8) {
     final w0 = bd.getUint32(i, Endian.little) ^ crc;
@@ -105,4 +104,15 @@ int _crcTyped(Uint8List bytes, int start, int stop) {
     crc = t0[(crc ^ bytes[i]) & 0xFF] ^ (crc >> 8);
   }
   return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+/// 04 §6.2 (CFF 2.0): CRC-32C over `seed` as u64 LE, then `bytes[start..end)`
+/// — a value-log record's checksum, tied to one life of its extent.
+int crc32cSeeded(int seed, Uint8List bytes, [int start = 0, int? end]) {
+  final t0 = _tables[0];
+  var crc = 0xFFFFFFFF;
+  for (var k = 0; k < 8; k++) {
+    crc = t0[(crc ^ ((seed >>> (8 * k)) & 0xFF)) & 0xFF] ^ (crc >> 8);
+  }
+  return _crcTyped(bytes, start, end ?? bytes.length, crc);
 }

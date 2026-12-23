@@ -115,7 +115,7 @@ final class Fixture {
             engine: Engine(
                 pageSize: 4096, // the frozen vectors predate the 8 KB default
                 memtableEntries: flushEvery,
-                vlogMin: 1024,
+                inlineMax: 1024,
                 vlogSegmentBytes: corpusVlogSegmentBytes))
         : await DatabaseFile.create(path,
             credential: key,

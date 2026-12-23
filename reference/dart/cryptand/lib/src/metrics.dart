@@ -46,6 +46,9 @@ final class Metrics {
     required this.vlogIdealRuns,
     required this.pinnedBySnapshots,
     required this.pinnedByCheckpoints,
+    required this.spaceUsed,
+    required this.spaceBound,
+    required this.pinnedFreeBytes,
     required this.unencryptedPages,
     required this.encryptedPages,
     required this.noncesAllocated,
@@ -88,6 +91,13 @@ final class Metrics {
   final int vlogIdealRuns;
   final int pinnedBySnapshots;
   final int pinnedByCheckpoints;
+
+  /// `04-segments.md` §6.7: `used` and `space_bound`, bytes.
+  final int spaceUsed;
+  final int spaceBound;
+
+  /// 16841d6: free extents a live snapshot keeps from reuse; not in `used`.
+  final int pinnedFreeBytes;
 
   /// §6: "0 on a fully encrypted file; non-zero mid-conversion. An
   /// implementation MUST NOT report a database as encrypted while this is
@@ -158,6 +168,9 @@ final class Metrics {
         'vlog_ideal_runs': vlogIdealRuns,
         'pinned_by_snapshots': pinnedBySnapshots,
         'pinned_by_checkpoints': pinnedByCheckpoints,
+        'space_used': spaceUsed,
+        'space_bound': spaceBound,
+        'pinned_free_bytes': pinnedFreeBytes,
         'unencrypted_pages': unencryptedPages,
         'encrypted_pages': encryptedPages,
         'nonces_allocated': noncesAllocated,
@@ -195,6 +208,8 @@ final class Metrics {
     'vlog_ideal_runs',
     'pinned_by_snapshots',
     'pinned_by_checkpoints',
+    'space_used',
+    'space_bound',
     'unencrypted_pages',
     'encrypted_pages',
     'nonces_allocated',
@@ -284,6 +299,9 @@ extension EngineMetrics on Engine {
       // down; attributing them per checkpoint needs the per-checkpoint walk
       // that §1 asks for and this engine does not do.
       pinnedByCheckpoints: checkpoints.all.isEmpty ? 0 : pinnedBySnapshots,
+      spaceUsed: spaceState.$1,
+      spaceBound: spaceState.$2,
+      pinnedFreeBytes: pinnedFreeBytes,
       // §8.3 — "that is the one place where a reassuring answer is a
       // dangerous one". Counted on the read path, where a page's own
       // `flags.ENCRYPTED` says which it is, and never inferred from `cipher`.

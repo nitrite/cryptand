@@ -92,7 +92,7 @@ final class VectorRegionHeader {
 
   final int nextRegion;
 
-  Uint8List encode(int pageSize, {int extentPages = 1}) {
+  Uint8List encode(int pageSize, {int extentPages = 1, int commitId = 0}) {
     final natural = dim * RegionDType.naturalSize(dtype);
     // §2: "`stride` is a `u16`, so a region's `dim × sizeof(dtype)` MUST be
     // ≤ 65535 — 16383 dimensions at f32... A model beyond that is served by
@@ -131,6 +131,7 @@ final class VectorRegionHeader {
       treeId: TreeId.noTree,
       extentPages: extentPages,
       payloadLen: w.length,
+      commitId: commitId,
     ).writeInto(page);
     return page;
   }
@@ -213,7 +214,10 @@ final class VectorRegion {
         liveCount: 0,
         dataOffset: store.pageSize,
         nextRegion: 0);
-    store.writeInExtent(start, header.encode(store.pageSize, extentPages: pages));
+    // F-263: the head carries the commit that publishes it (01 §3).
+    store.syncNext = true; // 09 §6: this commit is synced
+    store.writeInExtent(start,
+        header.encode(store.pageSize, extentPages: pages, commitId: store.commitId));
     // A reused extent holds whatever was there; a sealed chunk is read before
     // it is rewritten, so a never-written one must read as blank (as Java).
     for (var p = 1; p < pages; p++) {
@@ -254,6 +258,7 @@ final class VectorRegion {
     for (var i = 0; i < dim; i++) {
       bd.setFloat32(i * 4, v[i], Endian.little);
     }
+    store.syncNext = true; // 09 §6: this commit is synced
     store.writeExtentData(
         startPage, header.dataOffset, slot * stride, buf, encrypted);
   }
@@ -512,6 +517,13 @@ final class VectorIndex {
       _map(slot, v.id);
       if (slot >= _nextSlot) _nextSlot = slot + 1;
     }
+    // F-269 (09 §6): an unmapped slot still in the graph may be mapped by
+    // the other superblock slot; never hand it out again. Slots are taken in
+    // order and each gets an adjacency record, so probe past the mapped ones.
+    while (_nextSlot < region.slotCount &&
+        adjacency.get(_adjKey(_nextSlot)) != null) {
+      _nextSlot++;
+    }
   }
 
   final Database db;
@@ -578,11 +590,12 @@ final class VectorIndex {
       throw InvalidArgumentException(
           'vector has ${v.length} dimensions, index $name declares $dim');
     }
-    var slot = _docSlot[docId];
-    if (slot == null) {
-      slot = _nextSlot++;
-      _growTo(slot);
-    }
+    // 09 §6 (F-265): a changed vector takes a new slot; the old one is
+    // treated as deleted, never overwritten while a superblock, snapshot or
+    // checkpoint can still map it. ponytail: slots are never reused here.
+    remove(docId);
+    final slot = _nextSlot++;
+    _growTo(slot);
     region.writeVector(slot, v);
     _map(slot, docId);
     _link(slot, v);

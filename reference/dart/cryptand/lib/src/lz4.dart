@@ -162,6 +162,39 @@ Uint8List lz4Compress(Uint8List src) {
   return Uint8List.sublistView(dst, 0, d + litLen);
 }
 
+/// The normative value-log encoder, `01-container.md` §7 (CFF 2.0): greedy,
+/// a 4096-slot table of one position each, step 1, no backward extension, no
+/// lazy match. Every CFF 2.0 writer produces exactly these bytes.
+Uint8List lz4EncodeVlog(Uint8List src) {
+  final n = src.length;
+  final dst = Uint8List(maxCompressedLength(n));
+  final table = Int64List(4096)..fillRange(0, 4096, -1);
+  final bd = ByteData.sublistView(src);
+  var anchor = 0, i = 0, d = 0;
+  final limit = n - 12;
+  while (i < limit) {
+    final h = ((bd.getUint32(i, Endian.little) * 2654435761) & 0xFFFFFFFF) >> 20;
+    final c = table[h];
+    table[h] = i;
+    if (c >= 0 && i - c <= 65535 && _matches(src, c, i)) {
+      var m = 4;
+      while (i + m < n - 5 && src[c + m] == src[i + m]) {
+        m++;
+      }
+      d = _emit(src, dst, d, anchor, i - anchor, i - c, m - _minMatch);
+      i += m;
+      anchor = i;
+    } else {
+      i++;
+    }
+  }
+  final litLen = n - anchor;
+  d = _emitToken(dst, d, litLen, 0);
+  d = _emitLength(dst, d, litLen, 15);
+  dst.setRange(d, d + litLen, src, anchor);
+  return Uint8List.sublistView(dst, 0, d + litLen);
+}
+
 int _emit(Uint8List src, Uint8List dst, int d, int anchor, int litLen,
     int offset, int matchExtra) {
   d = _emitToken(dst, d, litLen, matchExtra);

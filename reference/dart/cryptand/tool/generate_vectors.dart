@@ -417,7 +417,7 @@ void _container(String root) {
         'version_major': Sb.versionMajor,
         'page_size_log2': Sb.pageSizeLog2,
         'commit_id': Sb.commitId,
-        'vlog_min': Sb.vlogMin,
+        'vlog_min': Sb.inlineMax,
         'profile': Sb.profile,
         'next_nonce': Sb.nextNonce,
         'sb_mac': Sb.sbMac,

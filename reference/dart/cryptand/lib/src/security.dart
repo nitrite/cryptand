@@ -206,6 +206,10 @@ class NonceDomain {
 /// before it must publish a new floor. Section 4.1.
 const int kNonceGap = 1 << 20;
 
+/// The gap in use: [kNonceGap], lowered only by tests to reach a rule-3
+/// raise quickly. ponytail: a test knob, not a format setting.
+int nonceGap = kNonceGap;
+
 /// ```
 /// nonce := u8 domain || u64 counter || u64 object_id || u56 offset
 /// ```
@@ -265,7 +269,7 @@ final class NonceAllocator {
   /// durable must not proceed.
   factory NonceAllocator.open(
       int persistedNextNonce, void Function(int nextNonce) publish) {
-    final floor = _addSaturating(persistedNextNonce, kNonceGap);
+    final floor = _addSaturating(persistedNextNonce, nonceGap);
     publish(floor); // rule 1: durable before anything is allocated
     return NonceAllocator._(persistedNextNonce, floor, publish);
   }
@@ -293,7 +297,7 @@ final class NonceAllocator {
   bool get mustPublish => _cmpU64(_next, _published) >= 0;
 
   /// The value to publish next.
-  int get toPublish => _addSaturating(_published, kNonceGap);
+  int get toPublish => _addSaturating(_published, nonceGap);
 
   int allocate() {
     // F-172: rule 3, publish before crossing. Nothing called [published]
@@ -681,12 +685,15 @@ Uint8List encryptExtentChunk({
 /// ```
 /// nonce = 2 || counter || vlog_segment_id || record_offset
 /// aad   = u64le(vlog_segment_id) || u64le(record_offset) || u32le(tree_id)
+///         || u64le(seq) || u8(rflags)        (CFF 2.0)
 /// ```
 ({Uint8List ciphertext, Uint8List tag}) encryptVlogRecord({
   required KeyRing keys,
   required int segmentId,
   required int recordOffset,
   required int treeId,
+  required int seq,
+  required int rflags,
   required int nonceCounter,
   required List<int> body,
 }) =>
@@ -695,7 +702,7 @@ Uint8List encryptExtentChunk({
       nonce24:
           buildNonce(NonceDomain.vlogRecord, nonceCounter, segmentId, recordOffset),
       plaintext: body,
-      aad: vlogAad(segmentId, recordOffset, treeId),
+      aad: vlogAad(segmentId, recordOffset, treeId, seq, rflags),
     );
 
 Uint8List? decryptVlogRecord({
@@ -703,6 +710,8 @@ Uint8List? decryptVlogRecord({
   required int segmentId,
   required int recordOffset,
   required int treeId,
+  required int seq,
+  required int rflags,
   required int nonceCounter,
   required List<int> ciphertext,
   required List<int> tag,
@@ -713,16 +722,19 @@ Uint8List? decryptVlogRecord({
           buildNonce(NonceDomain.vlogRecord, nonceCounter, segmentId, recordOffset),
       ciphertext: ciphertext,
       tag: tag,
-      aad: vlogAad(segmentId, recordOffset, treeId),
+      aad: vlogAad(segmentId, recordOffset, treeId, seq, rflags),
     );
 
-Uint8List vlogAad(int segmentId, int recordOffset, int treeId) {
-  final out = Uint8List(20);
+Uint8List vlogAad(
+    int segmentId, int recordOffset, int treeId, int seq, int rflags) {
+  final out = Uint8List(29);
   final bd = ByteData.view(out.buffer);
   bd
     ..setUint64(0, segmentId, Endian.little)
     ..setUint64(8, recordOffset, Endian.little)
-    ..setUint32(16, treeId, Endian.little);
+    ..setUint32(16, treeId, Endian.little)
+    ..setUint64(20, seq, Endian.little)
+    ..setUint8(28, rflags);
   return out;
 }
 

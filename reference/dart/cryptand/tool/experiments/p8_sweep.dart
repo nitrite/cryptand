@@ -18,8 +18,8 @@ void main() {
 
   print('target%  fresh  aged   ratio  v/row  liveSegs  spaceAmp  coldGCs  writeAmp');
   for (final target in [120, 130, 150, 200, 400, 100000]) {
-    final e = Engine(pageSize: 4096, vlogMin: 256, memtableEntries: 5000,
-        vlogSpaceTargetPct: target, cachePages: 256);
+    final e = Engine(pageSize: 4096, inlineMax: 256, memtableEntries: 5000,
+        spaceBudgetPct: target, cachePages: 256);
     for (var i = 0; i < n; i++) { e.put(17, CNitriteId(snowflakeId(i)), doc(i)); }
     e.compact();
     final fresh = e.scanDocuments();

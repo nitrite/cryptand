@@ -44,15 +44,15 @@ void main() {
         ('l0_trigger', Sb.l0Trigger, 1),
         ('tier_width', Sb.tierWidth, 1),
         ('memtable_shards', Sb.memtableShards, 1),
-        ('vlog_min', Sb.vlogMin, 4),
+        ('vlog_min', Sb.inlineMax, 4),
         ('blob_threshold', Sb.blobThreshold, 4),
         ('vlog_segment_bytes', Sb.vlogSegmentBytes, 4),
-        ('vlog_space_target_pct', Sb.vlogSpaceTargetPct, 4),
+        ('vlog_space_target_pct', Sb.spaceBudgetPct, 4),
         ('live_key_bytes', Sb.liveKeyBytes, 8),
         ('live_value_bytes', Sb.liveValueBytes, 8),
         ('profile', Sb.profile, 1),
         ('overlap_bound', Sb.overlapBound, 1),
-        ('locality_debt_pct', Sb.localityDebtPct, 1),
+        ('locality_debt_pct', Sb.maintPace, 1),
         ('filter_bits_upper', Sb.filterBitsUpper, 1),
         ('filter_bits_last', Sb.filterBitsLast, 1),
         ('reserved(221)', 221, 3),
@@ -203,20 +203,20 @@ void main() {
       // The invariant of spec/00-conventions.md section 8, which is the whole
       // reason mobile is 1024 and not 4096.
       for (final p in Profile.values) {
-        expect(p.vlogMin, lessThanOrEqualTo(p.pageSize ~/ 4),
-            reason: '${p.name}: vlog_min ${p.vlogMin} vs page ${p.pageSize}');
+        expect(p.inlineMax, lessThanOrEqualTo(p.pageSize ~/ 4),
+            reason: '${p.name}: vlog_min ${p.inlineMax} vs page ${p.pageSize}');
       }
     });
 
     test('the table matches the spec row for row', () {
       expect(Profile.mobile.pageSize, 4096);
-      expect(Profile.mobile.vlogMin, 1024);
+      expect(Profile.mobile.inlineMax, 64);
       expect(Profile.mobile.overlapBound, 1);
       expect(Profile.mobile.l0Trigger, 2);
-      expect(Profile.tablet.vlogMin, 1024);
+      expect(Profile.tablet.inlineMax, 64);
       expect(Profile.desktop.pageSize, 8192);
-      expect(Profile.desktop.vlogMin, 2048);
-      expect(Profile.server.vlogMin, 4096);
+      expect(Profile.desktop.inlineMax, 64);
+      expect(Profile.server.inlineMax, 64);
       expect(Profile.desktop.fanout, 4); // F-231
       expect(Profile.desktop.filterBitsUpper, 16);
       expect(Profile.desktop.filterBitsLast, 10);
@@ -227,9 +227,9 @@ void main() {
 
     test('a superblock rejects a vlog_min above the cap', () {
       expect(
-          () => Superblock(pageSize: 4096, commitId: 1, vlogMin: 4096),
+          () => Superblock(pageSize: 4096, commitId: 1, inlineMax: 4096),
           throwsA(isA<InvalidArgumentException>()));
-      expect(() => Superblock(pageSize: 4096, commitId: 1, vlogMin: 1024),
+      expect(() => Superblock(pageSize: 4096, commitId: 1, inlineMax: 1024),
           returnsNormally);
     });
   });
@@ -251,7 +251,7 @@ void main() {
     expect(back.pageSize, 16384);
     expect(back.commitId, 12345);
     expect(back.profile, Profile.server);
-    expect(back.vlogMin, 4096);
+    expect(back.inlineMax, 64);
     expect(back.fanout, 10);
     expect(back.overlapBound, 3);
     expect(back.levelCount, 4);

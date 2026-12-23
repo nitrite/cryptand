@@ -24,7 +24,7 @@ void main() {
   setUp(() => dict = benchDict());
 
   Future<Engine> seeded({int n = 600}) async {
-    final e = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192)
+    final e = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192)
       ..databaseUuid = uuid(1);
     for (var i = 0; i < n; i++) {
       await e.put(tree, CNitriteId(i), doc(dict, i));
@@ -36,7 +36,7 @@ void main() {
   group('backup, section 2', () {
     test('a full backup copies every segment and reads identically', () async {
       final src = await seeded();
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
       final r = Backup.full(src, dst, newUuid: uuid(2));
 
       expect(r.segmentsCopied, greaterThan(1));
@@ -52,7 +52,7 @@ void main() {
       // immutability -- every extent the backup reads is one nothing will ever
       // modify."
       final src = await seeded();
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
       Backup.full(src, dst, newUuid: uuid(2));
       await src.put(tree, const CNitriteId(9999), doc(dict, 1));
       await src.flush();
@@ -68,7 +68,7 @@ void main() {
       // salt), which makes a nonce that repeats across the two files a real
       // collision."
       final src = await seeded(n: 50);
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024);
       expect(() => Backup.full(src, dst, newUuid: src.databaseUuid),
           throwsA(isA<InvalidArgumentException>()));
       final r = Backup.full(src, dst, newUuid: uuid(2));
@@ -80,7 +80,7 @@ void main() {
       // rule, and the reason is exactly why the rule exists: the copy is the
       // SAME cryptographic object, so it must keep the same key binding."
       final src = await seeded(n: 50);
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024);
       final r = Backup.full(src, dst,
           mode: BackupMode.ciphertextCopy, newUuid: uuid(2));
       expect(r.databaseUuid, src.databaseUuid);
@@ -94,7 +94,7 @@ void main() {
       // silent downgrade. An implementation MUST refuse it unless the caller
       // asks for it by name, and MUST report it in the result."
       final src = await seeded(n: 50);
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024);
       expect(
           () => Backup.full(src, dst,
               mode: BackupMode.decryptedDowngrade, newUuid: uuid(2)),
@@ -109,7 +109,7 @@ void main() {
     test('the writers list is carried over plus the backup tool', () async {
       final src = await seeded(n: 50);
       src.writers.add('rust-1.0');
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024);
       final r = Backup.full(src, dst, newUuid: uuid(2), backupToolId: 'cli-backup');
       expect(r.writers, containsAll(['cryptand-dart', 'rust-1.0', 'cli-backup']));
     });
@@ -119,7 +119,7 @@ void main() {
       // changed, not to what the changes touched" -- the property an LSM's
       // immutable segments give and an in-place B-tree cannot.
       final src = await seeded(n: 600);
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
       final first = Backup.full(src, dst, newUuid: uuid(2));
       expect(first.segmentsCopied, greaterThan(1));
 
@@ -142,7 +142,7 @@ void main() {
 
     test('a segment deleted at the source is dropped at the destination', () async {
       final src = await seeded(n: 600);
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
       Backup.full(src, dst, newUuid: uuid(2));
       final before = dst.refsAt(dst.lastLevel).length;
       await src.compact(); // rewrites the last level into different segment ids
@@ -156,7 +156,7 @@ void main() {
     test('a compacting backup is smaller and still verifies', () async {
       // Section 2.1: "A compacting backup is usually smaller than the source,
       // and it is the recommended way to reclaim space fully."
-      final src = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192)
+      final src = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192)
         ..databaseUuid = uuid(1);
       for (var round = 0; round < 4; round++) {
         for (var i = 0; i < 200; i++) {
@@ -165,7 +165,7 @@ void main() {
         await src.flush();
       }
       src.drainCompaction();
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
       final r = Backup.full(src, dst, newUuid: uuid(2), compacting: true);
       expect(r.verified, isTrue);
       expect(dst.scanTree(tree).length, 200);
@@ -175,7 +175,7 @@ void main() {
       // Section 2.3: "An implementation MUST run the verification pass over a
       // restored file before reporting success."
       final src = await seeded(n: 200);
-      final dst = Engine(memtableEntries: 100, vlogMin: 1024, segmentTargetBytes: 8192);
+      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
       final r = Backup.full(src, dst, newUuid: uuid(2));
       expect(r.verified, isTrue);
       expect(dst.verifyStructure().isSound, isTrue);
@@ -242,10 +242,12 @@ void main() {
     test('compactStep is incremental and reports when more remains', () async {
       // Section 5: "all MUST be incremental and resumable... None may block
       // longer than max_foreground_stall_ms per step."
-      final e = Engine(memtableEntries: 100, vlogMin: 1024)
+      final e = Engine(memtableEntries: 100, inlineMax: 1024)
         ..compactionStepBytes = 4096;
       for (var i = 0; i < 2000; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
+        // F-264: the cap flushes at a commit, never inside a batch.
+        if (i % 100 == 99) await e.commit();
       }
       var steps = 0;
       while (!(await e.compactStep()).done && steps < 1000) {
@@ -257,7 +259,7 @@ void main() {
     });
 
     test('collect and cluster report what they did', () async {
-      final e = Engine(memtableEntries: 100, vlogMin: 128);
+      final e = Engine(memtableEntries: 100, inlineMax: 128);
       for (var i = 0; i < 400; i++) {
         await e.put(tree, CNitriteId(i % 40), doc(dict, i));
       }

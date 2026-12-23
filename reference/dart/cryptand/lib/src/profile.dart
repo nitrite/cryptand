@@ -45,6 +45,14 @@ extension ProfileBehaviour on Profile {
         Profile.server => 32 << 20,
       };
 
+  /// §1 "memtable budget (total)" (10 §6.1: total memtable bytes).
+  int get memtableBudgetBytes => switch (this) {
+        Profile.mobile || Profile.custom => 2 << 20,
+        Profile.tablet => 8 << 20,
+        Profile.desktop => 32 << 20,
+        Profile.server => 256 << 20,
+      };
+
   int get memtableShards => switch (this) {
         Profile.mobile || Profile.custom => 1,
         Profile.tablet => 2,
@@ -172,6 +180,22 @@ extension EngineProfile on Engine {
           '(spec/13-operations.md section 2).');
     }
     _p.profile = p;
+    // F-260, 12 §1: a profile sets every schedule constant.
+    levels = LevelPolicy(
+        l0Trigger: p.l0Trigger,
+        tierWidth: p.tierWidth,
+        overlapBound: p.overlapBound,
+        levelCount: levels.levelCount,
+        fanout: p.fanout);
+    vlog.segmentBytes = p.vlogSegmentBytes;
+    segmentTargetBytes = p.segmentTargetBytes;
+    compactionJobs = p.compactionJobs;
+    filterBitsUpper = p.filterBitsUpper; // 12 §1, 04 §2.4
+    filterBitsLast = p.filterBitsLast;
+    readaheadWindow = p.readaheadWindow;
+    memtableShards = p.memtableShards;
+    maintPace = null;
+    compactionStepBytes = null;
     // `01-container.md` §7 — the codec is a profile constant, and a profile
     // change is exactly when the *default* for newly written pages should move.
     // Existing pages keep their own flags, which is what makes the mixture §7

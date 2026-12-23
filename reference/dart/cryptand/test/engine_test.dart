@@ -32,11 +32,11 @@ Uint8List docBytes(NameDict dict, int i) {
 }
 
 void main() {
-  test('F-140: the default vlog_min is within page_size / 4', () {
+  test('F-140: the default inline_max is within page_size / 4', () {
     for (final ps in [4096, 16384]) {
       final e = Engine(pageSize: ps);
-      expect(e.vlogMin, ps ~/ 4);
-      checkVlogMin(e.vlogMin, ps); // what DatabaseFile.save checks
+      expect(e.inlineMax, 64); // 04 §6.5 (CFF 2.0)
+      checkInlineMax(e.inlineMax, ps); // what DatabaseFile.save checks
     }
   });
 
@@ -74,7 +74,8 @@ void main() {
       await e.put(1, k, Uint8List.fromList([v]));
     }
     await e.flush();
-    expect(e.refsAt(0).map((r) => r.entries), [1, 1]);
+    // 2.0 step D (10 §2) builds every memtable entry; compaction drops.
+    expect(e.refsAt(0).map((r) => r.entries), [4, 1]);
     expect(e.get(1, k), [5]);
     expect(e.get(1, k, at: s), [1]);
     e.release(s);
@@ -85,7 +86,7 @@ void main() {
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       final key = Uint8List.fromList([1, 2, 3]);
       final value = Uint8List.fromList(List.generate(300, (i) => i & 0xFF));
-      final ptr = vlog.append(treeId: 17, ckeKey: key, value: value);
+      final ptr = vlog.append(seq: 1, treeId: 17, ckeKey: key, value: value);
       expect(ptr.len, greaterThan(300));
       expect(vlog.readValue(ptr), value);
     });
@@ -95,7 +96,7 @@ void main() {
       // may be referenced by a VLOG pointer".
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       final ptr = vlog.append(
-          treeId: 17,
+          seq: 1, treeId: 17,
           ckeKey: Uint8List.fromList([1]),
           value: Uint8List(64));
       expect(
@@ -106,7 +107,7 @@ void main() {
     test('a corrupted record body fails its CRC', () {
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       final ptr = vlog.append(
-          treeId: 17,
+          seq: 1, treeId: 17,
           ckeKey: Uint8List.fromList([1, 2]),
           value: Uint8List.fromList(List.filled(200, 7)));
       final seg = vlog.segments[ptr.segmentId]!;
@@ -126,7 +127,7 @@ void main() {
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       for (var i = 0; i < 1000; i++) {
         vlog.append(
-            treeId: 17,
+            seq: 1, treeId: 17,
             ckeKey: Uint8List.fromList([i & 0xFF]),
             value: Uint8List(64),
             heat: i % 3);
@@ -141,7 +142,7 @@ void main() {
       final vlog = ValueLog(pageSize: 4096, segmentBytes: 1 << 20);
       for (final k in [3, 1, 2]) {
         vlog.append(
-            treeId: 17,
+            seq: 1, treeId: 17,
             ckeKey: Uint8List.fromList([k]),
             value: Uint8List(16),
             tier: VlogTier.cold);
@@ -196,7 +197,7 @@ void main() {
     });
 
     test('values below vlog_min stay inline', () async {
-      final e = Engine(vlogMin: 1024, memtableEntries: 100);
+      final e = Engine(inlineMax: 1024, memtableEntries: 100);
       for (var i = 0; i < 200; i++) {
         await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
       }
@@ -222,7 +223,7 @@ void main() {
     Future<({ScanResult fresh, ScanResult aged, Engine engine})> age(
         LocalityPolicy policy) async {
       final dict = benchDict();
-      // `vlogMin` below the 388-byte document **on purpose**. This test is
+      // `inlineMax` below the 388-byte document **on purpose**. This test is
       // about value-log locality — promotion, readahead, `locality_debt` — and
       // none of those mechanisms engages for a value that stays inline. Every
       // profile now sets `vlog_min` to a quarter page
@@ -232,7 +233,7 @@ void main() {
       // test measured nothing: `value pages 0`, ratio 1.0, and both bounds
       // trivially met.
       final e = Engine(
-          memtableEntries: 1000, policy: policy, cachePages: 64, vlogMin: 256);
+          memtableEntries: 1000, policy: policy, cachePages: 64, inlineMax: 256);
       for (var i = 0; i < docs; i++) {
         await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
       }
@@ -263,7 +264,7 @@ void main() {
       expect(r.aged.valueReadsPerScannedRow, lessThan(0.3));
     });
 
-    test('locality_debt ends inside its bound', () async {
+    test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'locality_debt ends inside its bound', () async {
       // The bound the other two numbers follow from, section 6.9.
       final r = await age(const LocalityPolicy());
       expect(r.engine.vlog.localityDebt * 100,
@@ -280,7 +281,7 @@ void main() {
       expect(bound(), e.vlog.localityDebt * 100);
     });
 
-    test('with the mechanisms off it degrades, which is what makes the test '
+    test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'with the mechanisms off it degrades, which is what makes the test '
         'meaningful', () async {
       // The two bounds have two different mechanisms under them, and the
       // control for each has to be the one it depends on.
@@ -310,16 +311,16 @@ void main() {
           reason: 'without readahead every dereference is its own I/O');
     });
 
-    test('collection is what merges the generations, not promotion alone', () async {
+    test(skip: 'CFF 1.x mechanism removed in 2.0 (04 §6.3, §6.9); deleted in N4', 'collection is what merges the generations, not promotion alone', () async {
       // The finding this test exists to pin: promotion clusters each
       // generation into its own run; without collection they accumulate.
       final dict = benchDict();
       final e = Engine(
         memtableEntries: 1000,
         localityDebtPct: 1000, // never trigger on debt
-        vlogSpaceTargetPct: 1000000, // never trigger on space
+        spaceBudgetPct: 1000000, // never trigger on space
         cachePages: 64,
-        vlogMin: 256, // separated on purpose — see the note in `age`
+        inlineMax: 256, // separated on purpose — see the note in `age`
       );
       for (var i = 0; i < docs; i++) {
         await e.put(17, CNitriteId(snowflakeId(i)), docBytes(dict, i));
@@ -359,7 +360,7 @@ void main() {
       final dict = benchDict();
       final e = Engine(
           memtableEntries: 1000,
-          vlogMin: 1024,
+          inlineMax: 1024,
           levels: levels,
           earlyExit: early);
       final order = [for (var i = 0; i < 20000; i++) i]..shuffle(Random(7));

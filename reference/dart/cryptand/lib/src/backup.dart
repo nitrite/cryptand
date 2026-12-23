@@ -185,6 +185,26 @@ final class Backup {
         for (final r in destination.refsAt(l)) r.segmentId
     };
 
+    // Dropped first: a new segment may share a dropped one's manifest key.
+    final srcIds = {
+      for (var l = 0; l <= source.lastLevel; l++)
+        for (final r in source.refsAt(l)) r.segmentId
+    };
+    // §2.2: "Deleted segments are dropped from the destination's manifest and
+    // their extents freed there."
+    if (incremental) {
+      for (var l = 0; l <= destination.lastLevel; l++) {
+        for (final r in [...destination.refsAt(l)]) {
+          if (!srcIds.contains(r.segmentId)) {
+            destination.manifest.remove(r);
+            destination.extents.remove(r.segmentId);
+            if (r.startPage != 0) {
+              destination.store.freeExtent(r.startPage, r.pages);
+            }
+          }
+        }
+      }
+    }
     var copied = 0;
     var skipped = 0;
     var bytes = 0;
@@ -204,21 +224,6 @@ final class Backup {
       }
     }
 
-    // §2.2: "Deleted segments are dropped from the destination's manifest and
-    // their extents freed there."
-    if (incremental) {
-      for (var l = 0; l <= destination.lastLevel; l++) {
-        for (final r in [...destination.refsAt(l)]) {
-          if (!wanted.contains(r.segmentId)) {
-            destination.manifest.remove(r);
-            destination.extents.remove(r.segmentId);
-            if (r.startPage != 0) {
-              destination.store.freeExtent(r.startPage, r.pages);
-            }
-          }
-        }
-      }
-    }
     destination.clearLevelCache();
     destination.visibleSeq = source.visibleSeq;
     destination.commitId = source.commitId;

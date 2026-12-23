@@ -90,7 +90,7 @@ class _Run {
           Database(
               engine: Engine(
                   pageSize: profile.pageSize,
-                  vlogMin: profile.vlogMin,
+                  inlineMax: profile.inlineMax,
                   vlogSegmentBytes: profile.vlogSegmentBytes)
                 ..setProfile(profile)),
           path);
@@ -165,7 +165,7 @@ class _Run {
     final k = _unhex(w['k'] as String);
     switch (w['op']) {
       case 'put':
-        final v = valueBytes(w['v']['n'] as int, w['v']['s'] as int);
+        final v = _val(w['v']['n'] as int, w['v']['s'] as int);
         final x = (w['x'] as int?) ?? 0;
         tree(t)[k] = (v: v, x: x);
         await e.put(t, CBytes(k), v, expiryMs: x == 0 ? null : x);
@@ -182,7 +182,22 @@ class _Run {
     return snaps[j['at']] ?? (throw ArgumentError('invalid log'));
   }
 
+  /// Peak of (used − pct × max(L, floor)) / vlog_segment_bytes (04 §6.7).
+  static double spacePeak = double.negativeInfinity;
+
+  /// 10 §6.1: a conformance vector MUST NOT reach the hard space bound.
   Future<void> step(Map<String, dynamic> j) async {
+    final e0 = e, w0 = e0.spaceWaits;
+    await _step(j);
+    for (final x in [e0, e]) {
+      if (x.spacePeak > spacePeak) spacePeak = x.spacePeak;
+    }
+    if (e0.spaceWaits > w0 || (!identical(e, e0) && e.spaceWaits > 0)) {
+      throw Diverged('the writer waited at the hard space bound (10 §6.1)');
+    }
+  }
+
+  Future<void> _step(Map<String, dynamic> j) async {
     switch (j['op']) {
       case 'put' || 'del':
         final seq = e.nextSeq;
@@ -247,8 +262,7 @@ class _Run {
       case 'gc':
         if (snaps.isEmpty) await e.collect(); // as Rust and Java: not under a snapshot
       case 'compact':
-        await e.compact();
-        e.collectWhileOverDebt(); // Rust's compact runs GC while over debt
+        await e.compact(); // 10 §6.2: compact then collect
       case 'shrink':
         await e.shrink();
       // F-072f: as Rust's harness. Conversion runs under a live snapshot.
@@ -275,8 +289,8 @@ class _Run {
         e.nowMs = clock;
       case 'reopen':
         if (snaps.isNotEmpty) throw ArgumentError('invalid log');
-        await e.commit();
-        await DatabaseFile.save(db, path);
+        // trace/README: sync commit, close (10 §10), open.
+        await e.commit(durability: Durability.sync);
         await e.close();
         db = await DatabaseFile.open(path, key: encrypted ? _key : null);
         e.nowMs = clock;
@@ -300,7 +314,7 @@ int _modelApply(_Run r, Map<String, dynamic> j) {
     case 'put':
       final x = (j['x'] as int?) ?? 0;
       r.tree(j['t'] as int)[_unhex(j['k'] as String)] =
-          (v: valueBytes(j['v']['n'] as int, j['v']['s'] as int), x: x);
+          (v: _val(j['v']['n'] as int, j['v']['s'] as int), x: x);
     case 'del':
       r.tree(j['t'] as int).remove(_unhex(j['k'] as String));
     case 'range_del':
@@ -472,6 +486,8 @@ Future<int> _tortureCheck(List<String> lines, String db, int ack) async {
 Future<String> replay(List<String> lines, Directory dir) async {
   final h = jsonDecode(lines[0]) as Map<String, dynamic>;
   if (h['oplog'] != 1) throw Diverged('line 1: not an oplog v1');
+  _half = h['half'] == 1;
+  _layoutOn = h['layout'] == 1;
   final profile = switch (h['profile']) {
     'mobile' => Profile.mobile,
     'tablet' => Profile.tablet,
@@ -496,6 +512,20 @@ Future<String> replay(List<String> lines, Directory dir) async {
   }
 }
 
+/// Header options (trace README, "Header options"): `half` makes every
+/// second 32-byte block repeat the one before; `layout` adds extents.
+bool _half = false, _layoutOn = false;
+
+Uint8List _val(int n, int s) {
+  final v = valueBytes(n, s);
+  if (!_half) return v;
+  final out = Uint8List.fromList(v);
+  for (var i = 0; i < out.length; i++) {
+    if ((i ~/ 32).isOdd) out[i] = v[i - 32];
+  }
+  return out;
+}
+
 /// Set by `--trace`: one layout line per traced op
 /// (`reference/conformance/trace/README.md`).
 List<String>? _trace;
@@ -506,12 +536,14 @@ String _layout(Engine e, int line) {
   final s = StringBuffer('@$line lsm');
   for (final m in e.manifest.all) {
     s.write(' ${m.segmentId}:${m.level}.${m.group}:${_hex(m.minKey)}-${_hex(m.maxKey)}:${m.entries}');
+    if (_layoutOn) s.write(':${m.pages}');
   }
   s.write(' vlog');
   final ids = e.vlog.segments.keys.toList()..sort();
   for (final id in ids) {
     final v = e.vlog.segments[id]!;
     s.write(' $id:${v.bytes}:${v.liveBytes}');
+    if (_layoutOn) s.write(':${v.pageCount}');
   }
   return s.toString();
 }
@@ -579,6 +611,7 @@ Future<void> main([List<String> args = const []]) async {
           tmp.deleteSync(recursive: true);
         }
         _trace!.forEach(print);
+        stderr.writeln('space_peak ${_Run.spacePeak.toStringAsFixed(3)}');
       } else if (args[0] == '--after-kill') {
         print('ok state after line '
             '${await _tortureCheck(lines, args[2], int.parse(args[3]))}');

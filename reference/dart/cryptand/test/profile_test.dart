@@ -25,9 +25,9 @@ void main() {
       expect(Profile.desktop.pageSize, 8192);
       expect(Profile.server.pageSize, 16384);
 
-      // Section 2.5: a quarter page in every profile.
+      // Section 2.5 (CFF 2.0): 64 in every profile.
       for (final p in Profile.values) {
-        expect(p.vlogMin, p.pageSize ~/ 4, reason: p.name);
+        expect(p.inlineMax, 64, reason: p.name);
       }
 
       expect(Profile.mobile.overlapBound, 1);
@@ -49,9 +49,9 @@ void main() {
       // 1-4 KiB value to an overflow chain -- two I/Os, the exact cost the
       // profile exists to avoid.
       for (final p in Profile.values) {
-        expect(p.vlogMin, lessThanOrEqualTo(p.pageSize ~/ 4),
+        expect(p.inlineMax, lessThanOrEqualTo(p.pageSize ~/ 4),
             reason:
-                '${p.name}: vlog_min ${p.vlogMin} vs page_size ${p.pageSize}');
+                '${p.name}: vlog_min ${p.inlineMax} vs page_size ${p.pageSize}');
       }
     });
 
@@ -85,7 +85,7 @@ void main() {
     /// that cares should warm the path.
     Future<void> warmUp() async {
       final dict2 = benchDict();
-      final w = Engine(pageSize: 4096, memtableEntries: 200, vlogMin: 1024);
+      final w = Engine(pageSize: 4096, memtableEntries: 200, inlineMax: 1024);
       for (var i = 0; i < 3000; i++) {
         await w.put(tree, CNitriteId(i), doc(dict2, i));
       }
@@ -102,7 +102,7 @@ void main() {
       // every later one measures 0.4-1.1 ms. With the path compiled, every
       // sample must still be inside the budget.
       await warmUp();
-      final e = Engine(pageSize: 4096, memtableEntries: 100000, vlogMin: 1024)
+      final e = Engine(pageSize: 4096, memtableEntries: 100000, inlineMax: 1024)
         ..setProfile(Profile.mobile);
       for (var i = 0; i < 4000; i++) {
         await e.timedForeground(
@@ -149,7 +149,7 @@ void main() {
       // printed, so a real regression is still visible in the log rather than
       // silently tolerated.
       await warmUp();
-      final e = Engine(pageSize: 4096, memtableEntries: 200, vlogMin: 1024)
+      final e = Engine(pageSize: 4096, memtableEntries: 200, inlineMax: 1024)
         ..setProfile(Profile.mobile)
         ..compactionStepBytes = Profile.mobile.compactionStepBytes;
       expect(e.profile.maxForegroundStallMs, 8);
@@ -202,19 +202,23 @@ void main() {
       const bound = 256 << 10;
 
       final bounded =
-          Engine(pageSize: 4096, memtableEntries: 200, vlogMin: 1024)
+          Engine(pageSize: 4096, memtableEntries: 200, inlineMax: 1024)
             ..setProfile(Profile.mobile)
             ..compactionStepBytes = bound;
       for (var i = 0; i < 4000; i++) {
         await bounded.put(tree, CNitriteId(i), doc(dict, i));
+        // 2.0: maintenance runs after a commit (10 §6.2).
+        if (i % 200 == 199) await bounded.commit(durability: Durability.none);
       }
 
       final unbounded =
-          Engine(pageSize: 4096, memtableEntries: 200, vlogMin: 1024)
+          Engine(pageSize: 4096, memtableEntries: 200, inlineMax: 1024)
             ..setProfile(Profile.mobile)
             ..compactionStepBytes = 1 << 30; // effectively unbounded
       for (var i = 0; i < 4000; i++) {
         await unbounded.put(tree, CNitriteId(i), doc(dict, i));
+        // 2.0: maintenance runs after a commit (10 §6.2).
+        if (i % 200 == 199) await unbounded.commit(durability: Durability.none);
       }
 
       // The budget is checked after an entry is merged, not before, so a step
@@ -237,7 +241,7 @@ void main() {
     test('a part-done compaction publishes nothing', () async {
       // Section 5.2: "the partially built output is just a prefix -- abandoning
       // it costs the work done and nothing else, and no reader can see it."
-      final e = Engine(pageSize: 4096, memtableEntries: 100, vlogMin: 1024)
+      final e = Engine(pageSize: 4096, memtableEntries: 100, inlineMax: 1024)
         ..compactionStepBytes = 4096; // tiny, so jobs are always part-done
       for (var i = 0; i < 2000; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
@@ -333,7 +337,7 @@ void main() {
       //
       // The point of the test is section 2's claim: a profile changes how a
       // WRITER behaves and nothing about how a file is READ.
-      final e = Engine(pageSize: 4096, memtableEntries: 100, vlogMin: 1024)
+      final e = Engine(pageSize: 4096, memtableEntries: 100, inlineMax: 1024)
         ..setProfile(Profile.mobile);
       final expected = <int, Uint8List>{};
       for (var i = 0; i < 800; i++) {

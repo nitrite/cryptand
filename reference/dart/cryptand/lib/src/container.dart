@@ -162,17 +162,19 @@ class Sb {
   static const int l0Trigger = 181;
   static const int tierWidth = 182;
   static const int memtableShards = 183;
-  static const int vlogMin = 184;
+  static const int inlineMax = 184;
   static const int blobThreshold = 188;
   static const int vlogSegmentBytes = 192;
-  static const int vlogSpaceTargetPct = 196;
+  static const int spaceBudgetPct = 196;
   static const int liveKeyBytes = 200;
   static const int liveValueBytes = 208;
   static const int profile = 216;
   static const int overlapBound = 217;
-  static const int localityDebtPct = 218;
+  static const int maintPace = 218;
   static const int filterBitsUpper = 219;
   static const int filterBitsLast = 220;
+  static const int valueCodec = 221;
+  static const int compactionJobs = 222;
   static const int readaheadWindow = 224;
   static const int segmentTargetBytes = 228;
   static const int checkpointRoot = 232;
@@ -195,29 +197,26 @@ class Sb {
 
 /// Device profiles, `spec/12-profiles.md` section 1.
 enum Profile {
-  custom(0, 4096, 1024, 2, 4, 2, 1, 2 << 20, 4 << 20, 120, 20, 128, 12, 10),
-  mobile(1, 4096, 1024, 2, 4, 2, 1, 2 << 20, 4 << 20, 120, 20, 128, 12, 10),
-  tablet(2, 4096, 1024, 4, 6, 3, 2, 8 << 20, 16 << 20, 130, 20, 256, 14, 10),
-  // `12-profiles.md` section 2.5 — vlog_min is a quarter page in every
-  // profile. desktop and server separated at 256, which put the format's own
-  // 639-byte reference document in the value log: a pwrite per write, a second
-  // fetch per read, and a vlog_segment_bytes extent preallocated to hold what
-  // fits in the tree.
-  desktop(3, 8192, 2048, 4, 4, 4, 2, 32 << 20, 64 << 20, 150, 20, 256, 16, 10),
-  server(4, 16384, 4096, 8, 10, 6, 3, 128 << 20, 256 << 20, 150, 25, 1024, 16, 10);
+  // CFF 2.0 (`12-profiles.md` §1, §2.5): inline_max 64, space_budget_pct 150,
+  // maint_pace 4 in every profile.
+  custom(0, 4096, 64, 2, 4, 2, 1, 2 << 20, 4 << 20, 150, 4, 128, 12, 10),
+  mobile(1, 4096, 64, 2, 4, 2, 1, 2 << 20, 4 << 20, 150, 4, 128, 12, 10),
+  tablet(2, 4096, 64, 4, 6, 3, 2, 8 << 20, 16 << 20, 150, 4, 256, 14, 10),
+  desktop(3, 8192, 64, 4, 4, 4, 2, 32 << 20, 64 << 20, 150, 4, 256, 16, 10),
+  server(4, 16384, 64, 8, 10, 6, 3, 128 << 20, 256 << 20, 150, 4, 1024, 16, 10);
 
   const Profile(
     this.code,
     this.pageSize,
-    this.vlogMin,
+    this.inlineMax,
     this.l0Trigger,
     this.fanout,
     this.tierWidth,
     this.overlapBound,
     this.segmentTargetBytes,
     this.vlogSegmentBytes,
-    this.vlogSpaceTargetPct,
-    this.localityDebtPct,
+    this.spaceBudgetPct,
+    this.maintPace,
     this.readaheadWindow,
     this.filterBitsUpper,
     this.filterBitsLast,
@@ -225,15 +224,15 @@ enum Profile {
 
   final int code;
   final int pageSize;
-  final int vlogMin;
+  final int inlineMax;
   final int l0Trigger;
   final int fanout;
   final int tierWidth;
   final int overlapBound;
   final int segmentTargetBytes;
   final int vlogSegmentBytes;
-  final int vlogSpaceTargetPct;
-  final int localityDebtPct;
+  final int spaceBudgetPct;
+  final int maintPace;
   final int readaheadWindow;
   final int filterBitsUpper;
   final int filterBitsLast;
@@ -257,6 +256,17 @@ enum Profile {
   /// extension because it is a *superblock field*, and the vector generator
   /// needs it without importing the engine.
   int get pageCodec => Codec.none;
+
+  /// `12-profiles.md` §1 `compaction_jobs`.
+  int get compactionJobs => switch (this) {
+        Profile.mobile || Profile.custom => 1,
+        Profile.tablet => 2,
+        Profile.desktop => 4,
+        Profile.server => 8,
+      };
+
+  /// `12-profiles.md` §1 `value_codec`: LZ4 everywhere (0 when encrypted).
+  int get valueCodec => Codec.lz4;
 
   int get blobThreshold => switch (this) {
         Profile.mobile || Profile.custom => 65536,
@@ -304,19 +314,21 @@ final class Superblock {
     List<int>? rootNonces,
     Uint8List? sbMac,
     Uint8List? keyslots,
-    int? vlogMin,
+    int? inlineMax,
     int? blobThreshold,
     int? vlogSegmentBytes,
-    int? vlogSpaceTargetPct,
+    int? spaceBudgetPct,
     int? fanout,
     int? l0Trigger,
     int? tierWidth,
     int? overlapBound,
-    int? localityDebtPct,
+    int? maintPace,
     int? filterBitsUpper,
     int? filterBitsLast,
     int? readaheadWindow,
     int? segmentTargetBytes,
+    int? valueCodec,
+    int? compactionJobs,
     this.memtableShards = 1,
   })  : rootNonces = List.unmodifiable(rootNonces ?? List.filled(7, 0)),
         databaseUuid = databaseUuid ?? Uint8List(16),
@@ -328,24 +340,27 @@ final class Superblock {
         // Every profile now sets vlog_min to a quarter of *its own* page size
         // (`12-profiles.md` section 2.5), so an unclamped default from a
         // larger-paged profile is above the cap rather than merely unusual.
-        vlogMin = vlogMin ?? (profile.vlogMin < pageSize ~/ 4
-            ? profile.vlogMin
+        inlineMax = inlineMax ?? (profile.inlineMax < pageSize ~/ 4
+            ? profile.inlineMax
             : pageSize ~/ 4),
         blobThreshold = blobThreshold ?? profile.blobThreshold,
         vlogSegmentBytes = vlogSegmentBytes ?? profile.vlogSegmentBytes,
-        vlogSpaceTargetPct = vlogSpaceTargetPct ?? profile.vlogSpaceTargetPct,
+        spaceBudgetPct = spaceBudgetPct ?? profile.spaceBudgetPct,
         fanout = fanout ?? profile.fanout,
         l0Trigger = l0Trigger ?? profile.l0Trigger,
         tierWidth = tierWidth ?? profile.tierWidth,
         overlapBound = overlapBound ?? profile.overlapBound,
-        localityDebtPct = localityDebtPct ?? profile.localityDebtPct,
+        maintPace = maintPace ?? profile.maintPace,
         filterBitsUpper = filterBitsUpper ?? profile.filterBitsUpper,
         filterBitsLast = filterBitsLast ?? profile.filterBitsLast,
         readaheadWindow = readaheadWindow ?? profile.readaheadWindow,
-        segmentTargetBytes = segmentTargetBytes ?? profile.segmentTargetBytes {
+        segmentTargetBytes = segmentTargetBytes ?? profile.segmentTargetBytes,
+        // 01 §2: value_codec MUST be 0 when cipher != 0 (human 12-08).
+        valueCodec = cipher != 0 ? 0 : (valueCodec ?? profile.valueCodec),
+        compactionJobs = compactionJobs ?? profile.compactionJobs {
     checkPageSize(pageSize);
     // spec/00-conventions.md section 8: vlog_min MUST be <= page_size / 4.
-    checkVlogMin(this.vlogMin, pageSize);
+    checkInlineMax(this.inlineMax, pageSize);
     if (commitId < 1) {
       throw const InvalidArgumentException('commit_id starts at 1');
     }
@@ -357,6 +372,9 @@ final class Superblock {
     }
     if (this.keyslots.length != Sb.keyslotSize * Sb.keyslotCount) {
       throw const InvalidArgumentException('keyslots area is 576 bytes');
+    }
+    if (this.compactionJobs < 1 || this.compactionJobs > 16) {
+      throw InvalidArgumentException('compaction_jobs $this.compactionJobs outside 1..16');
     }
     if (levelCount < 1 || levelCount > 16) {
       throw InvalidArgumentException('level_count $levelCount outside 1..16');
@@ -403,19 +421,21 @@ final class Superblock {
   final List<int> rootNonces;
   final Uint8List sbMac;
   final Uint8List keyslots;
-  final int vlogMin;
+  final int inlineMax;
   final int blobThreshold;
   final int vlogSegmentBytes;
-  final int vlogSpaceTargetPct;
+  final int spaceBudgetPct;
   final int fanout;
   final int l0Trigger;
   final int tierWidth;
   final int overlapBound;
-  final int localityDebtPct;
+  final int maintPace;
   final int filterBitsUpper;
   final int filterBitsLast;
   final int readaheadWindow;
   final int segmentTargetBytes;
+  final int valueCodec;
+  final int compactionJobs;
   final int memtableShards;
 
   /// Which of the two slots this commit writes.
@@ -432,7 +452,7 @@ final class Superblock {
     final bd = ByteData.view(buf.buffer);
     buf.setRange(Sb.magic, Sb.magic + 8, Sb.magicBytes);
     bd
-      ..setUint16(Sb.versionMajor, 1, Endian.little)
+      ..setUint16(Sb.versionMajor, 2, Endian.little)
       ..setUint16(Sb.versionMinor, versionMinor, Endian.little)
       ..setUint16(Sb.writeVersionMinor, writeVersionMinor, Endian.little)
       ..setUint16(Sb.pageSizeLog2, pageSize.bitLength - 1, Endian.little)
@@ -464,17 +484,19 @@ final class Superblock {
       ..setUint8(Sb.l0Trigger, l0Trigger)
       ..setUint8(Sb.tierWidth, tierWidth)
       ..setUint8(Sb.memtableShards, memtableShards)
-      ..setUint32(Sb.vlogMin, vlogMin, Endian.little)
+      ..setUint32(Sb.inlineMax, inlineMax, Endian.little)
       ..setUint32(Sb.blobThreshold, blobThreshold, Endian.little)
       ..setUint32(Sb.vlogSegmentBytes, vlogSegmentBytes, Endian.little)
-      ..setUint32(Sb.vlogSpaceTargetPct, vlogSpaceTargetPct, Endian.little)
+      ..setUint32(Sb.spaceBudgetPct, spaceBudgetPct, Endian.little)
       ..setUint64(Sb.liveKeyBytes, liveKeyBytes, Endian.little)
       ..setUint64(Sb.liveValueBytes, liveValueBytes, Endian.little)
       ..setUint8(Sb.profile, profile.code)
       ..setUint8(Sb.overlapBound, overlapBound)
-      ..setUint8(Sb.localityDebtPct, localityDebtPct)
+      ..setUint8(Sb.maintPace, maintPace)
       ..setUint8(Sb.filterBitsUpper, filterBitsUpper)
       ..setUint8(Sb.filterBitsLast, filterBitsLast)
+      ..setUint8(Sb.valueCodec, valueCodec)
+      ..setUint8(Sb.compactionJobs, compactionJobs)
       ..setUint32(Sb.readaheadWindow, readaheadWindow, Endian.little)
       ..setUint32(Sb.segmentTargetBytes, segmentTargetBytes, Endian.little)
       ..setUint64(Sb.checkpointRoot, checkpointRoot, Endian.little)
@@ -508,7 +530,7 @@ final class Superblock {
         crc32c(buf, 0, Sb.checksum)) {
       return null;
     }
-    if (bd.getUint16(Sb.versionMajor, Endian.little) != 1) return null;
+    if (bd.getUint16(Sb.versionMajor, Endian.little) != 2) return null;
     final log2 = bd.getUint16(Sb.pageSizeLog2, Endian.little);
     if (log2 < 12 || log2 > 16) return null;
     final pageSize = 1 << log2;
@@ -559,19 +581,21 @@ final class Superblock {
       sbMac: Uint8List.fromList(buf.sublist(Sb.sbMac, Sb.sbMac + 32)),
       keyslots: Uint8List.fromList(buf.sublist(
           Sb.keyslots, Sb.keyslots + Sb.keyslotSize * Sb.keyslotCount)),
-      vlogMin: bd.getUint32(Sb.vlogMin, Endian.little),
+      inlineMax: bd.getUint32(Sb.inlineMax, Endian.little),
       blobThreshold: bd.getUint32(Sb.blobThreshold, Endian.little),
       vlogSegmentBytes: bd.getUint32(Sb.vlogSegmentBytes, Endian.little),
-      vlogSpaceTargetPct: bd.getUint32(Sb.vlogSpaceTargetPct, Endian.little),
+      spaceBudgetPct: bd.getUint32(Sb.spaceBudgetPct, Endian.little),
       fanout: bd.getUint8(Sb.fanout),
       l0Trigger: bd.getUint8(Sb.l0Trigger),
       tierWidth: bd.getUint8(Sb.tierWidth),
       overlapBound: bd.getUint8(Sb.overlapBound),
-      localityDebtPct: bd.getUint8(Sb.localityDebtPct),
+      maintPace: bd.getUint8(Sb.maintPace),
       filterBitsUpper: bd.getUint8(Sb.filterBitsUpper),
       filterBitsLast: bd.getUint8(Sb.filterBitsLast),
       readaheadWindow: bd.getUint32(Sb.readaheadWindow, Endian.little),
       segmentTargetBytes: bd.getUint32(Sb.segmentTargetBytes, Endian.little),
+      valueCodec: bd.getUint8(Sb.valueCodec),
+      compactionJobs: bd.getUint8(Sb.compactionJobs),
       memtableShards: bd.getUint8(Sb.memtableShards),
     );
   }

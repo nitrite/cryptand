@@ -18,7 +18,7 @@ void main() {
 
   group('checkpoints, spec/13-operations.md section 1', () {
     Future<Engine> seeded({int n = 200}) async {
-      final e = Engine(memtableEntries: 100, vlogMin: 1024);
+      final e = Engine(memtableEntries: 100, inlineMax: 1024);
       for (var i = 0; i < n; i++) {
         await e.put(tree, CNitriteId(i), doc(dict, i));
       }
@@ -135,7 +135,7 @@ void main() {
     });
 
     test('the space limit refuses a checkpoint that would pin too much', () async {
-      final e = Engine(memtableEntries: 50, vlogMin: 128)
+      final e = Engine(memtableEntries: 50, inlineMax: 128)
         ..checkpointSpaceLimitPct = 1;
       for (var i = 0; i < 400; i++) {
         await e.put(tree, CNitriteId(i % 20), doc(dict, i));
@@ -288,7 +288,7 @@ void main() {
       // This is spec/04-segments.md section 4's first load-bearing rule, and
       // the defect it guards (round-three defect 9) would return a WRONG
       // answer, not a slow one.
-      final e = Engine(memtableEntries: 1000, vlogMin: 1024);
+      final e = Engine(memtableEntries: 1000, inlineMax: 1024);
 
       // The queried key, written early. 505 is deliberately NOT a multiple of
       // 10: an earlier version of this test used 500, which the padding loop
