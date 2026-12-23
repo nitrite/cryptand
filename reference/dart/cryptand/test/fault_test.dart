@@ -473,6 +473,40 @@ void main() {
       }
       expect(out, isEmpty, reason: out.take(5).join('\n'));
     }, timeout: const Timeout(Duration(minutes: 20)));
+    test('F-267: a power cut at every write keeps a prefix, and a second cut too',
+        () async {
+      // Java UnsyncedCutTest.aPowerCutKeepsAPrefixAndASecondCutToo: seed 0
+      // (plain), os, small segments so tails are freed and cut; verify finds
+      // any tree-1 extent past page_count or a cut below a tree-1 page.
+      final keep = (_modes, _vlogBytes);
+      // Two entries, both os: the harness then checks the replay up to the
+      // reopened visible_seq (a power cut returns os commits to S, 01 §2.2).
+      _modes = const [Durability.os, Durability.os];
+      _vlogBytes = 16 << 10;
+      final dir = Directory.systemTemp.createTempSync('fault-');
+      final out = <String>[];
+      try {
+        final dry = '${dir.path}/dry.cryptand';
+        final d = await _create(dry, false);
+        Faults.arm(dry, Plan());
+        await _workload(d.engine, 0);
+        final writes = Faults.counts(dry).$1;
+        Faults.disarm(dry);
+        _abandon(d);
+        for (var k = 0; k < writes; k++) {
+          if (await _one(dir, 'f267-$k', 0, (c, rng) => Plan()..crashAtWrite = k,
+                  twice: true)
+              case final f?) {
+            out.add('k=$k $f');
+          }
+        }
+      } finally {
+        _modes = keep.$1;
+        _vlogBytes = keep.$2;
+        dir.deleteSync(recursive: true);
+      }
+      expect(out, isEmpty, reason: out.take(5).join('\n'));
+    }, timeout: const Timeout(Duration(minutes: 20)));
     test('F-264: a kill never splits a batch larger than the memtable cap',
         () async {
       _memEntries = 8; // batches run to 40 writes
