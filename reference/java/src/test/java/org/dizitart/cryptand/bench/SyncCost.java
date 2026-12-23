@@ -16,20 +16,46 @@ public final class SyncCost {
     public static void main(String[] a) throws Exception {
         Path p = Path.of(a[0]);
         long total = Long.parseLong(a[1]) << 20;
-        int chunk = a[2].equals("small") ? 1000 : 65536;
+        int chunk = a.length > 4 ? Integer.parseInt(a[4]) : a[2].equals("big") ? 65536 : 1000;
+        boolean hole = a[2].equals("hole"); // the extent's last byte written first, then filled from its start
+        boolean below = a[2].equals("below"); // the tree pages fill a 512 KB gap left below each extent
+        boolean sparse = hole || below || a[2].equals("sparse"); // 64 MB extents filled in place, 8 KB written past them per MB
         boolean sync = a[3].equals("sync");
         Files.deleteIfExists(p);
         long d0 = P2.deviceWritten(true);
         int syncs = 0;
         try (FileChannel f = FileChannel.open(p, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
             ByteBuffer b = ByteBuffer.allocate(chunk);
-            long pos = 0, nextSync = 64L << 20;
-            while (pos < total) {
+            long gap = below ? 64 * 8192 : 0;
+            long pos = gap, nextSync = 64L << 20, done = 0, seg = 64L << 20, base = gap, meta = below ? 0 : seg, metaMark = 1L << 20;
+            ByteBuffer m = ByteBuffer.allocate(8192);
+            while (done < total) {
                 b.clear();
                 while (b.hasRemaining()) {
-                    pos += f.write(b, pos);
+                    int w = f.write(b, pos);
+                    pos += w;
+                    done += w;
                 }
-                if (sync && pos >= nextSync) {
+                if (sparse) {
+                    if (hole && pos - base <= chunk) {
+                        f.write(ByteBuffer.allocate(1), base + seg - 1);
+                    }
+                    if (!hole && pos - base >= metaMark) { // a tree page past the open extent
+                        m.clear();
+                        while (m.hasRemaining()) {
+                            meta += f.write(m, meta);
+                        }
+                        done += 8192;
+                        metaMark += 1L << 20;
+                    }
+                    if (pos - base >= seg - chunk) { // the extent is full: the next one starts past the tree pages
+                        base = hole ? base + seg : below ? base + seg + gap : meta;
+                        pos = base;
+                        meta = below ? base - gap : base + seg;
+                        metaMark = 1L << 20;
+                    }
+                }
+                if (sync && done >= nextSync) {
                     f.force(false);
                     syncs++;
                     nextSync += 64L << 20;

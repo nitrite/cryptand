@@ -165,6 +165,9 @@ public final class PageFile implements AutoCloseable {
             IO_WRITES = new java.util.concurrent.atomic.LongAdder(), IO_UNALIGNED = new java.util.concurrent.atomic.LongAdder(),
             IO_SYNCS = new java.util.concurrent.atomic.LongAdder(), IO_TRUNCATES = new java.util.concurrent.atomic.LongAdder();
 
+    /** Diagnostics only (G1): CRYPTAND_DIAG_NO_FORCE skips the sync barrier's force, to measure what syncs cost. */
+    private static final boolean NO_FORCE = System.getenv("CRYPTAND_DIAG_NO_FORCE") != null;
+
     public void write(long offset, byte[] src, int srcOff, int len) {
         IO_BYTES.add(len);
         IO_WRITES.increment();
@@ -214,7 +217,9 @@ public final class PageFile implements AutoCloseable {
                 h.beforeSync(this);
             }
             IO_SYNCS.increment();
-            channel.force(false);
+            if (!NO_FORCE) {
+                channel.force(false);
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
