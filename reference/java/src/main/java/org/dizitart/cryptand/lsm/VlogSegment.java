@@ -273,7 +273,8 @@ public final class VlogSegment {
                                                long segmentId, long offsetInExtent, FileCipher cipher, long crcSeed) {
         ByteReader r = new ByteReader(buf, off, limit - off);
         long recordLen = r.uvar();
-        if (recordLen < 22 || recordLen > r.remaining()) {
+        // F-278: counter 8, tree_id 4, seq 8, rflags 1, tag 16, crc32c 4.
+        if (recordLen < 41 || recordLen > r.remaining()) {
             throw new CorruptionException("encrypted value-log record declares " + recordLen
                     + " bytes but only " + r.remaining() + " remain");
         }

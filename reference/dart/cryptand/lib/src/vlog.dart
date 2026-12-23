@@ -469,6 +469,9 @@ final class VlogSegment {
     return _decode(ptr, store.readAt(_base + ptr.offset, ptr.len), crypto);
   }
 
+  /// Nonce counter, tree_id, seq, rflags, tag and crc32c around no plaintext.
+  static const minEncryptedRecordLen = 8 + 4 + 8 + 1 + 16 + 4;
+
   /// The record at [ptr], whose [buf] holds exactly its bytes.
   VlogRecord _decode(
       VlogPointer ptr, Uint8List buf, VlogCrypto? crypto) {
@@ -490,6 +493,11 @@ final class VlogSegment {
     final plain = crypto == null ||
         (!crypto.strict &&
             crc32cSeeded(crcSeed, buf, bodyStart, crcAt) == stored);
+    if (!plain && recordLen < minEncryptedRecordLen) {
+      // F-278: a hole a power cut left reads as any length.
+      throw CorruptionException(
+          'encrypted value-log record at $ptr declares $recordLen bytes');
+    }
     final crcFrom = plain ? bodyStart : bodyStart + 8;
     if (crc32cSeeded(crcSeed, buf, crcFrom, crcAt) != stored) {
       throw CorruptionException('value-log record CRC mismatch at $ptr');
@@ -575,6 +583,9 @@ final class VlogSegment {
     final buf = store.readAt(_base + ptr.offset, ptr.len);
     final r = ByteReader(buf, 0, buf.length);
     final len = r.uvar();
+    if (len < 5 || len > r.remaining) {
+      throw CorruptionException('value-log record at $ptr declares $len bytes');
+    }
     final body = r.position;
     final crcAt = body + len - 4;
     final plain = crypto == null ||

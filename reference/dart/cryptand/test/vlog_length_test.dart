@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 
+import 'package:cryptand/src/crc32c.dart';
 import 'package:cryptand/src/errors.dart';
+import 'package:cryptand/src/security.dart';
 import 'package:cryptand/src/segment.dart';
 import 'package:cryptand/src/vlog.dart';
 import 'package:test/test.dart';
@@ -31,6 +33,42 @@ void main() {
       expect(() => seg.read(ptr, (_) {}), throwsA(isA<CorruptionException>()));
     });
   }
+
+  test('F-278: an encrypted record too short for its tag is corrupt', () {
+    final key = Uint8List(32);
+    var counter = 0;
+    for (final strict in [false, true]) {
+      final crypto = VlogCrypto(KeyRing(key, Uint8List(16)), () => ++counter,
+          strict: strict);
+      for (var len = 5; len < 41; len++) {
+        for (final goodCrc in [false, true]) {
+          final seg = VlogSegment(
+              id: 1, tier: 0, heatClass: 0, pageSize: 4096, capacity: 4096);
+          final ptr = seg.append(16, Uint8List.fromList([1, 2]), Uint8List(300),
+              seq: 1, crypto: crypto)!;
+          // What a power cut leaves: a length, then anything.
+          final rec = Uint8List(1 + len)..fillRange(0, 1 + len, 0xA5);
+          rec[0] = len;
+          if (goodCrc && len >= 12) {
+            if (len >= 25) rec[21] = 0; // rflags
+            ByteData.sublistView(rec).setUint32(len - 3,
+                crc32cSeeded(seg.crcSeed, rec, 9, len - 3), Endian.little);
+          }
+          final at = seg.startPage * 4096 + VlogSegment.dataOffset;
+          seg.store.writeAt(at, rec);
+          for (final read in <void Function()>[
+            () => seg.recordAt(VlogSegment.dataOffset, crypto: crypto),
+            () => seg.read(ptr, (_) {}, crypto: crypto),
+            () => seg.readStored(ptr, crypto: crypto),
+            () => seg.scan(crypto: crypto).toList(),
+          ]) {
+            expect(read, throwsA(isA<CorruptionException>()),
+                reason: 'len $len crc $goodCrc strict $strict');
+          }
+        }
+      }
+    }
+  });
 
   // Dart's uvar returns 2^63..2^64-1 as a negative int; an upper-bound check
   // alone lets it through.

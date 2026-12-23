@@ -754,6 +754,10 @@ abstract final class DatabaseFile {
           // F-132: a converting file's plaintext records stay as they are.
           if (crc32cSeeded(v.crcSeed, raw, body, crcAt) !=
               bd.getUint32(crcAt, Endian.little)) {
+            if (len < VlogSegment.minEncryptedRecordLen) { // F-278
+              throw CorruptionException(
+                  'value-log record at ${v.id}+$off declares $len bytes');
+            }
             final counter = bd.getUint64(body, Endian.little);
             final treeId = bd.getUint32(body + 8, Endian.little);
             final seq = bd.getUint64(body + 12, Endian.little);
