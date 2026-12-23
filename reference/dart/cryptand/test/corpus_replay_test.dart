@@ -126,10 +126,10 @@ void main() {
   final roots = Platform.environment['CRYPTAND_CORPUS_DIRS'];
   final tmp = '${Directory.systemTemp.createTempSync('corpus-').path}/db.cryptand';
   final targets = <String, FutureOr<void> Function(Uint8List)>{
-    'open_file': (b) => _open(b, null, tmp),
-    'openFile': (b) => _open(b, null, tmp),
-    'open_encrypted': (b) => _open(b, _key, tmp),
-    'openEncrypted': (b) => _open(b, _key, tmp),
+    'open_file': (b) async => _open(b, null, tmp),
+    'openFile': (b) async => _open(b, null, tmp),
+    'open_encrypted': (b) async => _open(b, _key, tmp),
+    'openEncrypted': (b) async => _open(b, _key, tmp),
     'cve_decode': _cve,
     'cveDecode': _cve,
     'cke_roundtrip': _cke,

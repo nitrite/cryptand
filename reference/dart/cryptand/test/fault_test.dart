@@ -287,7 +287,21 @@ bool _same(Map<int, Uint8List> a, Map<int, Uint8List> b) =>
       return true;
     });
 
-Future<String?> _one(Directory dir, String name, int seed,
+/// One run in a directory of its own, deleted at once: the files are sparse
+/// only where the file system makes them so, and a sweep's worth of them
+/// (218 GB) filled the disk on NTFS.
+Future<String?> _one(Directory parent, String name, int seed,
+    Plan Function((int, int) counts, List<int> rng) planOf,
+    {bool kill = false, bool twice = false}) async {
+  final dir = parent.createTempSync('run-');
+  try {
+    return await _oneIn(dir, name, seed, planOf, kill: kill, twice: twice);
+  } finally {
+    dir.deleteSync(recursive: true);
+  }
+}
+
+Future<String?> _oneIn(Directory dir, String name, int seed,
     Plan Function((int, int) counts, List<int> rng) planOf,
     {bool kill = false, bool twice = false}) async {
   final encrypted = seed.isOdd;

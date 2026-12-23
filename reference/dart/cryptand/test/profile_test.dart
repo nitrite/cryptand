@@ -360,15 +360,15 @@ void main() {
 
       expect(Profile.mobile.pageSize, Profile.tablet.pageSize);
       e.setProfile(Profile.tablet);
-      e.reprofile();
+      await e.reprofile();
       checkAll('tablet');
 
       e.setProfile(Profile.mobile);
-      e.reprofile();
+      await e.reprofile();
       checkAll('back on mobile');
     });
 
-    test('page_size cannot change, and says why', () {
+    test('page_size cannot change, and says why', () async {
       // Section 6: "**page_size** | **cannot change.** It is fixed at
       // creation. Changing it requires a full copy through
       // spec/13-operations.md section 2."

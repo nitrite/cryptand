@@ -209,7 +209,7 @@ extension EngineProfile on Engine {
   /// Here that is one full compaction, which is the eager form; the resumable
   /// form is `04-segments.md` §5.2's stepwise compaction, which this
   /// implementation does not have (`REPORT.md` §5).
-  void reprofile() => compact();
+  Future<void> reprofile() async => compact();
 }
 
 /// `set_profile` was asked for something the format fixes at creation.

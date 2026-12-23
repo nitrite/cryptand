@@ -15,13 +15,17 @@ trap 'rm -rf "$work"' EXIT
   mvn -B -q dependency:build-classpath -Dmdep.outputFile="$work/cp" -Dmdep.includeScope=test) || exit 1
 (cd "$ref/dart/cryptand" && dart compile exe test/oplog_check_test.dart -o "$work/oplog_dart" >/dev/null) || exit 1
 jcp="$ref/java/target/classes:$ref/java/target/test-classes:$(cat "$work/cp")"
+# Windows: java.exe wants native paths joined by `;`, as Maven wrote $work/cp.
+if command -v cygpath >/dev/null; then
+  jcp="$(cygpath -w "$ref/java/target/classes");$(cygpath -w "$ref/java/target/test-classes");$(cat "$work/cp")"
+fi
 
 trace() {
   case "$1" in
     rust) "$ref/rust/target/release/oplog_check" --trace "$2" ;;
     java) java -cp "$jcp" org.dizitart.cryptand.lsm.OplogCheckTest --trace "$2" ;;
     dart) "$work/oplog_dart" --trace "$2" ;;
-  esac
+  esac | tr -d '\r' # Windows stdout may end lines in CRLF
 }
 
 shopt -s nullglob

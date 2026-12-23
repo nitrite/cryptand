@@ -300,8 +300,15 @@ void _startTicks() {
     }
   })
     ..keepIsolateAlive = false;
-  // If the clock cannot start, handles still beat on their own operations.
-  Isolate.spawn(_clock, (port.sendPort, Isolate.current.controlPort)).ignore();
+  unawaited(_startClock(port.sendPort));
+}
+
+Future<void> _startClock(SendPort port) async {
+  try {
+    await Isolate.spawn(_clock, (port, Isolate.current.controlPort));
+  } catch (_) {
+    // If the clock cannot start, handles still beat on their own operations.
+  }
 }
 
 /// Ticks until the isolate it serves exits.

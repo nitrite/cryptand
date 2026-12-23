@@ -528,7 +528,7 @@ abstract final class DatabaseFile {
       // isolate; its reader slot keeps the pages it reads from reuse.
       // ponytail: encrypted files scan inline (the key would cross isolates).
       e.offloadScan =
-          (ids) => e.vlog.crypto != null ? Future.value(null) : _scanIn(path, ids);
+          (ids) async => e.vlog.crypto != null ? null : await _scanIn(path, ids);
     } on FileSystemException {
       // no coordination
     }
