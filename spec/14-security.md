@@ -720,6 +720,12 @@ remain — that is the one place where a reassuring answer is a dangerous one.
 `reprofile()`-style forcing is `compact()`: a full compaction rewrites every
 page and completes the conversion.
 
+**How `encrypt()` / `decrypt()` start (CFF 2.0, normative order).** As `shrink()`
+does (`01-container.md` §6): one ordinary `sync` commit in the old mode (step D,
+credit and `maintain()` as for any); finish the maintenance jobs it leaves
+running, so no job lays out pages for one mode and writes them in the other;
+seal every open value-log segment; then the `sync` commit that switches the mode.
+
 **The value-log side of `encrypt()` / `decrypt()` (CFF 2.0, normative order).**
 (a) seal every open value-log segment; (b) force one step-D flush
 (`10-transactions.md` §2), so the census sees every entry; (c) move every
