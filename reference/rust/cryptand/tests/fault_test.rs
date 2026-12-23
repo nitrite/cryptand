@@ -56,6 +56,8 @@ struct Run {
     acked: Model,
     inflight: Model,
     max_nonce: u64,
+    /// Every batch ran: nothing failed.
+    finished: bool,
 }
 
 /// The workload. Stops at the first error, which is the injected fault.
@@ -68,7 +70,7 @@ fn workload(e: &mut Engine, seed: u64) -> Run {
 fn workload_with(e: &mut Engine, seed: u64, convert: bool) -> Run {
     let mut rng = seed;
     let mut model = Model::new();
-    let mut run = Run { acked: Model::new(), inflight: Model::new(), max_nonce: 0 };
+    let mut run = Run { acked: Model::new(), inflight: Model::new(), max_nonce: 0, finished: false };
     for _batch in 0..12 {
         for _ in 0..(1 + splitmix(&mut rng) % 40) {
             let r = splitmix(&mut rng);
@@ -109,6 +111,7 @@ fn workload_with(e: &mut Engine, seed: u64, convert: bool) -> Run {
         }
         run.acked = model.clone();
     }
+    run.finished = true;
     run
 }
 
@@ -134,7 +137,10 @@ fn one_with(name: &str, seed: u64, convert: bool, plan_of: impl Fn(u64, u64, &mu
     let t = TempDb::new(&format!("fault-dry-{name}-{seed}"));
     let mut e = create(&t.path, encrypted);
     fault::arm(&t.path, Plan::default());
-    workload_with(&mut e, seed, convert);
+    // With no fault planned an error is a real one, and every later check would pass on nothing.
+    if !workload_with(&mut e, seed, convert).finished {
+        return Err(format!("seed {seed}: the dry run failed with no fault injected"));
+    }
     let (writes, syncs) = fault::counts(&t.path);
     fault::disarm(&t.path);
     drop(e);

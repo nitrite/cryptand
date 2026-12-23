@@ -429,10 +429,24 @@ class OplogCheckTest {
                 case "backup": {
                     Path dest = path.resolveSibling(path.getFileName() + ".bak");
                     Files.deleteIfExists(dest);
+                    if (trace == null) {
+                        e.commitNow(true); // a backup is the last commit's: publish the log's writes first
+                    }
                     // The file's cipher, not the log's: a decrypt waits for pinned segments (14 §8.3).
                     org.dizitart.cryptand.ops.Backup.full(e, dest, e.superblock().cipher != 0
                             ? org.dizitart.cryptand.ops.Backup.Mode.CIPHERTEXT_COPY
                             : org.dizitart.cryptand.ops.Backup.Mode.PLAINTEXT, false);
+                    if (!erased && trace == null) {
+                        // F-300: a backup nobody opens proves nothing.
+                        Engine live = e;
+                        e = Engine.open(dest, options());
+                        try {
+                            digestCheck();
+                        } finally {
+                            e.close();
+                            e = live;
+                        }
+                    }
                 }
                     break;
                 case "erase":

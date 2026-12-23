@@ -4,11 +4,16 @@
 //! identified by a never-reused id**, which turns online backup, incremental
 //! backup and point-in-time recovery into bookkeeping rather than machinery.
 
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 
-use crate::container::{Durability, Profile};
-use crate::engine::Engine;
+use crate::container::{page_type, Durability, PageHeader, Profile, Superblock, SUPERBLOCK_BYTES};
+use crate::convert::{ConfirmDecrypt, ConvertApi};
+use crate::engine::{random_uuid_v4, Engine};
 use crate::error::{invalid, Result};
+use crate::posio::PosIo;
+use crate::security::{make_keyslot, random_bytes};
+use crate::spaceapi::Step;
 
 /// §2.1 — two modes for an encrypted database, and an implementation MUST make
 /// the caller choose rather than pick one.
@@ -38,16 +43,14 @@ pub struct BackupResult {
 }
 
 pub trait Backup {
+    /// A full copy of the last commit. `dest` is replaced only when the copy is complete.
     fn backup(&mut self, dest: &Path, mode: BackupMode) -> Result<BackupResult>;
-    fn backup_incremental(&mut self, dest: &Path, have: &[u64]) -> Result<BackupResult>;
-    fn segment_ids(&mut self) -> Result<Vec<u64>>;
+    /// Brings an earlier backup at `dest` up to the last commit, writing only
+    /// what differs (§2.2). Interrupted, `dest` opens as nothing at all.
+    fn backup_incremental(&mut self, dest: &Path) -> Result<BackupResult>;
 }
 
 impl Backup for Engine {
-    fn segment_ids(&mut self) -> Result<Vec<u64>> {
-        Ok(self.all_refs()?.into_iter().map(|r| r.segment_id).collect())
-    }
-
     fn backup(&mut self, dest: &Path, mode: BackupMode) -> Result<BackupResult> {
         let encrypted = self.sb.cipher != 0;
         match (&mode, encrypted) {
@@ -57,117 +60,167 @@ impl Backup for Engine {
                      ask for BackupMode::PlaintextDowngrade by name",
                 )
             }
-            (BackupMode::CiphertextCopy, false) | (BackupMode::ReEncrypted { .. }, false) => {
-                return invalid("this database is not encrypted; use BackupMode::Plain")
-            }
-            _ => {}
+            (BackupMode::Plain, false) | (_, true) => {}
+            _ => return invalid("this database is not encrypted; use BackupMode::Plain"),
         }
-        let mut result = BackupResult::default();
-
-        // 1. take a snapshot (nothing is locked; nothing is quiesced — that
-        //    falls out of immutability).
-        let snap = self.snapshot()?;
-        // 2. copy the superblock's roots and every extent reachable from them.
-        let bytes = self.pager.snapshot_bytes()?;
-        result.bytes_copied = bytes.len() as u64;
-        std::fs::write(dest, &bytes)?;
-        self.release(&snap);
-
-        // 3. write a fresh superblock into the destination.
-        let mut out = crate::pager::Pager::open(dest, self.pager.page_size, self.pager.page_count)?;
-        let mut sb = self.sb.clone();
-        sb.live_key_bytes = self.written_key_bytes; // the roots copied are the last commit's
-        match &mode {
-            BackupMode::CiphertextCopy => {
-                // The one exception to the new-uuid rule, and the reason the
-                // rule exists: the copy is the same cryptographic object.
-                result.kept_source_uuid = true;
-            }
-            BackupMode::PlaintextDowngrade => {
-                sb.cipher = 0;
-                sb.sb_mac = [0u8; 32];
-                sb.keyslots = [0u8; 576];
-                sb.features_required &= !crate::container::feature::bit(crate::container::feature::CIPHER);
-                sb.database_uuid = crate::engine::random_uuid_v4();
-                result.downgraded = true;
-            }
-            _ => {
-                // §2.1: an implementation MUST NOT copy the source's
-                // `database_uuid` — two files with the same uuid break
-                // incremental backup, and on an encrypted file they **share a
-                // content key**, because §3.4 derives subkeys with the uuid as
-                // HKDF salt.
-                sb.database_uuid = crate::engine::random_uuid_v4();
-            }
+        self.refuse_own_path(dest)?;
+        let converts = matches!(mode, BackupMode::PlaintextDowngrade | BackupMode::ReEncrypted { .. });
+        if converts && !self.checkpoint_commits().is_empty() {
+            return invalid("a backup that changes the encryption refuses while checkpoints exist; drop them first");
         }
-        sb.writer_id = format!("cryptand-rust-backup/{}", env!("CARGO_PKG_VERSION"));
-        let image = sb.encode();
-        out.write_at(0, &image)?;
-        out.write_at(self.pager.page_size as u64, &image)?;
-        out.sync(Durability::Sync)?;
-        result.segments_copied = self.all_refs()?.len() as u64;
-        result.vlog_segments_copied = self.vlog_stats.len() as u64;
-        Ok(result)
+        let tmp = suffixed(dest, ".backup");
+        let _ = std::fs::remove_file(&tmp);
+        let r = self.backup_to(&tmp, &mode, converts);
+        let r = r.and_then(|r| std::fs::rename(&tmp, dest).map(|_| r).map_err(Into::into));
+        if converts {
+            let _ = std::fs::remove_file(crate::multiproc::sidecar_path(&tmp));
+        }
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else if let Some(Ok(d)) = dest.parent().map(File::open) {
+            let _ = d.sync_all(); // the rename itself, durable
+        }
+        r
     }
 
-    /// §2.2 — because `segment_id` and `vlog_segment_id` are globally unique
-    /// and never reused, an incremental backup is a set difference. Its size is
-    /// proportional to what changed, not to what the changes touched.
-    fn backup_incremental(&mut self, dest: &Path, have: &[u64]) -> Result<BackupResult> {
-        let mut r = BackupResult::default();
-        let mut out = if dest.exists() {
-            crate::pager::Pager::open(dest, self.pager.page_size, self.pager.page_count)?
-        } else {
-            crate::pager::Pager::create(dest, self.pager.page_size)?
-        };
-        for rf in self.all_refs()? {
-            if have.contains(&rf.segment_id) {
-                continue;
-            }
-            let extent = self.pager.read_extent(rf.start_page, rf.pages)?;
-            out.write_at(rf.start_page * self.pager.page_size as u64, &extent)?;
-            r.segments_copied += 1;
-            r.bytes_copied += extent.len() as u64;
+    fn backup_incremental(&mut self, dest: &Path) -> Result<BackupResult> {
+        if !dest.exists() {
+            let mode = if self.sb.cipher != 0 { BackupMode::CiphertextCopy } else { BackupMode::Plain };
+            return self.backup(dest, mode);
         }
-        for s in self.vlog_stats.values() {
-            if have.contains(&s.segment_id) || s.pages == 0 || s.retired() {
-                continue;
-            }
-            let extent = self.pager.read_extent(s.start_page, s.pages)?;
-            out.write_at(s.start_page * self.pager.page_size as u64, &extent)?;
-            r.vlog_segments_copied += 1;
-            r.bytes_copied += extent.len() as u64;
+        self.refuse_own_path(dest)?;
+        let f = OpenOptions::new().read(true).write(true).open(dest)?;
+        // An encrypted copy is the source's own cryptographic object; any
+        // other keeps the uuid it was given, never the source's (§2.1).
+        let mut uuid = self.sb.database_uuid;
+        if self.sb.cipher == 0 {
+            let mut head = vec![0u8; SUPERBLOCK_BYTES];
+            let had = f.read_exact_at(&mut head, 0).ok().and_then(|_| Superblock::parse(&head).ok());
+            uuid = match had {
+                Some(s) if s.cipher == 0 && s.database_uuid != uuid => s.database_uuid,
+                _ => random_uuid_v4(),
+            };
         }
-        // Copy the reserved trees' pages wholesale: they are small, hot and
-        // rewritten copy-on-write, so a delta over them buys nothing.
-        let mut pages = Vec::new();
-        for t in [
-            &self.catalog.tree,
-            &self.catalog.by_id,
-            &self.attributes.tree,
-            &self.manifest.tree,
-            &self.vlog_stats_tree,
-            &self.checkpoints,
-            &self.changefeed,
-            &self.freelist,
-        ] {
-            let tree = crate::cow::CowTree::new(t.tree_id, t.root, t.root_nonce);
-            tree.reachable(&mut self.pager, &mut pages)?;
-        }
-        for p in pages {
-            let page = self.pager.read_page(p)?;
-            out.write_at(p * self.pager.page_size as u64, &page)?;
-            r.bytes_copied += page.len() as u64;
-        }
-        let mut sb = self.sb.clone();
-        sb.live_key_bytes = self.written_key_bytes; // the roots copied are the last commit's
-        sb.writer_id = format!("cryptand-rust-backup/{}", env!("CARGO_PKG_VERSION"));
-        let image = sb.encode();
-        out.write_at(0, &image)?;
-        out.write_at(self.pager.page_size as u64, &image)?;
-        out.sync(Durability::Sync)?;
+        let mut r = self.copy_last_commit(&f, |sb| sb.database_uuid = uuid)?;
+        r.kept_source_uuid = self.sb.cipher != 0;
         Ok(r)
     }
+}
+
+impl Engine {
+    fn refuse_own_path(&self, dest: &Path) -> Result<()> {
+        let own = self.pager.path.as_ref().and_then(|p| p.canonicalize().ok());
+        if own.is_some() && own == dest.canonicalize().ok() {
+            return invalid("a backup cannot overwrite its own source");
+        }
+        Ok(())
+    }
+
+    fn backup_to(&mut self, tmp: &Path, mode: &BackupMode, converts: bool) -> Result<BackupResult> {
+        let f = OpenOptions::new().read(true).write(true).create_new(true).open(tmp)?;
+        crate::pager::chmod_owner_only(tmp)?;
+        if !converts {
+            let keep = *mode == BackupMode::CiphertextCopy;
+            let mut r = self.copy_last_commit(&f, |sb| {
+                if !keep {
+                    sb.database_uuid = random_uuid_v4();
+                }
+            })?;
+            r.kept_source_uuid = keep;
+            return Ok(r);
+        }
+        // A ciphertext copy under a throwaway key, then the ordinary
+        // decrypt() or key rotation on that copy.
+        let Some(ring) = &self.keys else { return invalid("the file is not unlocked") };
+        let key = random_bytes::<32>();
+        let slot = make_keyslot(ring.master_key(), &ring.database_uuid, 0, &key, 0, 0, 0, 0, "backup")?.encode();
+        let mut r = self.copy_last_commit(&f, |sb| {
+            sb.keyslots.fill(0);
+            sb.keyslots[..slot.len()].copy_from_slice(&slot);
+            // 14 §4.1: the copy seals pages under the source's key until it is
+            // converted, so its counters must never meet the source's.
+            sb.next_nonce |= 1 << 62;
+        })?;
+        drop(f);
+        let mut e = Engine::open(tmp, Some(&key))?;
+        if let BackupMode::ReEncrypted { password } = mode {
+            let (t, m, p) = (e.profile.argon2_t_cost, e.profile.argon2_m_cost_kib, e.profile.argon2_parallelism);
+            let mut e = crate::rotate::rotate_to(e, Some(random_uuid_v4()), password, 1, t, m, p)?;
+            e.close(true)?;
+            return Ok(r);
+        }
+        e.decrypt(ConfirmDecrypt::RemoveEncryption)?;
+        while e.convert_step()? == Step::More {}
+        if e.sb.cipher != 0 {
+            return invalid("the copy still holds encrypted data and was discarded");
+        }
+        e.sb.database_uuid = random_uuid_v4();
+        e.commit(Durability::Sync)?;
+        e.commit(Durability::Sync)?; // so neither slot keeps the source's uuid
+        e.close(true)?;
+        r.downgraded = true;
+        Ok(r)
+    }
+
+    /// §2.1: the pages of the last commit, then a superblock naming them in
+    /// both slots. Read from the slot, not from `self.sb`: work since that
+    /// commit has moved the counters, and nothing it frees is reused yet.
+    /// Pages `f` already holds are not written again. The slots are cleared
+    /// first, so an interrupted copy is no database.
+    fn copy_last_commit(&mut self, f: &File, edit: impl FnOnce(&mut Superblock)) -> Result<BackupResult> {
+        let ps = self.pager.page_size;
+        let mut sb = Superblock::parse(&self.pager.read_slot(self.pager.last_slot as u8)?)?;
+        edit(&mut sb);
+        sb.writer_id = format!("cryptand-rust-backup/{}", env!("CARGO_PKG_VERSION"));
+        sb.durability_achieved = Durability::Sync as u8;
+        let held = f.metadata()?.len();
+        f.write_all_at(&vec![0u8; 2 * ps], 0)?;
+        f.sync_all()?;
+        let mut r = BackupResult { bytes_copied: 2 * ps as u64, ..Default::default() };
+        let mut written = vec![false; sb.page_count as usize];
+        let mut old = vec![0u8; ps];
+        let step = ((1 << 20) / ps) as u64;
+        let mut p = 2;
+        while p < sb.page_count {
+            let n = step.min(sb.page_count - p);
+            let buf = self.pager.read_at(p * ps as u64, n as usize * ps)?;
+            for (page, new) in (p..).zip(buf.chunks(ps)) {
+                let at = page * ps as u64;
+                if at + ps as u64 <= held {
+                    f.read_exact_at(&mut old, at)?;
+                    if old == new {
+                        continue;
+                    }
+                }
+                f.write_all_at(new, at)?;
+                written[page as usize] = true;
+                r.bytes_copied += ps as u64;
+                // Counted from the pages: the engine's own list may be ahead of the commit.
+                r.segments_copied += PageHeader::parse(new).is_ok_and(|h| h.page_type == page_type::SEGMENT_HEADER) as u64;
+            }
+            p += n;
+        }
+        f.set_len(sb.page_count * ps as u64)?;
+        f.sync_all()?;
+        let mut image = sb.encode();
+        if sb.cipher != 0 {
+            let Some(ring) = &self.keys else { return invalid("the file is not unlocked") };
+            ring.seal_superblock(&mut image);
+        }
+        f.write_all_at(&image, 0)?;
+        f.write_all_at(&image, ps as u64)?;
+        f.sync_all()?;
+        r.vlog_segments_copied = self.vlog_stats.values()
+            .filter(|s| (s.start_page..s.start_page + s.pages as u64).any(|p| written.get(p as usize) == Some(&true)))
+            .count() as u64;
+        Ok(r)
+    }
+}
+
+pub(crate) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
 }
 
 /// §2.3 — restore is a file copy plus an open, and an implementation MUST run

@@ -1402,10 +1402,6 @@ impl Pager {
         }
         Ok(())
     }
-
-    pub fn snapshot_bytes(&mut self) -> Result<Vec<u8>> {
-        self.read_at(0, (self.page_count as usize) * self.page_size)
-    }
 }
 
 /// `01-container.md` §10 — "one writing **process** per database, enforced by

@@ -63,6 +63,8 @@ struct Run {
     seen_visible: u64,
     /// After `erase` nothing can unlock the file; the replay stops there.
     erased: bool,
+    /// A trace records the log's own commits only, so a backup adds none (and is not compared).
+    traced: bool,
 }
 
 impl Run {
@@ -257,7 +259,21 @@ impl Run {
                 let dest = self.path.with_extension("bak");
                 let _ = std::fs::remove_file(&dest);
                 let mode = if self.e.sb.cipher != 0 { BackupMode::CiphertextCopy } else { BackupMode::Plain };
+                // A backup is the last commit's: publish the log's writes first.
+                if !self.traced {
+                    self.e.commit(Durability::Sync).map_err(|e| format!("backup commit: {e}"))?;
+                }
                 self.e.backup(&dest, mode).map_err(|e| format!("backup: {e}"))?;
+                if !self.erased && !self.traced {
+                    // F-300: a backup nobody opens proves nothing.
+                    let key = (self.e.sb.cipher != 0).then_some(&KEY[..]);
+                    let mut copy = Engine::open(&dest, key).map_err(|e| format!("open backup: {e}"))?;
+                    copy.now_ms = Some(self.clock);
+                    std::mem::swap(&mut self.e, &mut copy);
+                    let r = self.digest_check();
+                    std::mem::swap(&mut self.e, &mut copy);
+                    r.map_err(|e| format!("backup: {e}"))?;
+                }
             }
             "erase" if self.encrypted => {
                 use cryptand::keyapi::KeyApi;
@@ -367,7 +383,7 @@ fn replay_traced(log: &str, dir: &Path, mut trace: Option<&mut Vec<String>>) -> 
     // The model's clock starts at 0; the engine's must too, or maintenance
     // (which drops expired rows) reads the wall clock until the first ttl_advance.
     e.now_ms = Some(0);
-    let mut r = Run { path: path.clone(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false };
+    let mut r = Run { path: path.clone(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false, traced: trace.is_some() };
     let out = (|| {
         for (n, l) in lines.enumerate() {
             let j: J = serde_json::from_str(l).map_err(|e| format!("line {}: {e}", n + 2))?;
@@ -438,7 +454,7 @@ fn hop(log: &str, db: &Path, from: usize, to: usize) -> Result<String, String> {
     e.now_ms = Some(clock);
     let trees = h["trees"].as_u64().unwrap_or(1) as u32;
     let seen_visible = e.visible_seq;
-    let mut r = Run { path: db.to_path_buf(), encrypted, e, committed: model.clone(), model, snaps: HashMap::new(), clock, trees, seen_visible, erased: false };
+    let mut r = Run { path: db.to_path_buf(), encrypted, e, committed: model.clone(), model, snaps: HashMap::new(), clock, trees, seen_visible, erased: false, traced: false };
     let out = (|| {
         r.digest_check().map_err(|e| format!("at open: {e}"))?;
         for (n, l) in lines.iter().enumerate().take(to - 1).skip(from - 1) {
@@ -487,7 +503,7 @@ fn torture_child(log: &str, db: &Path) -> Result<(), String> {
     // The model's clock starts at 0; the engine's must too, or maintenance
     // (which drops expired rows) reads the wall clock until the first ttl_advance.
     e.now_ms = Some(0);
-    let mut r = Run { path: db.to_path_buf(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false };
+    let mut r = Run { path: db.to_path_buf(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false, traced: false };
     for (n, l) in log.lines().enumerate().skip(1) {
         let j: J = serde_json::from_str(l).map_err(|e| format!("line {}: {e}", n + 1))?;
         // The harness's own control (PLAN rule 5): acknowledge a commit that
@@ -536,7 +552,7 @@ fn torture_check(log: &str, db: &Path, ack: usize) -> Result<usize, String> {
     // The model's clock starts at 0; the engine's must too, or maintenance
     // (which drops expired rows) reads the wall clock until the first ttl_advance.
     e.now_ms = Some(0);
-    let mut r = Run { path: db.to_path_buf(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false };
+    let mut r = Run { path: db.to_path_buf(), encrypted, e, model: Model::new(), committed: Model::new(), snaps: HashMap::new(), clock: 0, trees, seen_visible, erased: false, traced: false };
     let mut last_err = String::new();
     for p in 1..=lines.len() {
         if p > 1 {

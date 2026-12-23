@@ -20,12 +20,15 @@
 ///     downgrade**, and MUST be refused unless the caller asks for it by name.
 library;
 
+import 'dart:io';
 import 'dart:typed_data';
 
-import 'engine.dart';
+import 'container.dart';
+import 'database.dart';
 import 'errors.dart';
-import 'segment.dart';
-import 'verify.dart';
+import 'file.dart';
+import 'multiproc.dart';
+import 'security.dart';
 
 /// §2.1's two modes for an encrypted source, plus the plain case.
 enum BackupMode {
@@ -52,232 +55,163 @@ final class BackupResult {
   const BackupResult({
     required this.mode,
     required this.segmentsCopied,
-    required this.segmentsSkipped,
+    required this.vlogSegmentsCopied,
     required this.bytesCopied,
-    required this.databaseUuid,
-    required this.writers,
     required this.warnings,
-    required this.verified,
   });
 
   final BackupMode mode;
+
+  /// Segments and value-log segments with at least one page written.
   final int segmentsCopied;
-
-  /// §2.2: an incremental backup copies "every segment whose id is absent from
-  /// the destination's manifest" — these are the ones already there.
-  final int segmentsSkipped;
-
+  final int vlogSegmentsCopied;
   final int bytesCopied;
-  final Uint8List databaseUuid;
-  final List<String> writers;
   final List<String> warnings;
 
-  /// §2.3: "An implementation MUST run the verification pass over a restored
-  /// file before reporting success."
-  final bool verified;
-
   @override
-  String toString() => '${mode.name}: $segmentsCopied copied, '
-      '$segmentsSkipped skipped, $bytesCopied B'
+  String toString() => '${mode.name}: $segmentsCopied segments, '
+      '$vlogSegmentsCopied value-log segments, $bytesCopied B'
       '${warnings.isEmpty ? "" : "\n  !! ${warnings.join("\n  !! ")}"}';
 }
 
-/// §2.1 and §2.2.
+/// §2.1 and §2.2: the pages of the last commit under a new superblock.
 final class Backup {
   Backup._();
 
-  /// An online full backup, §2.1.
-  ///
-  /// [destination] must be a fresh engine. The source stays readable and
-  /// writable throughout — nothing is locked and nothing is quiesced, because
-  /// every extent the backup reads is immutable.
-  static BackupResult full(
-    Engine source,
-    Engine destination, {
-    BackupMode mode = BackupMode.plaintext,
-    required Uint8List newUuid,
-    String backupToolId = 'cryptand-backup',
-    bool compacting = false,
-    bool allowDowngrade = false,
-  }) =>
-      _copy(source, destination,
-          mode: mode,
-          newUuid: newUuid,
-          backupToolId: backupToolId,
-          compacting: compacting,
-          allowDowngrade: allowDowngrade,
-          incremental: false);
-
-  /// An incremental backup, §2.2.
-  ///
-  /// "Because `segment_id` and `vlog_segment_id` are globally unique and never
-  /// reused, an incremental backup is a set difference." Nothing diffs file
-  /// contents; the destination's manifest already records which ids it holds.
-  ///
-  /// This is the property an LSM's immutable segments give and an in-place
-  /// B-tree cannot: **the backup's size is proportional to what changed, not
-  /// to what the changes touched.**
-  static BackupResult incremental(
-    Engine source,
-    Engine destination, {
-    BackupMode mode = BackupMode.plaintext,
-    String backupToolId = 'cryptand-backup',
-    bool allowDowngrade = false,
-  }) =>
-      _copy(source, destination,
-          mode: mode,
-          newUuid: destination.databaseUuid,
-          backupToolId: backupToolId,
-          compacting: false,
-          allowDowngrade: allowDowngrade,
-          incremental: true);
-
-  static BackupResult _copy(
-    Engine source,
-    Engine destination, {
-    required BackupMode mode,
-    required Uint8List newUuid,
-    required String backupToolId,
-    required bool compacting,
-    required bool allowDowngrade,
-    required bool incremental,
-  }) {
-    final warnings = <String>[];
-
-    if (mode == BackupMode.decryptedDowngrade && !allowDowngrade) {
+  /// An online full backup of [source]'s last commit. The file at [path] is
+  /// replaced only when the copy is complete. [password] opens a
+  /// [BackupMode.reEncrypted] copy, and is zeroed.
+  static Future<BackupResult> full(Database source, String path,
+      {BackupMode mode = BackupMode.plaintext, List<int>? password}) async {
+    final encrypted = source.engine.keys != null;
+    if (encrypted && mode == BackupMode.plaintext) {
       throw const InvalidArgumentException(
           'an unencrypted backup of an encrypted database is a silent '
-          'downgrade and MUST be asked for by name '
-          '(spec/13-operations.md section 2.1)');
+          'downgrade and MUST be asked for by name: '
+          'BackupMode.decryptedDowngrade (spec/13-operations.md section 2.1)');
     }
-    if (mode == BackupMode.decryptedDowngrade) {
-      warnings.add('the backup is UNENCRYPTED while the source is encrypted');
+    if (!encrypted && mode != BackupMode.plaintext) {
+      throw const InvalidArgumentException(
+          'this database is not encrypted; use BackupMode.plaintext');
     }
-
-    _refuseIncomplete(source);
-
-    // §2.1's uuid rule, and its one exception.
-    if (mode == BackupMode.ciphertextCopy) {
-      destination.databaseUuid = Uint8List.fromList(source.databaseUuid);
-      warnings.add(
-          'ciphertext copy keeps the source database_uuid: it is the same '
-          'cryptographic object. It MUST NOT be opened for writing while the '
-          'source is being written — two writers allocating from one '
-          'next_nonce lineage collide (spec/14-security.md section 4.1)');
-    } else {
-      if (_sameBytes(newUuid, source.databaseUuid)) {
-        throw const InvalidArgumentException(
-            'a backup MUST NOT copy the source database_uuid: two files '
-            'sharing one break incremental backup and, on an encrypted file, '
-            'share a content key (spec/13-operations.md section 2.1)');
+    if ((mode == BackupMode.reEncrypted) != (password != null)) {
+      throw const InvalidArgumentException(
+          'a password goes with BackupMode.reEncrypted, and only with it');
+    }
+    _refuseOwnPath(source, path);
+    final converts = mode == BackupMode.reEncrypted ||
+        mode == BackupMode.decryptedDowngrade;
+    if (converts && source.engine.checkpoints.all.isNotEmpty) {
+      throw const InvalidArgumentException(
+          'a backup that changes the encryption refuses while checkpoints '
+          'exist; drop them first');
+    }
+    final tmp = '$path.backup';
+    if (File(tmp).existsSync()) File(tmp).deleteSync();
+    try {
+      final key = converts ? randomBytes(32) : null;
+      final f = DatabaseFile.createOwnerOnly(tmp);
+      final (int, int, int) copied;
+      try {
+        copied = DatabaseFile.copyLastCommit(source, f,
+            uuid: encrypted ? null : _newUuid(), throwawayKey: key);
+      } finally {
+        f.closeSync();
       }
-      destination.databaseUuid = Uint8List.fromList(newUuid);
-    }
-
-    // §2.1: "its `writers` list carried over plus the backup tool's id".
-    final writers = [...source.writers];
-    if (!writers.contains(backupToolId)) writers.add(backupToolId);
-    destination.writers
-      ..clear()
-      ..addAll(writers);
-
-    // The set difference of §2.2. For a full backup the destination is empty,
-    // so every id is absent and everything is copied — one code path.
-    final have = <int>{
-      for (var l = 0; l <= destination.lastLevel; l++)
-        for (final r in destination.refsAt(l)) r.segmentId
-    };
-
-    // Dropped first: a new segment may share a dropped one's manifest key.
-    final srcIds = {
-      for (var l = 0; l <= source.lastLevel; l++)
-        for (final r in source.refsAt(l)) r.segmentId
-    };
-    // §2.2: "Deleted segments are dropped from the destination's manifest and
-    // their extents freed there."
-    if (incremental) {
-      for (var l = 0; l <= destination.lastLevel; l++) {
-        for (final r in [...destination.refsAt(l)]) {
-          if (!srcIds.contains(r.segmentId)) {
-            destination.manifest.remove(r);
-            destination.extents.remove(r.segmentId);
-            if (r.startPage != 0) {
-              destination.store.freeExtent(r.startPage, r.pages);
-            }
-          }
-        }
+      if (key != null) await _convert(tmp, key, password);
+      File(tmp).renameSync(path);
+      return _result(mode, copied);
+    } finally {
+      for (final left in [tmp, sidecarPath(tmp)]) {
+        if (File(left).existsSync()) File(left).deleteSync();
       }
     }
-    var copied = 0;
-    var skipped = 0;
-    var bytes = 0;
-    final wanted = <int>{};
-
-    for (var l = 0; l <= source.lastLevel; l++) {
-      for (final ref in source.refsAt(l)) {
-        wanted.add(ref.segmentId);
-        if (have.contains(ref.segmentId)) {
-          skipped++;
-          continue;
-        }
-        final seg = source.segment(ref);
-        destination.manifest.add(destination.place(seg, level: l, group: ref.group));
-        copied++;
-        bytes += seg.extent.length;
-      }
-    }
-
-    destination.clearLevelCache();
-    destination.visibleSeq = source.visibleSeq;
-    destination.commitId = source.commitId;
-
-    if (compacting) {
-      // §2.1: "A backup MAY compact as it copies... it is the recommended way
-      // to reclaim space fully."
-      destination.compactSync();
-    }
-
-    // §2.3: verify before reporting success.
-    destination.recountKeyBytes = true; // its segments are the source's now
-    final report = destination.verifyStructure();
-    destination.recountKeyBytes = false;
-    if (!report.isSound) {
-      warnings.add('verification found ${report.findings.length} problems');
-    }
-
-    return BackupResult(
-      mode: mode,
-      segmentsCopied: copied,
-      segmentsSkipped: skipped,
-      bytesCopied: bytes,
-      databaseUuid: destination.databaseUuid,
-      writers: writers,
-      warnings: warnings,
-      verified: report.isSound,
-    );
   }
 
-  /// F-300: only segments are copied, so a source that keeps anything else is
-  /// refused rather than backed up without it.
-  /// ponytail: goes away when the backup copies the file's pages instead.
-  static void _refuseIncomplete(Engine source) {
-    Never no(String what) => throw InvalidArgumentException(
-        'this backup would lose $what; copy the closed database file instead');
-    if (source.memtableEntriesNow.isNotEmpty) no('rows not yet flushed');
-    for (final MapEntry(key: name, value: tree) in source.outerTrees.entries) {
-      if (name != 'tree 7' && tree.root != 0) no(name);
-    }
-    for (var l = 0; l <= source.lastLevel; l++) {
-      for (final ref in source.refsAt(l)) {
-        for (final c = source.segment(ref).cursor()..seekFirst();
-            c.isValid;
-            c.next()) {
-          if (ValueKind.isPointer(c.record().valueKind)) {
-            no('values stored outside the index');
-          }
-        }
+  /// Brings an earlier backup at [path] up to [source]'s last commit, writing
+  /// only the pages that differ, §2.2. Interrupted, [path] is no database.
+  static Future<BackupResult> incremental(Database source, String path) async {
+    final encrypted = source.engine.keys != null;
+    final mode = encrypted ? BackupMode.ciphertextCopy : BackupMode.plaintext;
+    if (!File(path).existsSync()) return full(source, path, mode: mode);
+    _refuseOwnPath(source, path);
+    final f = File(path).openSync(mode: FileMode.append);
+    try {
+      Uint8List? uuid;
+      if (!encrypted) {
+        // The backup keeps the uuid it was given; never the source's (§2.1).
+        f.setPositionSync(0);
+        final head = f.readSync(Sb.size);
+        final had = head.length == Sb.size ? Superblock.tryDecode(head) : null;
+        uuid = had != null &&
+                had.cipher == 0 &&
+                !_sameBytes(had.databaseUuid, source.engine.databaseUuid)
+            ? had.databaseUuid
+            : _newUuid();
       }
+      return _result(
+          mode, DatabaseFile.copyLastCommit(source, f, uuid: uuid));
+    } finally {
+      f.closeSync();
     }
+  }
+
+  /// The engine's own decrypt or key rotation, on a ciphertext copy.
+  static Future<void> _convert(
+      String path, Uint8List key, List<int>? password) async {
+    var db = await DatabaseFile.open(path, key: key);
+    try {
+      if (password != null) {
+        db = DatabaseFile.reEncrypt(db, _newUuid(), password);
+        return;
+      }
+      await db.decrypt(confirmRemoveEncryption: true);
+      while (await db.convertStep()) {}
+      final e = db.engine;
+      if (e.keys != null) {
+        throw const InvalidArgumentException(
+            'the copy still holds encrypted data and was discarded');
+      }
+      e.databaseUuid = _newUuid();
+      await e.commit();
+      await e.commit(); // so neither slot keeps the source's uuid
+    } finally {
+      await db.engine.close();
+    }
+  }
+
+  static BackupResult _result(BackupMode mode, (int, int, int) copied) =>
+      BackupResult(
+        mode: mode,
+        segmentsCopied: copied.$1,
+        vlogSegmentsCopied: copied.$2,
+        bytesCopied: copied.$3,
+        warnings: [
+          if (mode == BackupMode.decryptedDowngrade)
+            'the backup is UNENCRYPTED while the source is encrypted',
+          if (mode == BackupMode.ciphertextCopy)
+            'ciphertext copy keeps the source database_uuid: it is the same '
+                'cryptographic object. It MUST NOT be opened for writing while '
+                'the source is being written — two writers allocating from one '
+                'next_nonce lineage collide (spec/14-security.md section 4.1)',
+        ],
+      );
+
+  static void _refuseOwnPath(Database source, String path) {
+    final own = source.engine.store.file?.path;
+    if (own != null &&
+        File(path).existsSync() &&
+        FileSystemEntity.identicalSync(own, path)) {
+      throw const InvalidArgumentException(
+          'a backup cannot overwrite its own source');
+    }
+  }
+
+  static Uint8List _newUuid() {
+    final u = randomBytes(16);
+    u[6] = u[6] & 0x0F | 0x40; // version 4
+    u[8] = u[8] & 0x3F | 0x80;
+    return u;
   }
 
   static bool _sameBytes(Uint8List a, Uint8List b) {

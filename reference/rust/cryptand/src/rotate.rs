@@ -9,7 +9,6 @@
 
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
-use std::path::{Path, PathBuf};
 
 use crate::container::{Durability, PageHeader, PAGE_HEADER_BYTES};
 use crate::engine::Engine;
@@ -28,7 +27,21 @@ use crate::vlog::{self, DATA_OFFSET};
 /// checkpoints pin extents sealed under the old key. Step it, and walk the
 /// checkpoints' extents, when large files need rotating online.
 pub fn rotate_master_key(
+    e: Engine,
+    credential: &[u8],
+    kdf: u8,
+    t_cost: u32,
+    m_cost_kib: u32,
+    lanes: u32,
+) -> Result<Engine> {
+    rotate_to(e, None, credential, kdf, t_cost, m_cost_kib, lanes)
+}
+
+/// As above; `uuid` also gives the file a new `database_uuid`, for a
+/// re-encrypted backup (13 §2.1).
+pub(crate) fn rotate_to(
     mut e: Engine,
+    uuid: Option<[u8; 16]>,
     credential: &[u8],
     kdf: u8,
     t_cost: u32,
@@ -109,8 +122,9 @@ pub fn rotate_master_key(
 
     let old = e.keys.clone().unwrap();
     let master = random_bytes::<32>();
-    let new = KeyRing::from_master(master, e.sb.database_uuid, 0);
-    let tmp = sibling(&path);
+    let uuid = uuid.unwrap_or(e.sb.database_uuid);
+    let new = KeyRing::from_master(master, uuid, 0);
+    let tmp = crate::backup::suffixed(&path, ".rotate");
     let _ = std::fs::remove_file(&tmp);
     std::fs::copy(&path, &tmp)?;
     crate::pager::chmod_owner_only(&tmp)?;
@@ -220,6 +234,7 @@ pub fn rotate_master_key(
         // One keyslot, under the new master; both superblock slots, so the
         // fallback cannot carry a keyslot for the old one.
         let mut sb = e.sb.clone();
+        sb.database_uuid = uuid;
         sb.keyslots.fill(0);
         let slot = make_keyslot(&master, &sb.database_uuid, 0, credential, kdf, t_cost, m_cost_kib, lanes, "keyslot 0")?;
         sb.keyslots[..keyslot::SIZE].copy_from_slice(&slot.encode());
@@ -243,10 +258,3 @@ pub fn rotate_master_key(
     drop(e);
     Engine::open(&path, Some(credential))
 }
-
-fn sibling(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(".rotate");
-    PathBuf::from(s)
-}
-

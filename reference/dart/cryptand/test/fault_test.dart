@@ -68,7 +68,12 @@ final class Faults implements FileHook {
 
   static String _k(String path) => File(path).absolute.path;
 
+  /// Whether a planned fault has been raised since [arm]. Anything else a
+  /// workload throws is a real failure, not a simulated one.
+  static bool fired = false;
+
   static void arm(String path, Plan plan) {
+    fired = false;
     _armed[_k(path)] = _State(plan);
     fileHook = _instance;
   }
@@ -80,7 +85,12 @@ final class Faults implements FileHook {
     return s == null ? (0, 0) : (s.writes, s.syncs);
   }
 
-  static Never _dead() => throw const FileSystemException('fault: power lost');
+  static Never _raise(String what) {
+    fired = true;
+    throw FileSystemException('fault: $what');
+  }
+
+  static Never _dead() => _raise('power lost');
 
   @override
   void beforeWrite(RandomAccessFile f, int pos, List<int> bytes) {
@@ -93,7 +103,7 @@ final class Faults implements FileHook {
       _dead();
     }
     if (s.plan.enospcAtWrite == n) {
-      throw const FileSystemException('fault: ENOSPC (No space left on device)');
+      _raise('ENOSPC (No space left on device)');
     }
     final old = Uint8List(bytes.length);
     final size = f.lengthSync();
@@ -116,7 +126,7 @@ final class Faults implements FileHook {
     if (s == null) return true;
     if (s.dead) _dead();
     if (s.plan.eioAtSync == s.syncs++) {
-      throw const FileSystemException('fault: EIO (Input/output error)');
+      _raise('EIO (Input/output error)');
     }
     if (!s.plan.syncLies) s.pending.clear();
     // The cut is modelled from [pending], so no real fsync: thousands of them
@@ -270,6 +280,7 @@ Future<_Run> _workload(Engine e, int seed,
       if (e.durabilityAchieved == Durability.sync) run.syncedVis = run.lastVis;
       if (_mod(r, 4) == 0) await e.compact();
     } on Object {
+      if (!Faults.fired) rethrow; // never a silent, empty run
       return run;
     } finally {
       final b = _nonceBound(e);
@@ -426,6 +437,47 @@ int _below(List<int> rng, int n) => _mod(_mix(rng), n < 1 ? 1 : n);
 
 void main() {
   _f095();
+
+  /// F-301: checking an unsynced superblock at open left a descriptor behind;
+  /// some thousand reopens in, the process could open nothing more. Closing it
+  /// must not cost the writer its lock (F-204).
+  test('reopening after an unsynced commit leaks no handle', () async {
+    final dir = Directory.systemTemp.createTempSync('f301-');
+    final path = '${dir.path}/db.cryptand';
+    final name = dir.path.split('/').last;
+    int handles() => (Process.runSync('lsof', ['-p', '$pid']).stdout as String)
+        .split('\n')
+        .where((l) => l.endsWith('/$name/db.cryptand')) // other suites share this process
+        .length;
+    try {
+      for (final encrypted in [false, true]) {
+        var db = await _create(path, encrypted);
+        for (var i = 0; i < 3; i++) {
+          await db.engine.put(_tree, _k(i), Uint8List(3000));
+          await db.engine.flush();
+          await db.engine.commit(durability: Durability.os);
+          _abandon(db);
+          db = await DatabaseFile.open(path,
+              key: encrypted ? Uint8List.fromList(_key) : null);
+          expect(db.engine.get(_tree, _k(i)), hasLength(3000));
+        }
+        final other = Process.runSync('python3', [
+          '-c',
+          'import fcntl,sys\n'
+              'f=open(sys.argv[1],"r+b")\n'
+              'try: fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1,1<<62); print("free")\n'
+              'except OSError: print("locked")',
+          path
+        ]);
+        expect(other.stdout, 'locked\n', reason: '${other.stderr}');
+        await db.engine.close();
+        expect(handles(), 0);
+        File(path).deleteSync();
+      }
+    } finally {
+      dir.deleteSync(recursive: true);
+    }
+  }, testOn: 'mac-os || linux');
 
   test('power cut at a random write', () async {
     await _check('crash', (c, rng) => Plan()..crashAtWrite = _below(rng, c.$1));

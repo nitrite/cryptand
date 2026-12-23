@@ -2,22 +2,12 @@ package org.dizitart.cryptand.ops;
 
 import org.dizitart.cryptand.CorruptionException;
 import org.dizitart.cryptand.InvalidArgumentException;
-import org.dizitart.cryptand.container.BtreePage;
-import org.dizitart.cryptand.container.Profile;
 import org.dizitart.cryptand.container.Superblock;
-import org.dizitart.cryptand.key.Ikey;
 import org.dizitart.cryptand.lsm.Engine;
-import org.dizitart.cryptand.lsm.RangeDelete;
-import org.dizitart.cryptand.lsm.Segment;
-import org.dizitart.cryptand.lsm.SegmentMeta;
-import org.dizitart.cryptand.lsm.VlogStats;
 import org.dizitart.cryptand.util.ByteWriter;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -115,7 +105,13 @@ public final class Backup {
     }
 
     /**
-     * A full online backup.
+     * A full online backup of the last commit. {@code destination} is replaced
+     * only when the copy is complete.
+     *
+     * <p>Rows no commit has published yet (writes under {@code os} or
+     * {@code none}) are not in it: call {@link Engine#commitNow()} first to
+     * include them. The backup does not, because it MUST NOT change the
+     * source's layout (13 §2.1).
      *
      * <p>The destination gets a <strong>new {@code database_uuid}</strong>
      * unless this is a ciphertext copy: two files with the same uuid break
@@ -123,149 +119,127 @@ public final class Backup {
      * content key, because §3.4 derives subkeys with the uuid as HKDF salt.
      */
     public static Result full(Engine source, Path destination, Mode mode, boolean allowDowngrade) {
-        source.lockStructure();
-        try {
-            Superblock sb = source.superblock();
-            boolean encrypted = sb.cipher != Superblock.Cipher.NONE;
-            if (encrypted && mode == Mode.PLAINTEXT && !allowDowngrade) {
-                throw new InvalidArgumentException("an unencrypted backup of an encrypted database "
-                        + "is a silent downgrade; ask for it by name with allowDowngrade");
-            }
-            return copy(source, destination, mode, encrypted && mode == Mode.PLAINTEXT, Set.of());
-        } finally {
-            source.unlockStructure();
+        boolean encrypted = source.superblock().cipher != Superblock.Cipher.NONE;
+        boolean downgrade = encrypted && mode == Mode.PLAINTEXT;
+        if (downgrade && !allowDowngrade) {
+            throw new InvalidArgumentException("an unencrypted backup of an encrypted database "
+                    + "is a silent downgrade; ask for it by name with allowDowngrade");
         }
+        if (downgrade) {
+            return replace(source, destination, true, tmp -> convert(source, tmp, e -> {
+                e.decrypt(Engine.ConfirmDecrypt.REMOVE_ENCRYPTION);
+                while (e.convertStep()) {
+                    // one kind of object at a time
+                }
+                if (e.superblock().cipher != Superblock.Cipher.NONE) {
+                    throw new InvalidArgumentException("the copy still holds encrypted data and was discarded");
+                }
+                e.superblock().databaseUuid = newUuid();
+                e.commitNow();
+                e.commitNow(); // so neither slot keeps the source's uuid
+                return e;
+            }));
+        }
+        return replace(source, destination, false,
+                tmp -> source.copyLastCommit(tmp, encrypted ? null : newUuid(), null));
+    }
+
+    /** A backup under a fresh master key and a new {@code database_uuid}, opened by {@code password} (zeroed). */
+    public static Result reEncrypted(Engine source, Path destination, byte[] password) {
+        if (source.superblock().cipher == Superblock.Cipher.NONE) {
+            throw new InvalidArgumentException("this database is not encrypted; use Mode.PLAINTEXT");
+        }
+        return replace(source, destination, false,
+                tmp -> convert(source, tmp, e -> Engine.reEncrypt(e, newUuid(), password)));
     }
 
     /**
-     * An incremental backup: copy every segment whose id is absent from the
-     * destination, then the destination's new superblock.
+     * Brings an earlier backup up to the last commit, writing only the pages
+     * that differ (§2.2). Interrupted, {@code destination} is no database.
      */
     public static Result incremental(Engine source, Path destination, Mode mode) {
-        Set<Long> present = new HashSet<>();
-        if (Files.exists(destination)) {
-            Engine.Options o = new Engine.Options();
-            o.readOnly = true;
-            try (Engine dest = Engine.open(destination, o)) {
-                for (SegmentMeta m : dest.manifest().all()) {
-                    present.add(m.segmentId);
-                }
-            }
+        boolean encrypted = source.superblock().cipher != Superblock.Cipher.NONE;
+        if (encrypted && mode == Mode.PLAINTEXT) {
+            throw new InvalidArgumentException("an incremental backup of an encrypted database is a CIPHERTEXT_COPY");
         }
-        source.lockStructure();
-        try {
-            return copy(source, destination, mode, false, present);
-        } finally {
-            source.unlockStructure();
+        if (!Files.exists(destination)) {
+            return full(source, destination, mode, false);
         }
+        refuseOwnPath(source, destination);
+        return result(destination, false,
+                source.copyLastCommit(destination, encrypted ? null : keptUuid(source, destination), null));
     }
 
-    private static Result copy(Engine source, Path destination, Mode mode,
-                               boolean downgraded, Set<Long> skip) {
-        Superblock sb = source.superblock();
+    /** A ciphertext copy under a throwaway key, then the engine's own decrypt or key rotation on that copy. */
+    private static long[] convert(Engine source, Path tmp, java.util.function.UnaryOperator<Engine> conversion) {
+        byte[] key = org.dizitart.cryptand.crypto.FileCipher.randomMasterKey();
+        long[] copied = source.copyLastCommit(tmp, null, key);
         Engine.Options o = new Engine.Options();
-        o.profile = Profile.byId(sb.profile == 0 ? Profile.DESKTOP.id() : sb.profile);
-        o.durability = Superblock.Durability.SYNC;
-        o.writerId = "cryptand-backup/1.0.0";
+        o.rawKey = key;
+        Engine e = Engine.open(tmp, o);
         try {
-            Files.deleteIfExists(destination);
+            e = conversion.apply(e);
+        } finally {
+            e.close();
+        }
+        return copied;
+    }
+
+    private static Result replace(Engine source, Path destination, boolean downgraded,
+                                  java.util.function.Function<Path, long[]> copy) {
+        refuseOwnPath(source, destination);
+        Path tmp = destination.resolveSibling(destination.getFileName() + ".backup");
+        try {
+            try {
+                Files.deleteIfExists(tmp);
+                Files.createFile(tmp, org.dizitart.cryptand.container.PageFile.ownerOnly(tmp));
+                long[] copied = copy.apply(tmp);
+                Files.move(tmp, destination, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                return result(destination, downgraded, copied);
+            } finally {
+                Files.deleteIfExists(tmp);
+                Files.deleteIfExists(tmp.resolveSibling(tmp.getFileName() + "-lock"));
+            }
         } catch (java.io.IOException e) {
             throw new java.io.UncheckedIOException(e);
         }
+    }
 
-        int segments = 0;
-        int vlogSegments = 0;
-        long bytes = 0;
-        try (Engine dest = Engine.create(destination, o)) {
-            if (mode == Mode.CIPHERTEXT_COPY && sb.cipher != Superblock.Cipher.NONE) {
-                // The same cryptographic object: keep the uuid and the keyslots.
-                dest.superblock().databaseUuid = sb.databaseUuid.clone();
-                dest.superblock().keyslots = sb.keyslots.clone();
-                dest.superblock().cipher = sb.cipher;
-            } else {
-                UUID fresh = UUID.randomUUID();
-                dest.superblock().databaseUuid = new ByteWriter(16)
-                        .u64be(fresh.getMostSignificantBits())
-                        .u64be(fresh.getLeastSignificantBits()).toBytes();
+    private static Result result(Path destination, boolean downgraded, long[] copied) {
+        return new Result(destination, (int) copied[0], (int) copied[1], copied[2], downgraded);
+    }
+
+    private static void refuseOwnPath(Engine source, Path destination) {
+        try {
+            if (Files.exists(destination) && Files.isSameFile(source.path(), destination)) {
+                throw new InvalidArgumentException("a backup cannot overwrite its own source");
             }
-            // Newest version of each key only, applied oldest seq first. Replayed
-            // segment by segment in internal-key order -- newest version of a
-            // key first -- the backup kept the OLDEST value of every key with
-            // two versions on disk, and resolved superseded value-log pointers
-            // into segments collection had already retired (M2.2 torture seed
-            // 106: a pointer into a segment still encrypted after decrypt()).
-            // 13 §2.1 lets a backup compact as it copies; range deletes are all
-            // kept, in seq order, so they cover exactly the puts older than them.
-            java.util.Map<java.nio.ByteBuffer, BtreePage.Leaf> newest = new java.util.HashMap<>();
-            List<BtreePage.Leaf> cells = new java.util.ArrayList<>();
-            for (Segment seg : source.segments()) {
-                if (skip.contains(seg.meta().segmentId)) {
-                    continue;
-                }
-                segments++;
-                for (BtreePage.Leaf cell : seg.readAll()) {
-                    if (Ikey.opOf(cell.key()) == BtreePage.Op.RANGE_DELETE) {
-                        cells.add(cell);
-                        continue;
-                    }
-                    newest.merge(java.nio.ByteBuffer.wrap(Ikey.userKeyOf(cell.key())), cell,
-                            (a, b) -> Ikey.seqOf(a.key()) >= Ikey.seqOf(b.key()) ? a : b);
-                }
-            }
-            // A put a newer range delete covers is dead: its value-log record
-            // may sit in a retired segment (torture seeds 101042, 101100), so
-            // it is dropped, never resolved.
-            List<RangeDelete> ranges = new java.util.ArrayList<>();
-            for (BtreePage.Leaf rd : cells) {
-                ranges.add(RangeDelete.fromCell(rd));
-            }
-            for (BtreePage.Leaf cell : newest.values()) {
-                long seq = Ikey.seqOf(cell.key());
-                int tree = Ikey.treeIdOf(cell.key());
-                byte[] cke = Ikey.ckeOf(cell.key());
-                if (ranges.stream().noneMatch(rd -> rd.seq() > seq && rd.covers(tree, cke))) {
-                    cells.add(cell);
-                }
-            }
-            cells.sort(java.util.Comparator.comparingLong(c -> Ikey.seqOf(c.key())));
-            Engine.Batch batch = dest.batch();
-            int staged = 0;
-            {
-                for (BtreePage.Leaf cell : cells) {
-                    byte[] ik = cell.key();
-                    int treeId = Ikey.treeIdOf(ik);
-                    byte[] cke = Ikey.ckeOf(ik);
-                    int op = Ikey.opOf(ik);
-                    if (op == BtreePage.Op.DELETE) {
-                        batch.remove(treeId, cke);
-                    } else if (op == BtreePage.Op.RANGE_DELETE) {
-                        batch.removeRange(treeId, cke, RangeDelete.fromCell(cell).end());
-                    } else if (cell.kind() == BtreePage.Kind.EMPTY) {
-                        batch.putEmpty(treeId, cke);
-                    } else {
-                        byte[] value = source.resolveValue(cell);
-                        bytes += value.length;
-                        batch.put(treeId, cke, value);
-                    }
-                    if (++staged >= 512) {
-                        batch.commit();
-                        batch = dest.batch();
-                        staged = 0;
-                    }
-                }
-            }
-            if (staged > 0) {
-                batch.commit();
-            }
-            for (VlogStats s : source.vlog().allStats()) {
-                if (s.liveBytes > 0) {
-                    vlogSegments++;
-                }
-            }
-            // The writers list carries over, plus this tool's id.
-            dest.commitNow();
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
         }
-        return new Result(destination, segments, vlogSegments, bytes, downgraded);
+    }
+
+    private static byte[] newUuid() {
+        UUID fresh = UUID.randomUUID();
+        return new ByteWriter(16).u64be(fresh.getMostSignificantBits())
+                .u64be(fresh.getLeastSignificantBits()).toBytes();
+    }
+
+    /** The uuid the backup was given when it was made; never the source's (§2.1). */
+    private static byte[] keptUuid(Engine source, Path destination) {
+        try (java.io.InputStream in = Files.newInputStream(destination)) {
+            Superblock had = Superblock.decode(in.readNBytes(Superblock.BYTES));
+            if (had.cipher == Superblock.Cipher.NONE
+                    && !java.util.Arrays.equals(had.databaseUuid, source.superblock().databaseUuid)) {
+                return had.databaseUuid;
+            }
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        } catch (RuntimeException notADatabase) {
+            // an interrupted copy
+        }
+        return newUuid();
     }
 
     /**

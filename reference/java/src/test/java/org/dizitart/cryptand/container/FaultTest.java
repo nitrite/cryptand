@@ -88,6 +88,8 @@ class FaultTest {
         TreeMap<Long, byte[]> acked = new TreeMap<>();
         TreeMap<Long, byte[]> inflight = new TreeMap<>();
         long nonceBound;
+        /** What ended the run early, if anything did. */
+        RuntimeException stopped;
     }
 
     @SuppressWarnings("unchecked")
@@ -120,6 +122,7 @@ class FaultTest {
                     e.compact();
                 }
             } catch (RuntimeException ex) {
+                run.stopped = ex;
                 return run;
             } finally {
                 try {
@@ -141,7 +144,11 @@ class FaultTest {
         Path dry = dir.resolve("dry-" + name + "-" + seed + ".cryptand");
         Engine e = Engine.create(dry, options(encrypted, true));
         Faults.arm(dry, new Faults.Plan());
-        workload(e, seed);
+        RuntimeException real = workload(e, seed).stopped;
+        if (real != null) {
+            // With no fault planned an error is a real one, and every later check would pass on nothing.
+            throw new AssertionError("seed " + seed + ": the dry run failed with no fault injected", real);
+        }
         long[] counts = Faults.counts(dry);
         Faults.disarm(dry);
         e.abandon();

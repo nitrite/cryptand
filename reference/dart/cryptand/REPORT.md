@@ -764,7 +764,7 @@ Built the rest of `13-operations.md` that a single-process implementation can:
 
 | | |
 |---|---|
-| **§2 backup** | online full and incremental, with the uuid rule, the two encrypted modes and the verify-before-success requirement |
+| **§2 backup** | online full and incremental, with the uuid rule and the two encrypted modes (rewritten 12-23, F-300: it copied segments only and lost large values and the catalog) |
 | **§5 space API** | `compactStep`, `collect`, `cluster`, `shrink`, `add_key`, `remove_key`, `crypto_erase` — all incremental, which §5's closing line requires and which phase 9's stepwise compaction made possible |
 | **§7 change feed** | tree 9, per-tree opt-in, appended in the same batch as the mutation |
 
@@ -777,7 +777,7 @@ Each is silent when violated, which is why they are tested rather than trusted:
 - **A backup MUST NOT copy the source's `database_uuid`.** Not tidiness:
   `14-security.md` §3.4 derives every subkey with the uuid as HKDF salt, so two
   files sharing one **share a content key**, and a nonce repeating across them
-  is a real collision. `Backup.full` refuses.
+  is a real collision. `Backup.full` gives every plaintext or re-encrypted copy its own.
 - **The ciphertext copy is the exception, for exactly that reason** — it is the
   same cryptographic object, so it keeps the binding. The result carries the
   warning §2.1 requires: it MUST NOT be opened for writing while the source is,

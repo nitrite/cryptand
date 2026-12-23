@@ -167,6 +167,24 @@ class ConvertTest {
         return k;
     }
 
+    private static java.util.Set<Thread> heartbeats() {
+        java.util.Set<Thread> s = new java.util.HashSet<>(Thread.getAllStackTraces().keySet());
+        s.removeIf(t -> !t.getName().equals("cryptand-sidecar-heartbeat"));
+        return s;
+    }
+
+    /** F-302: the engine a rotation replaces left its sidecar's thread and handle behind. */
+    @Test
+    void rotationLeavesNoHeartbeatBehind(@TempDir Path dir) {
+        java.util.Set<Thread> before = heartbeats();
+        Engine e = Engine.create(dir.resolve("db"), opts(k(1)));
+        e = Engine.rotateMasterKey(e, null, k(2));
+        e.close();
+        java.util.Set<Thread> left = heartbeats();
+        left.removeAll(before);
+        assertEquals(java.util.Set.of(), left);
+    }
+
     @Test
     void rotateMasterKeyRekeysEverythingAndDropsTheOldKeys(@TempDir Path dir) {
         Path f = dir.resolve("rotate.cryptand");

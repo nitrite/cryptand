@@ -586,7 +586,7 @@ abstract final class DatabaseFile {
     final again = Uint8List.fromList(credential);
     try {
       return _rotate(db, credential, again, kdf, tCost, mCostKib, parallelism,
-          label);
+          label, null);
     } catch (_) {
       _wipe(credential);
       _wipe(again);
@@ -594,8 +594,124 @@ abstract final class DatabaseFile {
     }
   }
 
+  /// 13 §2.1: writes [db]'s last commit to [f] as pages, then a superblock
+  /// naming them in both slots. Pages [f] already holds are not written again
+  /// (§2.2). The slots are cleared first, so an interrupted copy is no
+  /// database. The source is read through its own handle: closing a second one
+  /// would drop its file lock.
+  ///
+  /// [uuid] is the copy's `database_uuid`, null for the source's. With
+  /// [throwawayKey] that is the copy's only credential, for a copy about to be
+  /// converted. Returns segments, value-log segments and bytes written.
+  static (int, int, int) copyLastCommit(Database db, RandomAccessFile f,
+      {Uint8List? uuid, Uint8List? throwawayKey}) {
+    final e = db.engine;
+    final raf = e.store.file;
+    final sb = e.superblock;
+    if (raf == null || sb == null) {
+      throw const InvalidArgumentException(
+          'a backup needs a database open on a file; use DatabaseFile.save');
+    }
+    final ps = sb.pageSize;
+    final image = sb.encode();
+    final bd = ByteData.sublistView(image);
+    const writer = 'cryptand-dart-backup';
+    image
+      ..fillRange(Sb.writerId, Sb.writerId + 32, 0)
+      ..setAll(Sb.writerId, ascii.encode(writer));
+    bd.setUint8(Sb.durabilityAchieved, Durability.sync.code);
+    if (uuid != null) image.setAll(Sb.databaseUuid, uuid);
+    if (throwawayKey != null) {
+      final slot = _wrapSlot(e.keys!.masterKey, e.databaseUuid, 0, throwawayKey,
+          Keyslot.kdfRaw, 0, 0, 0, 'backup');
+      image
+        ..fillRange(
+            Sb.keyslots, Sb.keyslots + Sb.keyslotSize * Sb.keyslotCount, 0)
+        ..setAll(Sb.keyslots, slot.encode());
+      // 14 §4.1: the copy seals pages under the source's key until it is
+      // converted, so its counters must never meet the source's.
+      bd.setUint64(
+          Sb.nextNonce, sb.nextNonce | (1 << 62), Endian.little);
+    }
+    bd.setUint32(Sb.checksum, crc32c(image, 0, Sb.checksum), Endian.little);
+    sealSuperblock(image, e.keys);
+
+    void write(int at, List<int> b) => f
+      ..setPositionSync(at)
+      ..writeFromSync(b);
+    final held = f.lengthSync();
+    write(0, Uint8List(2 * ps));
+    f.flushSync();
+    final written = <int>{};
+    var segments = 0;
+    final step = (1 << 20) ~/ ps;
+    for (var p = 2; p < sb.pageCount; p += step) {
+      final n = math.min(step, sb.pageCount - p);
+      raf.setPositionSync(p * ps);
+      final buf = raf.readSync(n * ps);
+      if (buf.length != n * ps) {
+        throw CorruptionException('the file ends inside page ${p + buf.length ~/ ps}');
+      }
+      final at = p * ps;
+      f.setPositionSync(at);
+      final old = at < held ? f.readSync(n * ps) : Uint8List(0);
+      for (var i = 0; i < n; i++) {
+        final page = Uint8List.sublistView(buf, i * ps, (i + 1) * ps);
+        if ((i + 1) * ps <= old.length &&
+            _sameBytes(page, Uint8List.sublistView(old, i * ps, (i + 1) * ps))) {
+          continue;
+        }
+        write(at + i * ps, page);
+        written.add(p + i);
+        try {
+          if (PageHeader.read(page, pageId: p + i).pageType ==
+              PageType.segmentHeader) {
+            segments++;
+          }
+        } on CryptandException {
+          // the middle of an extent
+        }
+      }
+    }
+    f.truncateSync(sb.pageCount * ps);
+    f.flushSync();
+    write(0, image);
+    write(ps, image);
+    f.flushSync();
+    var vlogs = 0;
+    for (final v in e.vlog.segments.values) {
+      if (Iterable<int>.generate(v.pageCount, (i) => v.startPage + i)
+          .any(written.contains)) {
+        vlogs++;
+      }
+    }
+    return (segments, vlogs, 2 * ps + written.length * ps);
+  }
+
+  /// For a re-encrypted backup (13 §2.1): a rotation that also gives the file
+  /// [uuid]. [password] is zeroed.
+  static Database reEncrypt(Database db, Uint8List uuid, List<int> password) {
+    final again = Uint8List.fromList(password);
+    try {
+      // [rotateMasterKey]'s own defaults.
+      return _rotate(db, password, again, Keyslot.kdfArgon2id, 3, 65536, 1,
+          'keyslot 0', uuid);
+    } catch (_) {
+      _wipe(password);
+      _wipe(again);
+      rethrow;
+    }
+  }
+
+  /// Creates an empty owner-only file and opens it for reading and writing.
+  static RandomAccessFile createOwnerOnly(String path) {
+    _writeOwnerOnly(path, Uint8List(0));
+    return File(path).openSync(mode: FileMode.append);
+  }
+
   static Database _rotate(Database db, List<int> credential, Uint8List again,
-      int kdf, int tCost, int mCostKib, int parallelism, String label) {
+      int kdf, int tCost, int mCostKib, int parallelism, String label,
+      Uint8List? newUuid) {
     final e = db.engine;
     final old = e.keys;
     final path = e.store.file?.path;
@@ -645,7 +761,7 @@ abstract final class DatabaseFile {
     }
 
     final master = randomBytes(32);
-    final uuid = Uint8List.fromList(e.databaseUuid);
+    final uuid = newUuid ?? Uint8List.fromList(e.databaseUuid);
     final ring = KeyRing(master, uuid);
     final tmp = '$path.rotate';
     final t = File(tmp);
@@ -766,6 +882,7 @@ abstract final class DatabaseFile {
       // One keyslot under the new master, in both superblock slots, so the
       // fallback cannot carry a keyslot for the old one.
       final sb = Superblock.open(read(0, Sb.size), read(ps, Sb.size));
+      sb.databaseUuid.setAll(0, uuid);
       final slot = _wrapSlot(master, uuid, 0, credential, kdf, tCost,
           mCostKib, parallelism, label);
       sb.keyslots
@@ -892,6 +1009,7 @@ abstract final class DatabaseFile {
     // region (slot B is at most 64 KiB in) is read up front.
     final raf = File(path).openSync(mode: readOnly ? FileMode.read : FileMode.append);
     Multiproc? mp;
+    final stores = <PageStore>[];
     try {
       if (!readOnly) _takeWriterLock(raf, path);
       // 13 §8: a reader pins its superblock before it reads a page of it.
@@ -924,7 +1042,8 @@ abstract final class DatabaseFile {
           }
         }
       }
-      final db = _openOn(raf, path, key, readOnly: readOnly, pinned: pinned);
+      final db = _openOn(raf, path, key,
+          readOnly: readOnly, pinned: pinned, opened: stores);
       if (s != null) {
         final e = db.engine
           ..syncedSlot = sSlot
@@ -953,6 +1072,9 @@ abstract final class DatabaseFile {
         };
     } catch (_) {
       mp?.detach();
+      for (final store in stores) {
+        store.file = null; // F-301: its descriptor, before `_close`
+      }
       _close(raf);
       rethrow;
     }
@@ -966,12 +1088,16 @@ abstract final class DatabaseFile {
   /// them must resolve to its own key and seq. Dart writes no blobs.
   static bool _unsyncedHolds(RandomAccessFile raf, String path, List<int>? key,
       Superblock u, Superblock? s) {
+    final stores = <PageStore>[];
     try {
-      final udb = _openOn(raf, path, key, readOnly: true, pinned: u);
+      final udb = _openOn(raf, path, key,
+          readOnly: true, pinned: u, opened: stores);
       final ue = udb.engine;
       final se = s == null
           ? null
-          : _openOn(raf, path, key, readOnly: true, pinned: s).engine;
+          : _openOn(raf, path, key,
+                  readOnly: true, pinned: s, opened: stores)
+              .engine;
       final lo = s?.commitId ?? 0;
       bool isNew(int p) =>
           se == null || p >= s!.pageCount || se.store.isFreePage(p);
@@ -1070,6 +1196,15 @@ abstract final class DatabaseFile {
       return true;
     } on CryptandException {
       return false;
+    } finally {
+      // F-301: each store read through a descriptor of its own. Closing one
+      // drops this process's fcntl locks on the file (F-204): lock it again.
+      for (final store in stores) {
+        store.file = null;
+      }
+      if (!Platform.isWindows) {
+        raf.lockSync(FileLock.exclusive, _lockByte, _lockByte + 1);
+      }
     }
   }
 
@@ -1123,8 +1258,9 @@ abstract final class DatabaseFile {
     );
   }
 
+  /// [opened] receives the store, also when the open fails: the caller closes it.
   static Database _openOn(RandomAccessFile raf, String path, List<int>? key,
-      {required bool readOnly, Superblock? pinned}) {
+      {required bool readOnly, Superblock? pinned, List<PageStore>? opened}) {
     final fileLen = raf.lengthSync();
     final sb = pinned ?? _readSuperblock(raf);
     // §3 of `spec/11-conformance.md`: an unknown bit in `features_required`
@@ -1184,6 +1320,7 @@ abstract final class DatabaseFile {
         // phone chose. It has to be set before the first page is read, because
         // an already-compressed page is decompressed on the way out.
         ..pageCodec = sb.pageCodec;
+      opened?.add(store);
       // F-220, 13 §8: a reader's pages were all written at or before its
       // snapshot; a later one was reused under it.
       if (readOnly) store.readCeiling = sb.commitId;

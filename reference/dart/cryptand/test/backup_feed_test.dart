@@ -7,6 +7,7 @@
 /// one exception, for exactly that reason.
 library;
 
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
@@ -23,173 +24,100 @@ void main() {
   late NameDict dict;
   setUp(() => dict = benchDict());
 
-  Future<Engine> seeded({int n = 600}) async {
-    final e = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192)
-      ..databaseUuid = uuid(1);
-    for (var i = 0; i < n; i++) {
-      await e.put(tree, CNitriteId(i), doc(dict, i));
-    }
-    await e.compact();
-    return e;
-  }
-
   group('backup, section 2', () {
-    test('a full backup copies every segment and reads identically', () async {
-      final src = await seeded();
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
-      final r = Backup.full(src, dst, newUuid: uuid(2));
+    final key = Uint8List(32)..fillRange(0, 32, 5);
+    Uint8List row(int i) =>
+        Uint8List(i.isEven ? 5000 : 10)..fillRange(0, i.isEven ? 5000 : 10, i);
 
-      expect(r.segmentsCopied, greaterThan(1));
-      expect(r.verified, isTrue);
-      expect(dst.scanTree(tree).length, src.scanTree(tree).length);
-      for (var i = 0; i < 600; i += 37) {
-        expect(dst.get(tree, CNitriteId(i)), src.get(tree, CNitriteId(i)));
+    late Directory dir;
+    setUp(() => dir = Directory.systemTemp.createTempSync('cryptand-backup'));
+    tearDown(() => dir.deleteSync(recursive: true));
+
+    Future<void> put(Database db, int from, int to) async {
+      for (var i = from; i < to; i++) {
+        await db.engine.put(tree, CNitriteId(i), row(i));
       }
-    });
+    }
 
-    test('the source stays open and writable throughout', () async {
-      // Section 2.1: "Nothing is locked; nothing is quiesced. That falls out of
-      // immutability -- every extent the backup reads is one nothing will ever
-      // modify."
-      final src = await seeded();
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
-      Backup.full(src, dst, newUuid: uuid(2));
-      await src.put(tree, const CNitriteId(9999), doc(dict, 1));
-      await src.flush();
-      expect(src.get(tree, const CNitriteId(9999)), isNotNull);
-      expect(dst.get(tree, const CNitriteId(9999)), isNull,
-          reason: 'the backup is a snapshot, not a mirror');
-    });
-
-    test('a backup MUST NOT copy the source database_uuid', () async {
-      // Section 2.1: "two files with the same uuid break incremental backup and
-      // confuse tooling -- and, on an encrypted file, they share a content key
-      // (spec/14-security.md section 3.4 derives subkeys with the uuid as HKDF
-      // salt), which makes a nonce that repeats across the two files a real
-      // collision."
-      final src = await seeded(n: 50);
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024);
-      expect(() => Backup.full(src, dst, newUuid: src.databaseUuid),
-          throwsA(isA<InvalidArgumentException>()));
-      final r = Backup.full(src, dst, newUuid: uuid(2));
-      expect(r.databaseUuid, isNot(src.databaseUuid));
-    });
-
-    test('a ciphertext copy is the exception, and says why', () async {
-      // Section 2.1: "The ciphertext copy is the exception to the new-uuid
-      // rule, and the reason is exactly why the rule exists: the copy is the
-      // SAME cryptographic object, so it must keep the same key binding."
-      final src = await seeded(n: 50);
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024);
-      final r = Backup.full(src, dst,
-          mode: BackupMode.ciphertextCopy, newUuid: uuid(2));
-      expect(r.databaseUuid, src.databaseUuid);
-      expect(r.warnings.join(' '), contains('MUST NOT be opened for writing'));
-      expect(r.warnings.join(' '), contains('next_nonce'));
-    });
-
-    test('an unencrypted backup of an encrypted database must be asked for',
-        () async {
-      // Section 2.1: "An unencrypted backup of an encrypted database is a
-      // silent downgrade. An implementation MUST refuse it unless the caller
-      // asks for it by name, and MUST report it in the result."
-      final src = await seeded(n: 50);
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024);
-      expect(
-          () => Backup.full(src, dst,
-              mode: BackupMode.decryptedDowngrade, newUuid: uuid(2)),
-          throwsA(isA<InvalidArgumentException>()));
-      final r = Backup.full(src, dst,
-          mode: BackupMode.decryptedDowngrade,
-          newUuid: uuid(2),
-          allowDowngrade: true);
-      expect(r.warnings.join(' '), contains('UNENCRYPTED'));
-    });
-
-    test('the writers list is carried over plus the backup tool', () async {
-      final src = await seeded(n: 50);
-      src.writers.add('rust-1.0');
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024);
-      final r = Backup.full(src, dst, newUuid: uuid(2), backupToolId: 'cli-backup');
-      expect(r.writers, containsAll(['cryptand-dart', 'rust-1.0', 'cli-backup']));
-    });
-
-    test('an incremental backup copies only what changed', () async {
-      // Section 2.2: "an incremental backup's size is proportional to what
-      // changed, not to what the changes touched" -- the property an LSM's
-      // immutable segments give and an in-place B-tree cannot.
-      final src = await seeded(n: 600);
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
-      final first = Backup.full(src, dst, newUuid: uuid(2));
-      expect(first.segmentsCopied, greaterThan(1));
-
-      // A second incremental with nothing changed copies nothing at all.
-      final noop = Backup.incremental(src, dst);
-      expect(noop.segmentsCopied, 0);
-      expect(noop.segmentsSkipped, first.segmentsCopied);
-
-      // Now change a little and back up again.
-      for (var i = 0; i < 20; i++) {
-        await src.put(tree, CNitriteId(i), doc(dict, 900 + i));
+    Future<Database> source(String path, {required bool encrypted}) async {
+      if (encrypted) {
+        final db = await DatabaseFile.create(path,
+            credential: key, kdf: Keyslot.kdfRaw);
+        await db.createCollection('c');
+        return db;
       }
-      await src.flush();
-      final delta = Backup.incremental(src, dst);
-      expect(delta.segmentsCopied, greaterThan(0));
-      expect(delta.segmentsCopied, lessThan(first.segmentsCopied),
-          reason: 'proportional to what changed');
-      expect(dst.get(tree, const CNitriteId(0)), doc(dict, 900));
-    });
+      final db = Database(engine: Engine());
+      await db.createCollection('c');
+      db.engine.databaseUuid = uuid(1);
+      await DatabaseFile.save(db, path);
+      return DatabaseFile.open(path);
+    }
 
-    test('a segment deleted at the source is dropped at the destination', () async {
-      final src = await seeded(n: 600);
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
-      Backup.full(src, dst, newUuid: uuid(2));
-      final before = dst.refsAt(dst.lastLevel).length;
-      await src.compact(); // rewrites the last level into different segment ids
-      final r = Backup.incremental(src, dst);
-      expect(dst.refsAt(dst.lastLevel).length, greaterThan(0));
-      expect(dst.scanTree(tree).length, src.scanTree(tree).length);
-      expect(before, greaterThan(0));
-      expect(r.verified, isTrue);
-    });
-
-    test('a compacting backup is smaller and still verifies', () async {
-      // Section 2.1: "A compacting backup is usually smaller than the source,
-      // and it is the recommended way to reclaim space fully."
-      final src = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192)
-        ..databaseUuid = uuid(1);
-      for (var round = 0; round < 4; round++) {
-        for (var i = 0; i < 200; i++) {
-          await src.put(tree, CNitriteId(i), doc(dict, i + round * 1000));
-        }
-        await src.flush();
+    Future<void> check(String path, List<int>? cred, int rows, Uint8List src,
+        {required bool sameUuid, required String what}) async {
+      final db = await DatabaseFile.open(path, key: cred);
+      expect(db.catalog.all.map((d) => d.$1), contains('c'), reason: what);
+      expect(compareKeys(db.engine.databaseUuid, src) == 0, sameUuid,
+          reason: '$what: uuid');
+      for (var i = 0; i < rows + 10; i++) {
+        expect(db.engine.get(tree, CNitriteId(i)), i < rows ? row(i) : null,
+            reason: '$what: row $i');
       }
-      src.maybeCompact();
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
-      final r = Backup.full(src, dst, newUuid: uuid(2), compacting: true);
-      expect(r.verified, isTrue);
-      expect(dst.scanTree(tree).length, 200);
-    });
+      final r = db.engine.verifyStructure(claims: db.indexClaims());
+      expect(r.isSound, isTrue, reason: '$what: $r');
+      await db.engine.close();
+    }
 
-    test('verification runs before success is reported', () async {
-      // Section 2.3: "An implementation MUST run the verification pass over a
-      // restored file before reporting success."
-      final src = await seeded(n: 200);
-      final dst = Engine(memtableEntries: 100, inlineMax: 1024, segmentTargetBytes: 8192);
-      final r = Backup.full(src, dst, newUuid: uuid(2));
-      expect(r.verified, isTrue);
-      expect(dst.verifyStructure().isSound, isTrue);
-    });
+    for (final encrypted in [false, true]) {
+      test('every mode restores the last commit, encrypted=$encrypted (F-300)',
+          () async {
+        final path = '${dir.path}/src', dst = '${dir.path}/dst';
+        final mode =
+            encrypted ? BackupMode.ciphertextCopy : BackupMode.plaintext;
+        final cred = encrypted ? key : null;
+        final db = await source(path, encrypted: encrypted);
+        final id = Uint8List.fromList(db.engine.databaseUuid);
+        await put(db, 0, 40);
+        await db.engine.commit();
+        await put(db, 40, 44); // uncommitted: in a segment, then in memory
+        await db.engine.flush();
+        await put(db, 44, 48);
 
-    test('a source it cannot copy whole is refused (F-300)', () async {
-      for (final (size, flush) in [(5000, true), (10, false)]) {
-        final src = Engine(memtableEntries: 100, inlineMax: 1024);
-        await src.put(tree, const CNitriteId(1), Uint8List(size));
-        if (flush) await src.flush();
-        expect(() => Backup.full(src, Engine(), newUuid: uuid(2)),
+        final full = await Backup.full(db, dst, mode: mode);
+        expect(full.warnings, encrypted ? isNotEmpty : isEmpty);
+        await check(dst, cred, 40, id, sameUuid: encrypted, what: 'full');
+        await expectLater(Backup.full(db, path, mode: mode),
             throwsA(isA<InvalidArgumentException>()));
-      }
-    });
+        if (encrypted) {
+          await expectLater(Backup.full(db, '${dir.path}/no'),
+              throwsA(isA<InvalidArgumentException>()));
+          final plain = await Backup.full(db, '${dir.path}/plain',
+              mode: BackupMode.decryptedDowngrade);
+          expect(plain.warnings.single, contains('UNENCRYPTED'));
+          await check('${dir.path}/plain', null, 40, id,
+              sameUuid: false, what: 'downgrade');
+          await Backup.full(db, '${dir.path}/re',
+              mode: BackupMode.reEncrypted,
+              password: Uint8List.fromList('other'.codeUnits));
+          await check(
+              '${dir.path}/re', Uint8List.fromList('other'.codeUnits), 40, id,
+              sameUuid: false, what: 're-encrypted');
+        }
+        await db.engine.commit();
+        await put(db, 48, 60);
+        await db.engine.commit();
+        final inc = await Backup.incremental(db, dst);
+        expect(inc.segmentsCopied, greaterThan(0));
+        expect(inc.vlogSegmentsCopied, greaterThan(0));
+        // Nothing changed since: only the superblock slots are written.
+        final none = await Backup.incremental(db, dst);
+        expect((none.segmentsCopied, none.vlogSegmentsCopied), (0, 0));
+        await check(dst, cred, 60, id, sameUuid: encrypted, what: 'incremental');
+        await db.engine.close();
+        await check(path, cred, 60, id, sameUuid: true, what: 'source');
+        expect(dir.listSync().where((f) => f.path.contains('.backup')), isEmpty);
+      });
+    }
   });
 
   group('the change feed, section 7', () {

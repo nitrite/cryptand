@@ -280,9 +280,26 @@ class _Run {
       case 'erase' when encrypted:
         await db.cryptoErase();
         erased = true;
-      // ponytail: Dart has no file backup (Backup copies engine to engine);
-      // the source is only read, so it adds nothing to a kill test.
-      case 'encrypt' || 'decrypt' || 'rotate' || 'erase' || 'backup':
+      case 'backup':
+        // A backup is the last commit's: publish the log's writes first.
+        if (_trace == null) await e.commit(durability: Durability.sync);
+        await Backup.full(db, '$path.bak',
+            mode: e.keys != null
+                ? BackupMode.ciphertextCopy
+                : BackupMode.plaintext);
+        if (!erased && _trace == null) {
+          // F-300: a backup nobody opens proves nothing.
+          final live = db;
+          db = await DatabaseFile.open('$path.bak', key: e.keys != null ? _key : null);
+          e.nowMs = clock;
+          try {
+            digestCheck();
+          } finally {
+            await e.close();
+            db = live;
+          }
+        }
+      case 'encrypt' || 'decrypt' || 'rotate' || 'erase':
         break;
       case 'ttl_advance':
         clock += j['ms'] as int;

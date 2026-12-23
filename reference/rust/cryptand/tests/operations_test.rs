@@ -2,6 +2,8 @@
 //! `13-operations.md`: checkpoints, backup, repair, metrics, the change feed
 //! and multi-process readers.
 
+use std::path::Path;
+
 mod support;
 use support::*;
 
@@ -172,18 +174,17 @@ fn an_incremental_backup_copies_only_what_changed() {
     e.commit(Durability::Sync).unwrap();
 
     let dest = TempDb::new("incr-dest");
-    let full = e.backup_incremental(&dest.path, &[]).unwrap();
+    let full = e.backup_incremental(&dest.path).unwrap();
     assert!(full.segments_copied > 1);
-    let have = e.segment_ids().unwrap();
     // A re-backup with nothing changed copies **zero** segments.
-    assert_eq!(e.backup_incremental(&dest.path, &have).unwrap().segments_copied, 0);
+    assert_eq!(e.backup_incremental(&dest.path).unwrap().segments_copied, 0);
 
     for i in 0..20i64 {
         e.put(T, &Value::NitriteId(i), b"touched").unwrap();
     }
     e.flush().unwrap();
     e.commit(Durability::Sync).unwrap();
-    let delta = e.backup_incremental(&dest.path, &have).unwrap();
+    let delta = e.backup_incremental(&dest.path).unwrap();
     assert!(delta.segments_copied >= 1);
     assert!(delta.segments_copied < full.segments_copied, "the delta was not smaller");
 }
@@ -749,4 +750,69 @@ fn f285_a_dead_pointer_to_a_collected_segment_does_not_refuse_an_unsynced_superb
     let _ = std::fs::remove_file(&copy);
     assert!(dangling > 0, "the case was not built");
     assert_eq!(got.as_deref(), Some(&b"last"[..]), "an intact commit was dropped");
+}
+
+/// F-300: every kind of backup opens, verifies, and holds the last commit's
+/// rows (large values too), whatever has been written since.
+#[test]
+fn every_backup_mode_restores_the_last_commit() {
+    let key = [5u8; 32];
+    for encrypted in [false, true] {
+        let t = TempDb::new("bk-src");
+        let mut e = if encrypted {
+            Engine::create_encrypted(&t.path, Profile::Desktop, &key, 0, 0, 0, 0).unwrap()
+        } else {
+            Engine::create(&t.path, Profile::Desktop).unwrap()
+        };
+        let uuid = e.sb.database_uuid;
+        let check = |path: &Path, cred: Option<&[u8]>, rows: i64, same_uuid: bool, what: &str| {
+            let mut b = Engine::open(path, cred).unwrap_or_else(|x| panic!("{what}: {x}"));
+            assert_eq!(b.sb.database_uuid == uuid, same_uuid, "{what}: uuid");
+            for i in 0..rows + 10 {
+                let want = (i < rows).then(|| vec![i as u8; if i % 2 == 0 { 5000 } else { 10 }]);
+                assert_eq!(b.get(T, &Value::NitriteId(i)).unwrap(), want, "{what}: row {i}");
+            }
+            let bad: Vec<_> = b.verify().unwrap().findings.into_iter().filter(|f| f.class != Class::Warning).collect();
+            assert!(bad.is_empty(), "{what}: {bad:?}");
+        };
+        let put = |e: &mut Engine, i: i64| {
+            e.put(T, &Value::NitriteId(i), &vec![i as u8; if i % 2 == 0 { 5000 } else { 10 }]).unwrap();
+        };
+        (0..40).for_each(|i| put(&mut e, i));
+        e.commit(Durability::Sync).unwrap();
+        // Uncommitted: one part flushed to a segment, one only in memory.
+        (40..44).for_each(|i| put(&mut e, i));
+        e.flush().unwrap();
+        (44..48).for_each(|i| put(&mut e, i));
+
+        let d = TempDb::new("bk-dst");
+        let mode = if encrypted { BackupMode::CiphertextCopy } else { BackupMode::Plain };
+        let cred = encrypted.then_some(&key[..]);
+        e.backup(&d.path, mode.clone()).unwrap();
+        check(&d.path, cred, 40, encrypted, "full");
+        assert!(e.backup(&t.path, mode).is_err(), "overwrote its own source");
+        if encrypted {
+            let p = TempDb::new("bk-plain");
+            assert!(e.backup(&p.path, BackupMode::Plain).is_err());
+            e.backup(&p.path, BackupMode::PlaintextDowngrade).unwrap();
+            check(&p.path, None, 40, false, "downgrade");
+            let r = TempDb::new("bk-re");
+            e.backup(&r.path, BackupMode::ReEncrypted { password: b"other".to_vec() }).unwrap();
+            check(&r.path, Some(b"other"), 40, false, "re-encrypted");
+        }
+        e.commit(Durability::Sync).unwrap();
+        (48..60).for_each(|i| put(&mut e, i));
+        e.commit(Durability::Sync).unwrap();
+        // `d` was opened for writing since, so its pages have moved on too.
+        let before = if encrypted { None } else { Some(Engine::open(&d.path, None).unwrap().sb.database_uuid) };
+        let r = e.backup_incremental(&d.path).unwrap();
+        assert!(r.segments_copied > 0 && r.vlog_segments_copied > 0);
+        check(&d.path, cred, 60, encrypted, "incremental");
+        if let Some(u) = before {
+            assert_eq!(Engine::open(&d.path, None).unwrap().sb.database_uuid, u, "the backup's own uuid changed");
+        }
+        // The source is unharmed.
+        drop(e);
+        check(&t.path, cred, 60, true, "source");
+    }
 }

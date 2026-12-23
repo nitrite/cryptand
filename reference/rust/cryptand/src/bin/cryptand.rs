@@ -175,7 +175,7 @@ fn repair(path: &str) -> cryptand::Result<ExitCode> {
 fn backup(path: &str, dest: &str, incremental: bool) -> cryptand::Result<ExitCode> {
     let mut e = open(path)?;
     let r = if incremental {
-        e.backup_incremental(&PathBuf::from(dest), &[])?
+        e.backup_incremental(&PathBuf::from(dest))?
     } else {
         let mode = if e.sb.cipher != 0 { BackupMode::CiphertextCopy } else { BackupMode::Plain };
         e.backup(&PathBuf::from(dest), mode)?

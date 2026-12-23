@@ -1990,7 +1990,7 @@ public final class Engine implements AutoCloseable {
         beat.start();
     }
 
-    private void detachSidecar() {
+    private void stopBeat() {
         if (beat != null) {
             beatStop.countDown();
             try {
@@ -2000,6 +2000,10 @@ public final class Engine implements AutoCloseable {
             }
             beat = null;
         }
+    }
+
+    private void detachSidecar() {
+        stopBeat();
         if (sidecar == null) {
             return;
         }
@@ -3521,6 +3525,12 @@ public final class Engine implements AutoCloseable {
      */
     public void abandon() {
         stopBackground();
+        // F-302: its handle and thread go; its entry stays, as a killed process leaves it.
+        stopBeat();
+        if (sidecar != null) {
+            sidecar.close();
+            sidecar = null;
+        }
         if (cipher != null) {
             cipher.close();
         }
@@ -3568,6 +3578,11 @@ public final class Engine implements AutoCloseable {
         } finally {
             structure.unlock();
         }
+    }
+
+    /** The database file. */
+    public Path path() {
+        return file.path();
     }
 
     public void lockStructure() {
@@ -4813,13 +4828,22 @@ public final class Engine implements AutoCloseable {
     // rotating online.
     public static Engine rotateMasterKey(Engine e, byte[] password, byte[] rawKey) {
         try {
-            return rotateMasterKey0(e, password, rawKey);
+            return rotateMasterKey0(e, null, password, rawKey);
         } finally {
             wipe(password);
         }
     }
 
-    private static Engine rotateMasterKey0(Engine e, byte[] password, byte[] rawKey) {
+    /** For a re-encrypted backup (13 §2.1): the rotation also gives the file {@code uuid}. */
+    public static Engine reEncrypt(Engine e, byte[] uuid, byte[] password) {
+        try {
+            return rotateMasterKey0(e, uuid, password, null);
+        } finally {
+            wipe(password);
+        }
+    }
+
+    private static Engine rotateMasterKey0(Engine e, byte[] uuid, byte[] password, byte[] rawKey) {
         if ((password == null) == (rawKey == null)) {
             throw new InvalidArgumentException("rotateMasterKey() takes a password or a raw key, not both or neither");
         }
@@ -4906,7 +4930,11 @@ public final class Engine implements AutoCloseable {
         e.abandon();
 
         byte[] master = FileCipher.randomMasterKey();
-        try (FileCipher old = FileCipher.of(oldMaster, sb.databaseUuid, sb.nextNonce);
+        byte[] oldUuid = sb.databaseUuid;
+        if (uuid != null) {
+            sb.databaseUuid = uuid;
+        }
+        try (FileCipher old = FileCipher.of(oldMaster, oldUuid, sb.nextNonce);
              FileCipher neu = FileCipher.of(master, sb.databaseUuid, sb.nextNonce);
              java.nio.channels.FileChannel f = java.nio.channels.FileChannel.open(tmp,
                      java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE)) {
@@ -5047,6 +5075,105 @@ public final class Engine implements AutoCloseable {
         options.rawKey = rawKey;
         options.encrypt = false;
         return open(path, options);
+    }
+
+    /**
+     * 13 §2.1: writes the last commit's pages to {@code dest}, then a superblock
+     * naming them in both slots. Rows not yet in a commit are not in the copy.
+     * Pages {@code dest} already holds are not written again (§2.2). Its slots
+     * are cleared first, so an interrupted copy is no database. The source is
+     * read through its own handle: closing a second one drops our file lock.
+     *
+     * @param uuid the copy's {@code database_uuid}, or null for the source's
+     * @param throwawayKey if not null, the copy's only credential, for a copy
+     *                     about to be converted; never a backup by itself
+     * @return segments, value-log segments and bytes written
+     */
+    public long[] copyLastCommit(Path dest, byte[] uuid, byte[] throwawayKey) {
+        structure.lock();
+        try {
+            if (throwawayKey != null && !checkpointTree.map().isEmpty()) {
+                throw new InvalidArgumentException("a backup that changes the encryption refuses while "
+                        + "checkpoints exist; drop them first");
+            }
+            // No commit here: it could flush, and 13 §2.1 says a backup MUST NOT change the layout.
+            Superblock r = lastWritten.copy();
+            if (uuid != null) {
+                r.databaseUuid = uuid;
+            }
+            if (throwawayKey != null) {
+                byte[] master = currentMasterKey();
+                Keyslot[] slots = new Keyslot[Keyslot.COUNT];
+                Arrays.setAll(slots, i -> new Keyslot());
+                slots[0] = FileCipher.wrapWithRawKey(master, r.databaseUuid, 0, throwawayKey, "backup");
+                Arrays.fill(master, (byte) 0);
+                r.keyslots = Keyslot.encodeAll(slots);
+                // 14 §4.1: the copy seals pages under the source's key until it
+                // is converted, so its counters must never meet the source's.
+                r.nextNonce |= 1L << 62;
+            }
+            r.writerId = "cryptand-backup/1.0.0";
+            r.durabilityAchieved = Superblock.Durability.SYNC;
+            int ps = r.pageSize();
+            long segments = 0;
+            long bytes = 2L * ps;
+            java.util.BitSet written = new java.util.BitSet();
+            try (java.nio.channels.FileChannel f = java.nio.channels.FileChannel.open(dest,
+                    java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE)) {
+                long held = f.size();
+                writeAt(f, new byte[2 * ps], 0);
+                f.force(true);
+                int step = Math.max(1, (1 << 20) / ps);
+                byte[] old = new byte[ps];
+                for (long p = 2; p < r.pageCount; p += step) {
+                    int n = (int) Math.min(step, r.pageCount - p);
+                    byte[] buf = new byte[n * ps];
+                    file.readFully(p * ps, buf, 0, buf.length);
+                    for (int i = 0; i < n; i++) {
+                        long at = (p + i) * ps;
+                        byte[] page = Arrays.copyOfRange(buf, i * ps, (i + 1) * ps);
+                        if (at + ps <= held) {
+                            readAt(f, old, at);
+                            if (Arrays.equals(old, page)) {
+                                continue;
+                            }
+                        }
+                        writeAt(f, page, at);
+                        written.set(Math.toIntExact(p + i));
+                        bytes += ps;
+                        if (isSegmentHead(page)) {
+                            segments++;
+                        }
+                    }
+                }
+                f.truncate(r.pageCount * ps);
+                f.force(true);
+                byte[] image = sealSuperblock(r);
+                writeAt(f, image, 0);
+                writeAt(f, image, ps);
+                f.force(true);
+            } catch (java.io.IOException x) {
+                throw new java.io.UncheckedIOException(x);
+            }
+            long vlogs = 0;
+            for (VlogStats st : vlog.allStats()) {
+                int next = written.nextSetBit((int) st.startPage);
+                if (st.pages > 0 && next >= 0 && next < st.startPage + st.pages) {
+                    vlogs++;
+                }
+            }
+            return new long[] {segments, vlogs, bytes};
+        } finally {
+            structure.unlock();
+        }
+    }
+
+    private static boolean isSegmentHead(byte[] page) {
+        try {
+            return PageHeader.parse(page, 0).pageType == PageHeader.Type.SEGMENT_HEADER;
+        } catch (RuntimeException notAPage) {
+            return false;
+        }
     }
 
     /** Re-seals one headed page in place; false for a plaintext page, which stays as it is. */

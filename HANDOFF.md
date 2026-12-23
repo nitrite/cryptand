@@ -18,7 +18,9 @@
 - N5: corpus, vectors and the 11 fuzz-regress files are CFF 2.0; every test skipped "until N5" runs again. `verify` now recounts
   tree 7's live counters exactly (04 §11 invariant 10), so each torture, fault and op-log run tests GC liveness. That check found
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
-- FINDINGS F-252..F-300 all have a status; F-300 (S0, backup loses data in all three) is open.
+- Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
+  compare every backup.
+- FINDINGS: no row in F-252..F-303 is open; 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -57,11 +59,10 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N5: read the remote runs (`~/n5/*-kill-2.log`, `*-fault.log`: 1000 kills and 3000 fault seeds per language, 0 failures needed),
-   then run `tools/gate.sh full` and mark N5 done.
-2. F-300: rewrite backup in R, J and D as a copy of the last commit's pages plus a new superblock (13 §2.1); an encrypted copy keeps
-   its uuid and is resealed. Until then: J's backups lose the catalog, R's encrypted and incremental copies are unusable, D refuses.
-3. N6.
+1. N5: J failed 1 of 3000 fault seeds, `enospc` in 0..1000 (remote `~/n5c/java-fault-0..1000.log`): find it, fix it, check R and D.
+   Then read the rest of `~/n5c/*.log` (R's 3000 fault seeds, D's and J's backup replays; each must end in `exit 0`). Done with
+   0 failures: 1000 kills per language twice, D's 3000 fault seeds, R's 30 backup replays. Then mark N5 done.
+2. N6.
 
 Carried to later milestones:
 - N6: `design/` and `adoption/rollout.md` still describe 1.x promotion and `locality_debt`; rewrite them with N6's numbers.
@@ -70,6 +71,8 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-23: F-300 backup rewritten; F-296 and F-299 fixed; F-301 (D) and F-302 (J) handle leaks; F-303: the fault harnesses and the
+  attack tool could pass on nothing.
 - 12-23: N5 code: F-281, F-283..F-295, F-297, F-298 fixed; full gate now runs fuzz and 200 kills per language. No writer makes blobs yet,
   so D's blob check (F-263) has nothing to test. Index handles opened before a checkpoint restore must be reopened.
 - 12-23: N4 done. The deletion turned up F-279 (J: pinned bytes never counted), F-280 (a checkpoint restore could bring back later rows,

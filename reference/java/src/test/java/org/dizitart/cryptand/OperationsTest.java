@@ -670,4 +670,85 @@ class OperationsTest {
             }
         }
     }
+
+    /**
+     * F-300: every kind of backup opens, verifies, and holds the collections and
+     * the rows of the last commit, large values too.
+     */
+    @Test
+    void everyBackupModeRestoresTheDatabase(@TempDir Path dir) throws Exception {
+        byte[] key = new byte[32];
+        java.util.Arrays.fill(key, (byte) 5);
+        for (boolean encrypted : new boolean[] {false, true}) {
+            Path src = dir.resolve("src-" + encrypted);
+            Path dst = dir.resolve("dst-" + encrypted);
+            Engine.Options o = options();
+            o.encrypt = encrypted;
+            o.rawKey = encrypted ? key.clone() : null;
+            Backup.Mode mode = encrypted ? Backup.Mode.CIPHERTEXT_COPY : Backup.Mode.PLAINTEXT;
+            byte[] uuid;
+            try (Database db = Database.create(src, o)) {
+                Engine e = db.engine();
+                uuid = e.superblock().databaseUuid.clone();
+                db.collection("c");
+                db.commit();
+                rows(e, 0, 40); // acknowledged, not all in a segment yet
+                e.commitNow(); // a backup is the last commit's
+                Backup.full(e, dst, mode, false);
+                checkBackup(dst, encrypted ? key : null, null, 40, uuid, encrypted, "full");
+                assertThrows(InvalidArgumentException.class, () -> Backup.full(e, src, mode, false));
+                if (encrypted) {
+                    Path plain = dir.resolve("plain");
+                    assertTrue(Backup.full(e, plain, Backup.Mode.PLAINTEXT, true).downgraded());
+                    checkBackup(plain, null, null, 40, uuid, false, "downgrade");
+                    Path re = dir.resolve("re");
+                    Backup.reEncrypted(e, re, "other".getBytes("UTF-8"));
+                    checkBackup(re, null, "other".getBytes("UTF-8"), 40, uuid, false, "re-encrypted");
+                }
+                rows(e, 40, 60);
+                byte[] kept = Files.readAllBytes(dst);
+                e.commitNow(); // a backup is the last commit's
+                Backup.Result r = Backup.incremental(e, dst, mode);
+                assertTrue(r.segmentsCopied() > 0 && r.vlogSegmentsCopied() > 0, r.toString());
+                byte[] now = Files.readAllBytes(dst);
+                assertArrayEquals(Superblock.decode(java.util.Arrays.copyOf(kept, Superblock.BYTES)).databaseUuid,
+                        Superblock.decode(java.util.Arrays.copyOf(now, Superblock.BYTES)).databaseUuid);
+                checkBackup(dst, encrypted ? key : null, null, 60, uuid, encrypted, "incremental");
+            }
+            checkBackup(src, encrypted ? key : null, null, 60, uuid, true, "source");
+        }
+        try (java.util.stream.Stream<Path> left = Files.list(dir)) {
+            assertTrue(left.noneMatch(f -> f.toString().contains(".backup")), "a temporary file was left");
+        }
+    }
+
+    private static byte[] row(int i) {
+        byte[] v = new byte[i % 2 == 0 ? 5000 : 10];
+        java.util.Arrays.fill(v, (byte) i);
+        return v;
+    }
+
+    private static void rows(Engine e, int from, int to) {
+        for (int i = from; i < to; i++) {
+            e.batch().put(TREE, key(i), row(i)).commit();
+        }
+    }
+
+    private static void checkBackup(Path path, byte[] rawKey, byte[] password, int rows, byte[] uuid,
+                                    boolean sameUuid, String what) {
+        Engine.Options o = options();
+        o.rawKey = rawKey == null ? null : rawKey.clone();
+        o.password = password;
+        try (Database db = Database.open(path, o)) {
+            Engine e = db.engine();
+            assertTrue(db.collectionNames().contains("c"), what + ": collections " + db.collectionNames());
+            assertEquals(sameUuid, java.util.Arrays.equals(uuid, e.superblock().databaseUuid), what + ": uuid");
+            for (int i = 0; i < rows + 10; i++) {
+                assertArrayEquals(i < rows ? row(i) : null, e.get(TREE, key(i)), what + ": row " + i);
+            }
+            Verify.Report r = Verify.run(e);
+            assertTrue(r.of(Verify.Kind.CORRUPTION).isEmpty() && r.of(Verify.Kind.DOUBLE_ALLOCATION).isEmpty()
+                    && r.of(Verify.Kind.TAMPERING).isEmpty(), what + ": " + r);
+        }
+    }
 }

@@ -45,6 +45,7 @@ VLOG_SEGMENT, VLOG_DATA = 7, 104
 # F-128 (14 §5.5): an older page replayed at its own position is tampering
 # when anything reads it; one at a position nothing reaches reads the same.
 REPLAY = frozenset({'tamper', 'ok-same'})
+REPLAYED = 'replayed older version'
 
 def page_size(b):
     return 1 << b[14]
@@ -88,6 +89,14 @@ def pages(b):
         p += max(ext, 1)
     return out
 
+def crc_seed(b, q):
+    """04 §6.2 (CFF 2.0): every record's CRC covers its segment's crc_seed first."""
+    ps = page_size(b)
+    for h in pages(b):
+        if h['type'] == VLOG_SEGMENT and h['id'] * ps <= q < (h['id'] + max(h['ext'], 1)) * ps:
+            return b[h['id'] * ps + 88:h['id'] * ps + 96]
+    raise ValueError(f'no value-log segment at {q}')
+
 def vlog_records(b, encrypted=True):
     """(offset of the field after record_len, record_len) for every record in
     every encrypted value-log segment, walked up to the first zero length
@@ -99,7 +108,7 @@ def vlog_records(b, encrypted=True):
         if h['type'] != VLOG_SEGMENT:
             continue
         c = 8 if encrypted else 0   # the clear nonce, outside the CRC
-        at, end = o + VLOG_DATA, o + h['ext'] * ps
+        at, end, seed = o + VLOG_DATA, o + h['ext'] * ps, bytes(b[o + 88:o + 96])
         while at < end:
             n, sh, q = 0, 0, at
             while True:
@@ -110,14 +119,14 @@ def vlog_records(b, encrypted=True):
                     break
             if n < c + 8 or q + n > end:
                 break
-            if crc32c(b[q + c:q + n - 4]) != struct.unpack_from('<I', b, q + n - 4)[0]:
+            if crc32c(seed + b[q + c:q + n - 4]) != struct.unpack_from('<I', b, q + n - 4)[0]:
                 break
             out.append((q, n))
             at = q + n
     return out
 
 def fix_record(b, q, n):
-    struct.pack_into('<I', b, q + n - 4, crc32c(b[q + 8:q + n - 4]))
+    struct.pack_into('<I', b, q + n - 4, crc32c(bytes(crc_seed(b, q) + b[q + 8:q + n - 4])))
 
 # --- the implementations, as conformance/interop/run.sh drives them ----------
 
@@ -227,9 +236,11 @@ def variants(base, cred, twin, other, older, live, live_recs=()):
             yield loc, 'spliced from another database', edit(lambda b: b.__setitem__(slice(o, o + ps),
                                                                                     other[o:o + ps])), SEC
         # Replay: an older authentic version of this page, at its own position.
-        if len(older) >= o + ps and older[o:o + ps] != base[o:o + ps] and older[o + 5] & ENCRYPTED:
-            yield loc, 'replayed older version', edit(lambda b: b.__setitem__(slice(o, o + ps), older[o:o + ps])), \
-                REPLAY
+        # A position that was inside some other extent then holds no page to replay.
+        for was, ids in older:
+            if p in ids and was[o:o + ps] != base[o:o + ps]:
+                yield loc, REPLAYED, edit(lambda b, was=was: b.__setitem__(slice(o, o + ps), was[o:o + ps])), REPLAY
+                break
         # Forgery: the plaintext twin's page, unflagged, valid CRC.
         n = max(h['ext'], 1)
         if len(twin) >= o + n * ps and twin[o + 4] == base[o + 4] and not twin[o + 5] & ENCRYPTED:
@@ -249,9 +260,11 @@ def variants(base, cred, twin, other, older, live, live_recs=()):
             return edit(lambda b: (fn(b), fix_record(b, q, n)))
         yield loc, 'nonce', rec_edit(lambda b: flip(b, q)), SEC
         yield loc, 'tree_id', rec_edit(lambda b: flip(b, q + 8)), SEC
-        yield loc, 'ciphertext byte', rec_edit(lambda b: flip(b, q + 12 + (n - 32) // 2)), SEC
+        yield loc, 'seq', rec_edit(lambda b: flip(b, q + 12)), SEC
+        yield loc, 'rflags', rec_edit(lambda b: flip(b, q + 20)), HDR  # an unknown or impossible flag may be refused unread
+        yield loc, 'ciphertext byte', rec_edit(lambda b: flip(b, q + 21 + (n - 41) // 2)), SEC
         yield loc, 'tag byte', rec_edit(lambda b: flip(b, q + n - 5)), SEC
-        yield loc, 'ciphertext byte, CRC not repaired', edit(lambda b: flip(b, q + 12 + (n - 32) // 2)), HDR
+        yield loc, 'ciphertext byte, CRC not repaired', edit(lambda b: flip(b, q + 21 + (n - 41) // 2)), HDR
         # Splice: another record of the same length, moved here (offset is in the AAD).
         for q2, n2 in recs:
             if q2 != q and n2 == n:
@@ -360,11 +373,14 @@ def main():
 
     failures, total, seen = [], 0, {}
     for w in writers:
-        base_old = make(w, 'old', KEY)
+        older = [make(w, 'old', KEY)]
         f = os.path.join(work, f'{w}-old.cryptand')
-        subprocess.run(im.cmd[w] + ['mutate', f, w, '--key', KEY], check=True, capture_output=True,
-                       cwd=os.path.join(REF, 'dart/cryptand'))
-        base = open(f, 'rb').read()
+        for _ in range(2):   # the second round puts pages where the first had some
+            subprocess.run(im.cmd[w] + ['mutate', f, w, '--key', KEY], check=True, capture_output=True,
+                           cwd=os.path.join(REF, 'dart/cryptand'))
+            older.append(open(f, 'rb').read())
+        base = older.pop()
+        older = [(b, {h['id'] for h in pages(b) if h['flags'] & ENCRYPTED}) for b in reversed(older)]
         other = make(w, 'other', KEY, mutate=True)
         # The forger's page: same layout, different content (mutated under
         # another tag), plaintext, valid CRC. Accepting it is substitution.
@@ -383,7 +399,11 @@ def main():
         # Live pages: those whose ciphertext the reader actually authenticates.
         live = []
         ps = page_size(base)
-        for h in pages(base):
+        # Pages an earlier version can be replayed over come first: --pages must not cut them off.
+        def replayable(h):
+            o = h['id'] * ps
+            return any(h['id'] in ids and was[o:o + ps] != base[o:o + ps] for was, ids in older)
+        for h in sorted(pages(base), key=lambda h: not replayable(h)):
             if not h['flags'] & ENCRYPTED or len(live) >= a.pages:
                 continue
             b = bytearray(base)
@@ -397,7 +417,7 @@ def main():
             if len(live_recs) >= 3:
                 break
             b = bytearray(base)
-            flip(b, q + 12 + (n - 32) // 2)
+            flip(b, q + 21 + (n - 41) // 2)
             fix_record(b, q, n)
             if classify(*im.digest('rust', bytes(b), KEY), want) != 'ok-same':
                 live_recs.append((q, n))
@@ -408,7 +428,9 @@ def main():
         if not live_recs:
             failures.append((w, '-', 'file', 'no live value-log record found', 'the vlog attacks prove nothing'))
 
-        cases = [(c, KEY, want) for c in variants(base, KEY, twin, other, base_old, live, live_recs)]
+        cases = [(c, KEY, want) for c in variants(base, KEY, twin, other, older, live, live_recs)]
+        if not any(c[1] == REPLAYED for c, _, _ in cases):
+            failures.append((w, '-', 'file', 'no older page to replay found', 'the replay attacks prove nothing'))
         cases += [(c, 'pw', want_pw) for c in variants(pw, 'pw', b'', b'', b'', [])
                   if c[0].startswith('keyslot') and c[1] != 'copied from another database']
         for (loc, attack, data, allowed), cred, d0 in cases:
