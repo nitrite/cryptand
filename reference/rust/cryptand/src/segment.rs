@@ -1376,7 +1376,7 @@ impl SegmentBuilder {
 // ---------------------------------------------------------------------------
 
 /// Where a segment's filter lives in its pages (F-166).
-struct FilterLayout {
+pub(crate) struct FilterLayout {
     block_count: u64,
     probes: u32,
     /// Offset in the filter of each filter page's payload, and its length.
@@ -1401,7 +1401,9 @@ pub struct Segment {
     /// F-166: the filter's header and page layout, not its blocks; a probe
     /// reads its block from the segment's own pages, which the page cache
     /// budgets. The decoded copy this replaced was charged to nothing.
-    filter_layout: std::sync::OnceLock<Option<FilterLayout>>,
+    pub(crate) filter_layout: std::sync::OnceLock<Option<FilterLayout>>,
+    /// The loaded leaf pages of a lazy segment: what [`Self::release_leaves`] drops.
+    leaves: std::sync::Mutex<Vec<u32>>,
     /// How many times the filter payload has actually been decoded. A counter,
     /// so the caching above is provable rather than merely faster.
     pub filter_parses: std::sync::atomic::AtomicU64,
@@ -1499,6 +1501,7 @@ impl Segment {
             page_size,
             header,
             filter_layout: std::sync::OnceLock::new(),
+            leaves: std::sync::Mutex::new(Vec::new()),
             filter_parses: std::sync::atomic::AtomicU64::new(0),
             last_used: std::sync::atomic::AtomicU64::new(0),
             point_index: std::sync::OnceLock::new(),
@@ -1519,7 +1522,12 @@ impl Segment {
             return Ok(p);
         }
         let Some(l) = &self.loader else { return corrupt("segment page missing") };
-        if slot.set(l.read(i)?).is_ok() {
+        let page = l.read(i)?;
+        let leaf = PageHeader::parse(&page)?.page_type == page_type::BTREE_LEAF;
+        if slot.set(page).is_ok() {
+            if leaf {
+                self.leaves.lock().unwrap().push(i as u32);
+            }
             self.resident.fetch_add(self.page_size as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(slot.get().unwrap())
@@ -1531,11 +1539,32 @@ impl Segment {
         if self.loader.is_none() {
             return;
         }
+        self.leaves.get_mut().unwrap().clear();
         for slot in &mut self.pages {
             if slot.take().is_some() {
                 *self.resident.get_mut() -= self.page_size as u64;
             }
         }
+    }
+
+    /// F-307: whether only the head, inner and filter pages are loaded, which
+    /// the page cache keeps while any other segment still holds a leaf.
+    pub(crate) fn leafless(&self) -> bool {
+        self.loader.is_some() && self.leaves.lock().unwrap().is_empty()
+    }
+
+    /// F-307: drops the loaded leaf pages, and the point index, which is not
+    /// charged to the cache and would outlive them. False if there were none.
+    pub(crate) fn release_leaves(&mut self) -> bool {
+        let leaves = std::mem::take(self.leaves.get_mut().unwrap());
+        for i in &leaves {
+            if self.pages[*i as usize].take().is_some() {
+                *self.resident.get_mut() -= self.page_size as u64;
+            }
+        }
+        self.point_index = std::sync::OnceLock::new();
+        *self.point_lookups.get_mut() = 0;
+        !leaves.is_empty()
     }
 
     /// Bytes of this segment held in memory: what the page cache budgets.
@@ -1544,7 +1573,7 @@ impl Segment {
     }
 
     /// `range` of the extent, which a lookup already read: a cell never
-    /// crosses a page, and a loaded page is never dropped.
+    /// crosses a page, and a loaded page is dropped only by a sole owner.
     pub fn bytes(&self, range: std::ops::Range<usize>) -> &[u8] {
         if range.is_empty() {
             return &[]; // at a page's end it names the next page, maybe unread

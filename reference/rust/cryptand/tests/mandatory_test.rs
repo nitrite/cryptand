@@ -526,4 +526,14 @@ fn the_resident_page_cache_stays_inside_the_profile_budget() {
     // And eviction must not have cost correctness: a miss re-reads through the
     // pager, so every key is still there.
     assert!(e.get(16, &Value::NitriteId(n - 1)).unwrap().is_some());
+
+    // F-307: in a cache that holds little but them, a scattered lookup re-reads its leaf, not the
+    // filter and inner pages of the segments on its path.
+    e.profile.page_cache_bytes = budget / 8;
+    let before = e.pager.reads();
+    for i in 0..2_000i64 {
+        assert!(e.get(16, &Value::NitriteId(i * 7919 % n)).unwrap().is_some());
+    }
+    let reads = e.pager.reads() - before;
+    assert!(reads <= 2_200, "{reads} page reads for 2000 lookups");
 }

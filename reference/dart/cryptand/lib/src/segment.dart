@@ -1337,8 +1337,28 @@ final class Segment {
     if (p == null) {
       p = pages[i] = _loader!(i);
       _resident += pageSize;
+      // 01 §3's type byte: the loader has checked the page (F-176: once).
+      if (p[4] == PageType.btreeLeaf) _leaves.add(i);
     }
     return p;
+  }
+
+  /// The loaded leaf pages of a lazy segment: what [releaseLeaves] drops.
+  final List<int> _leaves = [];
+
+  /// F-307: whether [releaseLeaves] would free anything.
+  bool get hasLeaves => _extent == null && _leaves.isNotEmpty;
+
+  /// F-307: drops the loaded leaf pages and the point index over them.
+  void releaseLeaves() {
+    for (final i in _leaves) {
+      _pages![i] = null;
+      _cache[i] = null;
+      _resident -= pageSize;
+    }
+    _leaves.clear();
+    _pointIndex = null;
+    _pointLookups = 0;
   }
 
   /// Bytes of this segment held in memory: what the page cache budgets.

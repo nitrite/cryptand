@@ -61,6 +61,11 @@ pub(crate) struct RecordInfo {
     pub raw: u64,
 }
 
+/// The framed length of the value-log record `b` starts with, if `b` holds its varint.
+fn record_len(b: &[u8]) -> Option<u64> {
+    crate::varint::get_uvar(b).ok().and_then(|(len, n)| len.checked_add(n as u64))
+}
+
 /// 10 §6.1: `len(cell)` of the leaf cell a memtable entry becomes (04 §2.2),
 /// the key excluded.
 pub(crate) fn cell_len(e: &MemEntry) -> usize {
@@ -91,13 +96,30 @@ impl Engine {
     /// (04 §6.7: an expired entry is subtracted only when compaction drops it).
     pub(crate) fn current_entry(&mut self, user_key: &[u8]) -> Result<Option<SegRecord>> {
         let tree = u32::from_be_bytes(user_key[0..4].try_into().unwrap());
-        let cands = self.candidates_for(user_key)?;
         let mut best: Option<SegRecord> = self.memtable_lookup(user_key, None);
+        // F-307: every overwrite asks this, so it prunes as a point read does
+        // (`resolve_read`): nothing in a segment is newer than the memtable's
+        // entry, filters, and the early exit at a level boundary. The deepest
+        // level's filter is not asked: an overwritten key is there, and the
+        // filter page costs the read the leaf would.
+        let cands = if best.is_some() { Vec::new() } else { self.candidates_for(user_key)? };
+        let hash = crate::hash::cfh64(user_key);
+        let deepest = cands.last().map_or(0, |r| r.level);
+        let mut hit_level: Option<u8> = None;
         for r in &cands {
+            if hit_level.is_some_and(|l| l == 0 || r.level > l) {
+                break;
+            }
             let seg = self.segment(r)?;
+            if self.filters && !r.has_range_deletes && r.level < deepest && !seg.may_contain_hash(hash) {
+                continue;
+            }
             if let Some(rec) = seg.lookup(user_key, None)? {
                 if best.as_ref().is_none_or(|b| rec.seq() > b.seq()) {
                     best = Some(rec);
+                }
+                if self.early_exit {
+                    hit_level = Some(r.level);
                 }
             }
         }
@@ -115,11 +137,16 @@ impl Engine {
         };
         let at = stats.start_page * self.pager.page_size as u64 + p.offset as u64;
         let raw = self.pager.read_at(at, p.len as usize)?;
+        self.record_info_of(p, &raw)
+    }
+
+    /// [`Self::record_info`] of a record whose bytes are already read.
+    fn record_info_of(&mut self, p: &VlogPointer, raw: &[u8]) -> Result<RecordInfo> {
         let encrypted = self.vlog_encrypted(p.segment_id)?;
-        let rec = vlog::decode_record(self.vlog_seed_of(p.segment_id)?, &raw, encrypted)?;
+        let rec = vlog::decode_record(self.vlog_seed_of(p.segment_id)?, raw, encrypted)?;
         let (key, stored) = if encrypted {
             let Some(ring) = self.keys.as_ref() else { return Err(crate::error::Error::CannotUnlock) };
-            ring.decrypt_vlog(p.segment_id, p.offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), &raw)?
+            ring.decrypt_vlog(p.segment_id, p.offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), raw)?
         } else {
             (rec.key, rec.value)
         };
@@ -554,10 +581,25 @@ impl Engine {
     fn scan_step(&mut self, j: &mut CollectionJob, budget: u64) -> Result<u64> {
         let mut left = budget as i128;
         let mut n = 0u64;
+        // F-307: the victim is sealed, so its bytes are read in pieces, not
+        // twice per record.
+        const PIECE: u64 = 256 << 10;
+        let base = self.vlog_stats[&j.victim].start_page * self.pager.page_size as u64;
+        let (mut buf, mut at) = (Vec::new(), j.cursor);
         while j.cursor < j.end && left > 0 {
-            let len = self.record_len_at(j.victim, j.cursor, j.end)?;
+            let have = (at + buf.len() as u64).saturating_sub(j.cursor);
+            let len = match record_len(&buf[(j.cursor - at) as usize..]) {
+                Some(len) if len <= have => len,
+                _ => {
+                    let len = self.record_len_at(j.victim, j.cursor, j.end)?;
+                    at = j.cursor;
+                    buf = self.pager.read_at(base + at, len.max(PIECE).min(j.end - at) as usize)?;
+                    len
+                }
+            };
             let mut p = VlogPointer { segment_id: j.victim, offset: j.cursor as u32, len: len as u32, raw_len: 0 };
-            let info = self.record_info(&p)?;
+            let from = (j.cursor - at) as usize;
+            let info = self.record_info_of(&p, &buf[from..from + len as usize])?;
             p.raw_len = (info.raw - info.key.len() as u64) as u32;
             let mut uk = info.tree_id.to_be_bytes().to_vec();
             uk.extend_from_slice(&info.key);

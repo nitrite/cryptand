@@ -345,6 +345,9 @@ pub struct Engine {
     /// decoration: at 150 000 documents on `mobile` it held 70 MB against a
     /// stated 4 MiB, and grew linearly with the data touched.
     segments: IdMap<Arc<Segment>>,
+    /// F-307: filter layouts of evicted segments, as Dart: working one out
+    /// reads every filter page. Dropped with the segment's extent.
+    filter_layouts: IdMap<crate::segment::FilterLayout>,
     /// Last-use ticks for the eviction order, parallel to `segments`.
     lru_clock: u64,
     /// Decoded tree 6 by level, valid for `manifest_cache_epoch`.
@@ -601,6 +604,7 @@ impl Engine {
             early_exit: true,
             filters: true,
             segments: IdMap::default(),
+            filter_layouts: IdMap::default(),
             lru_clock: 0,
             read_only: false,
             mp: None,
@@ -833,6 +837,7 @@ impl Engine {
             early_exit: true,
             filters: true,
             segments: IdMap::default(),
+            filter_layouts: IdMap::default(),
             lru_clock: 0,
             read_only,
             mp,
@@ -2163,11 +2168,20 @@ impl Engine {
                 .segments
                 .iter()
                 .filter(|(k, _)| **k != id)
-                .min_by_key(|(_, s)| s.last_used.load(std::sync::atomic::Ordering::Relaxed))
+                .min_by_key(|(_, s)| (s.leafless(), s.last_used.load(std::sync::atomic::Ordering::Relaxed)))
                 .map(|(k, _)| *k);
             let Some(v) = victim else { break };
-            self.segments.remove(&v);
             self.counters.page_cache_evictions += 1;
+            // F-307: leaves go first: a lookup needs the filter and inner
+            // pages of every segment on its path, and one leaf.
+            if self.segments.get_mut(&v).and_then(Arc::get_mut).is_some_and(Segment::release_leaves) {
+                continue;
+            }
+            if let Some(mut s) = self.segments.remove(&v) {
+                if let Some(Some(l)) = Arc::get_mut(&mut s).and_then(|s| s.filter_layout.take()) {
+                    self.filter_layouts.insert(v, l);
+                }
+            }
         }
     }
 
@@ -2210,7 +2224,11 @@ impl Engine {
 
     fn segment_miss(&mut self, r: &SegmentRef) -> Result<Arc<Segment>> {
         self.counters.page_cache_misses += 1;
-        let s = Arc::new(self.segment_uncached(r)?);
+        let s = self.segment_uncached(r)?;
+        if let Some(l) = self.filter_layouts.remove(&r.segment_id) {
+            let _ = s.filter_layout.set(Some(l));
+        }
+        let s = Arc::new(s);
         self.admit(r.segment_id, s.clone());
         Ok(s)
     }
@@ -3473,6 +3491,7 @@ impl Engine {
         for r in &job.inputs {
             self.pager.free_extent(r.start_page, r.pages, self.sb.commit_id);
             self.segments.remove(&r.segment_id);
+            self.filter_layouts.remove(&r.segment_id);
         }
         // F-050: 01 §5, "a very large value is reclaimed on its own".
         for b in std::mem::take(&mut job.dead_blobs) {
@@ -3650,6 +3669,7 @@ impl Engine {
                     // F-156: a cached segment reads its pages lazily (F-151)
                     // from where it stood, which is freed below and reused.
                     self.segments.remove(&r.segment_id);
+                    self.filter_layouts.remove(&r.segment_id);
                 }
                 Extent::Vlog(id) => {
                     // Head page in the clear and records sealed by segment id
@@ -4226,6 +4246,7 @@ impl Engine {
             if r.segment_id == segment_id {
                 self.quarantined.insert(segment_id, r.clone());
                 self.segments.remove(&segment_id);
+                self.filter_layouts.remove(&segment_id);
                 return Ok(Some(r));
             }
         }

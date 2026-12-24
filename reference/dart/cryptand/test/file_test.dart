@@ -386,6 +386,30 @@ void main() {
     }
   });
 
+  test('F-307: eviction keeps filters and inner pages, and drops leaves',
+      () async {
+    final path = tmp('evict-leaves');
+    final db = fresh();
+    const n = 20000;
+    for (var i = 0; i < n; i++) {
+      await db.engine.put(t, CNitriteId(i), Uint8List(60)..[0] = i & 255);
+      if (i % 4000 == 3999) await db.engine.flush();
+    }
+    await DatabaseFile.save(db, path);
+    final back = await DatabaseFile.open(path);
+    back.engine.pageCacheBytes = 256 << 10;
+    void look() {
+      for (var i = 0; i < 2000; i++) {
+        expect(back.engine.get(t, CNitriteId(i * 7919 % n)), isNotNull);
+      }
+    }
+
+    look(); // loads the filters and inner pages
+    back.engine.store.resetCounters();
+    look();
+    expect(back.engine.store.pageReads, lessThan(2200));
+  });
+
   test('a reopen preserves every extent, byte for byte', () async {
     final path = tmp('stable');
     final db = fresh();

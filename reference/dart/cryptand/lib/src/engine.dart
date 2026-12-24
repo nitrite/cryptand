@@ -614,6 +614,18 @@ final class Engine {
     }
     final budget = pageCacheBytes ?? profile.pageCacheBytes;
     while (resident > budget && extents.length > 1) {
+      // F-307: leaves go first, as Rust: a lookup needs the filter and inner
+      // pages of every segment on its path, and one leaf.
+      final leafy = extents.values
+          .where((s) => s.hasLeaves && !identical(s, seg))
+          .firstOrNull;
+      if (leafy != null) {
+        resident -= leafy.residentBytes;
+        leafy.releaseLeaves();
+        resident += leafy.residentBytes;
+        cacheEvictions++;
+        continue;
+      }
       final victim = extents.keys.first;
       if (identical(extents[victim], seg)) break;
       final v = extents.remove(victim)!;

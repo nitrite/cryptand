@@ -9,7 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::codec;
@@ -668,9 +667,8 @@ impl Pager {
         let mut buf = vec![0u8; len];
         match &mut self.file {
             Some(f) => {
-                f.seek(SeekFrom::Start(offset))?;
                 // 14 §9.1: a file cut short is corruption, typed, not an I/O fault (F-130).
-                if let Err(e) = f.read_exact(&mut buf) {
+                if let Err(e) = crate::posio::PosIo::read_exact_at(f, &mut buf, offset) {
                     if e.kind() == std::io::ErrorKind::UnexpectedEof {
                         return corrupt(format!("read past the end of the file: {offset}+{len}"));
                     }
@@ -708,8 +706,7 @@ impl Pager {
                 if let Some(p) = &self.path {
                     crate::fault::before_write(p, f, offset, data)?;
                 }
-                f.seek(SeekFrom::Start(offset))?;
-                f.write_all(data)?;
+                crate::posio::PosIo::write_all_at(f, data, offset)?;
             }
             None => {
                 let end = offset as usize + data.len();
