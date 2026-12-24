@@ -96,7 +96,7 @@ class ContainerConformanceTest {
         assertEquals(p.memtableShards(), sb.memtableShards);
         assertEquals(p.filterBitsUpper(), sb.filterBitsUpper);
         assertEquals(p.filterBitsLast(), sb.filterBitsLast);
-        assertEquals(p.vlogSpaceTargetPct(), sb.vlogSpaceTargetPct);
+        assertEquals(150, sb.vlogSpaceTargetPct); // the default when the vector was made; now 175 (12 §2)
         assertEquals(p.maintPace(), sb.maintPace);
         assertEquals(p.readaheadWindow(), sb.readaheadWindow);
         assertEquals(p.segmentTargetBytes(), sb.segmentTargetBytes);
@@ -124,6 +124,7 @@ class ContainerConformanceTest {
         sb.nextSegmentId = 1;
         sb.nextVlogSegmentId = 1;
         sb.levelCount = 1;
+        sb.vlogSpaceTargetPct = 150; // the vector's; the default is now 175 (12 §2)
         sb.durabilityAchieved = Superblock.Durability.SYNC;
         sb.featuresRequired = Feature.bit(Feature.CORE);
         sb.createdUtcMs = reference.createdUtcMs;

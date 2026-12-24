@@ -91,7 +91,7 @@ impl BlockedBloom {
         self.add_hash(cfh64(key));
     }
 
-    fn add_hash(&mut self, hash: u64) {
+    pub(crate) fn add_hash(&mut self, hash: u64) {
         let (block, h1, h2) = self.locate_hash(hash);
         for i in 0..self.probes {
             let bit = h1.wrapping_add(i.wrapping_mul(h2)) % BLOCK_BITS as u32;
@@ -113,6 +113,11 @@ impl BlockedBloom {
     }
 
     /// The filter page payload, after the 40-byte page header.
+    /// The length of [`Self::encode_payload`] for that many keys.
+    pub(crate) fn payload_len(bits_per_key: u32, distinct_keys: u64) -> usize {
+        20 + block_count_for(distinct_keys, bits_per_key) as usize * BLOCK_BYTES
+    }
+
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(20 + self.blocks.len());
         out.extend_from_slice(&MAGIC.to_le_bytes());

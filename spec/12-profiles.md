@@ -37,7 +37,7 @@ converted to the other by ordinary compaction.
 | **`vlog_segment_bytes`** | 4 MiB | 16 MiB | 64 MiB | 256 MiB |
 | `page_codec` | **0** | 0 | 0 | 0 |
 | filter bits, upper / last | 12 / 10 | 14 / 10 | 16 / 10 | 16 / 10 |
-| **`space_budget_pct`** | 150 | 150 | 150 | 150 |
+| **`space_budget_pct`** | 175 | 175 | 175 | 175 |
 | **`maint_pace`** | 4 | 4 | 4 | 4 |
 | **`compaction_jobs`** | 1 | 2 | 4 | 8 |
 | **`readahead_window`** | 128 | 256 | 256 | 1024 |
@@ -65,7 +65,7 @@ because **a reader MUST decode a compressed page whatever this row says**.
 
 **CFF 2.0: every value over 64 bytes is separated, on phones too.** CFF 1.x
 kept documents inline on `mobile` to save one random read per document fetch.
-CFF 2.0 trades that read for write amplification and space under 1.5× live
+CFF 2.0 trades that read for write amplification and space under 1.75× live
 (§2.5), which on a phone also means less flash wear and a smaller app footprint.
 Whether `mobile` should keep a higher `inline_max` is an open question for N1
 review; the format allows any value up to `page_size / 4`.
@@ -107,7 +107,7 @@ four compaction jobs at once, continuous paced maintenance, 8 KiB pages.
 `tier_width = 6`), a 1024-entry readahead window, and a 100 ms foreground stall
 allowance because there is no frame budget to protect.
 
-### 2.5 Separation at 64 bytes, compression on, file ≤ 1.5× live (CFF 2.0)
+### 2.5 Separation at 64 bytes, compression on, file ≤ 1.75× live (CFF 2.0)
 
 CFF 1.x put `vlog_min` at a quarter page in every profile, so documents stayed
 inline and every compaction rewrote them: measured P2 steady WA 6.45 (R/J) and
@@ -117,11 +117,11 @@ file at ~2.8× live. CFF 2.0 (human decision 12-08) inverts the choice:
 - values over `inline_max = 64` go to the value log, written once and moved
   only by collection (`04-segments.md` §6);
 - value-log records are compressed (LZ4) unless the file is encrypted;
-- the whole file is held at `space_budget_pct = 150` % of live logical bytes
+- the whole file is held at `space_budget_pct = 175` % of live logical bytes
   plus three value-log segments, a MUST (`04-segments.md` §6.7).
 
-The model (`04-segments.md` §6.10) puts P2 1000 B at WA ≈ 1.9 incompressible and
-≈ 0.9 for JSON-like documents. The price is a second read on a point lookup of
+The model (`04-segments.md` §6.10) puts P2 1000 B at WA ≈ 1.6 incompressible and
+≈ 0.85 for JSON-like documents. The price is a second read on a point lookup of
 a separated value, which G4 (`PLAN.md`) holds to today's p50.
 
 ## 3. Profiles are a writer's choice, never a reader's

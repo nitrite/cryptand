@@ -211,10 +211,26 @@ pub fn encode_node_page(
     commit_id: u64,
 ) -> Result<Vec<u8>> {
     check_page_size(page_size)?;
-    if payload_size > page_size - PAGE_HEADER_BYTES {
+    let mut page = vec![0u8; page_size];
+    encode_node_page_into(&mut page, payload_size, is_leaf, keys, payloads, subtree_entries, tree_id, commit_id)?;
+    Ok(page)
+}
+
+/// [`encode_node_page`] into `page`, one zeroed page.
+#[allow(clippy::too_many_arguments)]
+fn encode_node_page_into(
+    page: &mut [u8],
+    payload_size: usize,
+    is_leaf: bool,
+    keys: &[Vec<u8>],
+    payloads: &[Vec<u8>],
+    subtree_entries: u64,
+    tree_id: u32,
+    commit_id: u64,
+) -> Result<()> {
+    if payload_size > page.len() - PAGE_HEADER_BYTES {
         return invalid("payload_size exceeds the page");
     }
-    let mut page = vec![0u8; page_size];
     let base = PAGE_HEADER_BYTES;
     let count = keys.len();
     let prefix_len = page_prefix(keys);
@@ -267,8 +283,8 @@ pub fn encode_node_page(
         payload_len: payload_size as u32,
         ..Default::default()
     }
-    .write_into(&mut page);
-    Ok(page)
+    .write_into(page);
+    Ok(())
 }
 
 /// A parsed B+tree page.
@@ -947,7 +963,14 @@ pub struct SegmentBuilder {
     /// the head's, so a reader can refuse an older page replayed into it.
     pub commit_id: u64,
     payload_size: usize,
-    pages: Vec<Vec<u8>>,
+    /// The extent so far, page 0 left zeroed for the header. One buffer, not a
+    /// `Vec` per page: the allocator kept those freed pages resident (F-307).
+    out: Vec<u8>,
+    /// Pages already taken out of the front of `out` ([`SegmentBuilder::take_pages`]).
+    taken: usize,
+    /// Lay the pages out without encoding them: only the page count and the
+    /// header are wanted.
+    pub measure: bool,
     leaf_pages: u64,
     leaf: Option<PendingPage>,
     pending: std::collections::BTreeMap<usize, PendingPage>,
@@ -971,6 +994,12 @@ pub struct SegmentBuilder {
     /// `cfh64` of each distinct user key, for the filter — not the keys.
     /// See `BlockedBloom::build_from_hashes`.
     user_key_hashes: Vec<u64>,
+    /// How many distinct user keys, and the hash of the last.
+    pub(crate) distinct: u64,
+    last_hash: Option<u64>,
+    /// The filter itself, when the caller knew `distinct` beforehand: no
+    /// hashes are kept then.
+    pub(crate) filter: Option<BlockedBloom>,
 }
 
 impl SegmentBuilder {
@@ -999,7 +1028,9 @@ impl SegmentBuilder {
             single_tree: None,
             filter_bits_per_key: filter_bits,
             payload_size: page_size - PAGE_HEADER_BYTES - tag_reserve,
-            pages: Vec::new(),
+            out: vec![0u8; page_size],
+            taken: 0,
+            measure: false,
             leaf_pages: 0,
             leaf: None,
             pending: Default::default(),
@@ -1019,6 +1050,9 @@ impl SegmentBuilder {
             flags: 0,
             tree_span: Default::default(),
             user_key_hashes: Vec::new(),
+            distinct: 0,
+            last_hash: None,
+            filter: None,
             commit_id: 0,
         })
     }
@@ -1028,7 +1062,45 @@ impl SegmentBuilder {
     }
 
     pub fn page_count(&self) -> usize {
-        self.pages.len() + 1
+        self.taken + self.out.len() / self.page_size
+    }
+
+    /// The finished pages held, once there are 1 MiB of them or `all`: the
+    /// caller writes them where the last ones ended, then `self.out` is empty.
+    /// The first is page 0, zeroed: its bytes come from [`Self::finish`].
+    pub fn take_pages(&mut self, all: bool, sink: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
+        if self.out.is_empty() || (!all && self.out.len() < 1 << 20) {
+            return Ok(());
+        }
+        sink(&mut self.out)?;
+        self.taken += self.out.len() / self.page_size;
+        self.out.clear();
+        Ok(())
+    }
+
+    /// Builds in `buf` (cleared first), so a caller can reuse one buffer
+    /// (F-226), with room for `expect` bytes: growing copies, and the
+    /// allocator keeps what it copied from. Before the first `add`; `build`
+    /// returns it.
+    pub fn reuse(&mut self, mut buf: Vec<u8>, expect: usize) {
+        debug_assert_eq!(self.page_count(), 1);
+        buf.clear();
+        buf.reserve(expect);
+        self.user_key_hashes.reserve(expect / 32); // about the smallest cell
+        buf.resize(self.page_size, 0);
+        self.out = buf;
+    }
+
+    /// The buffer, to `reuse` again.
+    pub fn into_buf(self) -> Vec<u8> {
+        self.out
+    }
+
+    /// The next page's index and its zeroed bytes.
+    fn next_page(&mut self) -> (u64, &mut [u8]) {
+        let (index, at) = (self.page_count() as u64, self.out.len());
+        self.out.resize(at + self.page_size, 0);
+        (index, &mut self.out[at..])
     }
 
     /// 04 §5.4: finished leaf pages × page_size (open leaf, internal,
@@ -1085,8 +1157,14 @@ impl SegmentBuilder {
             // nothing a probe can observe. What it affects is
             // `distinct_keys`, which sizes the filter — one short, on a 64-bit
             // collision between neighbours.
-            if self.user_key_hashes.last() != Some(&h) {
-                self.user_key_hashes.push(h);
+            if self.last_hash != Some(h) {
+                self.last_hash = Some(h);
+                self.distinct += 1;
+                match &mut self.filter {
+                    Some(f) => f.add_hash(h),
+                    None if self.measure => {} // only the filter's size counts
+                    None => self.user_key_hashes.push(h),
+                }
             }
         }
         self.prev_key = Some(k.clone());
@@ -1151,19 +1229,24 @@ impl SegmentBuilder {
     }
 
     fn emit_page(&mut self, p: &PendingPage) -> Result<u64> {
-        let page = encode_node_page(
-            self.page_size,
-            self.payload_size,
+        self.leaf_pages += p.is_leaf as u64;
+        if self.measure {
+            self.taken += 1;
+            return Ok(self.page_count() as u64 - 1);
+        }
+        let (payload_size, commit_id) = (self.payload_size, self.commit_id);
+        let (index, page) = self.next_page();
+        encode_node_page_into(
+            page,
+            payload_size,
             p.is_leaf,
             &p.keys,
             &p.payloads,
             p.subtree_entries,
             crate::container::NO_TREE,
-            self.commit_id,
+            commit_id,
         )?;
-        self.pages.push(page);
-        self.leaf_pages += p.is_leaf as u64;
-        Ok(self.pages.len() as u64) // page 0 is the segment header
+        Ok(index)
     }
 
     fn emit_and_route(&mut self, level: usize, p: PendingPage) -> Result<()> {
@@ -1215,19 +1298,20 @@ impl SegmentBuilder {
     }
 
     /// Finishes the segment and returns the complete extent.
-    pub fn build(self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.build_into(&mut out)?;
-        Ok(out)
+    pub fn build(mut self) -> Result<Vec<u8>> {
+        debug_assert!(self.taken == 0 && !self.measure);
+        let header = self.finish()?;
+        self.out[..self.page_size].copy_from_slice(&header);
+        Ok(self.out)
     }
 
-    /// `build` into `out` (cleared first), so a caller can reuse one buffer (F-226).
-    pub fn build_into(mut self, out: &mut Vec<u8>) -> Result<()> {
+    /// Lays out the last pages and returns the header page, which goes at page 0.
+    pub fn finish(&mut self) -> Result<Vec<u8>> {
         self.flush_leaf()?;
-        if self.pages.is_empty() {
+        if self.page_count() == 1 {
             return invalid("an empty segment has no root");
         }
-        let mut root_page = self.pages.len() as u64;
+        let mut root_page = self.page_count() as u64 - 1;
         let mut root_entries = self.entry_count;
 
         let mut level = 1usize;
@@ -1254,50 +1338,45 @@ impl SegmentBuilder {
             }
             root_entries = p.subtree_entries;
             self.emit_and_route(level, p)?;
-            root_page = self.pages.len() as u64;
+            root_page = self.page_count() as u64 - 1;
             level += 1;
         }
 
         let filter_page = self.emit_filter()?;
-        let header = self.build_header(root_page, root_entries, filter_page)?;
-        out.clear();
-        out.reserve(self.page_size * (self.pages.len() + 1));
-        out.extend_from_slice(&header);
-        // F-158: each page is dropped once copied, so the output is held once,
-        // not twice, at its peak.
-        for p in self.pages.drain(..) {
-            out.extend_from_slice(&p);
-        }
-        Ok(())
+        self.build_header(root_page, root_entries, filter_page)
     }
 
     fn emit_filter(&mut self) -> Result<u64> {
-        if self.filter_bits_per_key == 0 || self.user_key_hashes.is_empty() {
+        if self.filter_bits_per_key == 0 || self.distinct == 0 {
             return Ok(0);
         }
-        let f = BlockedBloom::build_from_hashes(
-            &self.user_key_hashes,
-            self.filter_bits_per_key as u32,
-            self.user_key_hashes.len() as u64,
-        );
+        if self.measure {
+            let first = self.page_count();
+            let len = BlockedBloom::payload_len(self.filter_bits_per_key as u32, self.distinct);
+            self.taken += len.div_ceil(self.payload_size);
+            return Ok(first as u64);
+        }
+        let f = self.filter.take().unwrap_or_else(|| {
+            BlockedBloom::build_from_hashes(&self.user_key_hashes, self.filter_bits_per_key as u32, self.distinct)
+        });
+        debug_assert_eq!(f.distinct_keys, self.distinct);
         let payload = f.encode_payload();
-        let first = self.pages.len() as u64 + 1;
-        let capacity = self.payload_size;
+        let first = self.page_count() as u64;
+        let (capacity, commit_id) = (self.payload_size, self.commit_id);
         let mut off = 0usize;
         while off < payload.len() {
             let n = (payload.len() - off).min(capacity);
-            let mut page = vec![0u8; self.page_size];
+            let (_, page) = self.next_page();
             page[PAGE_HEADER_BYTES..PAGE_HEADER_BYTES + n]
                 .copy_from_slice(&payload[off..off + n]);
             PageHeader {
                 page_type: page_type::SEGMENT_FILTER,
                 tree_id: crate::container::NO_TREE,
-                commit_id: self.commit_id,
+                commit_id,
                 payload_len: n as u32,
                 ..Default::default()
             }
-            .write_into(&mut page);
-            self.pages.push(page);
+            .write_into(page);
             off += n;
         }
         Ok(first)
@@ -1361,7 +1440,7 @@ impl SegmentBuilder {
             page_type: page_type::SEGMENT_HEADER,
             flags: page_flags::EXTENT_HEAD,
             tree_id: crate::container::NO_TREE,
-            extent_pages: self.pages.len() as u32 + 1,
+            extent_pages: self.page_count() as u32,
             commit_id: self.commit_id,
             payload_len: w.len() as u32,
             ..Default::default()
@@ -1459,11 +1538,6 @@ enum CellMatch {
 
 impl Segment {
     pub fn open(extent: Vec<u8>, page_size: usize) -> Result<Segment> {
-        Segment::open_bytes(&extent, page_size)
-    }
-
-    /// `open` on a borrowed extent: the pages are copied either way.
-    pub fn open_bytes(extent: &[u8], page_size: usize) -> Result<Segment> {
         check_page_size(page_size)?;
         if extent.len() < page_size || extent.len() % page_size != 0 {
             return corrupt(format!(

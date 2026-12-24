@@ -12,7 +12,7 @@
 ///
 /// A big-endian `u64` comparison is exactly lexicographic byte comparison over
 /// those eight bytes, so this is the same order `<[u8] as Ord>` gives, and
-/// [`MemKey`]'s `Ord` and `Borrow` agree because both go through here.
+/// the memtable's `Ord` and `Borrow` agree because both go through here.
 #[inline]
 pub fn cmp_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     let n = a.len().min(b.len());
@@ -34,11 +34,7 @@ pub fn cmp_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-/// The memtable's owned key, ordered by [`cmp_bytes`].
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct MemKey(pub Vec<u8>);
-
-/// The borrowed form of [`MemKey`], so a range query needs no owned bound.
+/// A memtable key ordered by [`cmp_bytes`], so a range query needs no owned bound.
 #[repr(transparent)]
 #[derive(PartialEq, Eq, Debug)]
 pub struct MemSlice([u8]);
@@ -64,35 +60,6 @@ impl PartialOrd for MemSlice {
         Some(self.cmp(other))
     }
 }
-
-impl Ord for MemKey {
-    #[inline]
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        cmp_bytes(&self.0, &other.0)
-    }
-}
-impl PartialOrd for MemKey {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl std::borrow::Borrow<MemSlice> for MemKey {
-    #[inline]
-    fn borrow(&self) -> &MemSlice {
-        MemSlice::new(&self.0)
-    }
-}
-
-impl std::ops::Deref for MemKey {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
 
 use crate::error::{invalid, Result};
 use crate::value::{NumType, Value};

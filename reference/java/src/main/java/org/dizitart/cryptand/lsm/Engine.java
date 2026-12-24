@@ -686,7 +686,8 @@ public final class Engine implements AutoCloseable {
                 e.vlog.sealOrphans();
                 e.startCommitter();
                 try {
-                    e.commitNow();
+                    // F-308: no maintain(). It gave a reopened file a layout R and D do not.
+                    e.commit0(true);
                 } catch (java.io.UncheckedIOException full) {
                     // F-094: housekeeping (sealed orphans), not data. On a full
                     // device the committer publishes it once there is room.

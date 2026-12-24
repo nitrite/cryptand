@@ -63,8 +63,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 1. N6 is paused for speed (human 12-24; F-307). Done: `raw_len` in the 16-byte VLOG pointer (human's choice), all three languages, corpus
    regenerated. Also done: leaves evicted
    first (R, D), R's lookup pruning, pread/pwrite, chunked collection reads, no second lookup on moves. Full R run: 4,555 s (was 20,881;
-   RocksDB 1,602), WA 2.689, RSS 1,008 MB. WA over 2.3 is with the human: keep the 150% space budget, or 175/200% (numbers in F-307).
-   N6 waits for that answer and for the full gate on 3986054.
+   RocksDB 1,602), WA 2.689, RSS 1,008 MB (since fixed: 187 MB peak, about 157 MB steady, over 25 min at 40 GB; G3 is 160). The human raised the space budget
+   to 175% (12-24; 4 GB trial WA 1.70, was 2.27). Defaults, spec and 2 trace vectors changed with it; F-308 (R and J ran maintain() at
+   close/open) came out of that. N6 restarts once the quick gate and the remote kills and fault seeds are clean on that commit.
    Then update the clone `~/n6`, rebuild and rerun `~/n6.sh run` (logs `~/n6-logs`), then the 11 §6 aged scan (Java has no p8), RESULTS.md.
 2. N7 right after N6 is verified, without asking again (human 12-24): read rungs at 10^8, patho 10^6, soak 24 h per language.
 

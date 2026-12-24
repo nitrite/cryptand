@@ -42,7 +42,18 @@ pub struct SegmentRef {
 
 impl SegmentRef {
     pub fn of(s: &Segment, level: u8, group: u8, start_page: u64, nonce: u64) -> SegmentRef {
-        let h = &s.header;
+        SegmentRef::of_header(&s.header, s.page_count() as u32, level, group, start_page, nonce)
+    }
+
+    /// [`SegmentRef::of`] from the head page alone, for an extent of `pages`.
+    pub fn of_header(
+        h: &crate::segment::SegmentHeader,
+        pages: u32,
+        level: u8,
+        group: u8,
+        start_page: u64,
+        nonce: u64,
+    ) -> SegmentRef {
         let mut trees: Vec<u32> = h.tree_span.iter().map(|(t, _)| *t).collect();
         trees.sort_unstable();
         SegmentRef {
@@ -57,7 +68,7 @@ impl SegmentRef {
             tombstones: h.tombstone_count,
             has_range_deletes: h.flags & seg_flags::HAS_RANGE_DELETES != 0,
             start_page,
-            pages: s.page_count() as u32,
+            pages,
             root: h.root_page,
             filter: h.filter_page,
             min_expiry: h.min_expiry,

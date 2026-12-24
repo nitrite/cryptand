@@ -48,6 +48,7 @@ pub mod index;
 pub mod limits;
 pub mod maint;
 pub mod manifest;
+pub(crate) mod memtable;
 pub mod metrics;
 pub mod multiproc;
 pub mod pager;

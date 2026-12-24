@@ -347,7 +347,7 @@ impl Default for Superblock {
             inline_max: 2048,
             blob_threshold: 262144,
             vlog_segment_bytes: 64 << 20,
-            space_budget_pct: 150,
+            space_budget_pct: 175,
             live_key_bytes: 0,
             live_value_bytes: 0,
             profile: Profile::Desktop.code(),

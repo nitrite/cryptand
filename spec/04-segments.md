@@ -1155,25 +1155,27 @@ CFF 1.x locality debt.
 ### 6.10 What the bound costs — the model (non-normative)
 
 Uniform overwrites of fixed-size values, value-log WA = (user + moved bytes) /
-user bytes, at `space_budget` = 150 % of live, from `tools/gcsim.py` (the victim
+user bytes, at `space_budget` = 175 % of live, from `tools/gcsim.py` (the victim
 rule above, 2×10^5 keys, 10× overwrites):
 
 | stored / raw | uniform | 80/20 skew |
 |---:|---:|---:|
-| 1.0 (incompressible, or encrypted) | 1.70 | 1.57 |
-| 0.6 (JSON-like docs, LZ4) | 1.11 | — |
-| 0.4 | 1.02 | — |
+| 1.0 (incompressible, or encrypted) | 1.38 | 1.35 |
+| 0.6 (JSON-like docs, LZ4) | 1.06 | — |
+| 0.4 | 1.01 | — |
 
 Device WA against logical bytes is `ratio × vlog WA + index WA`. The index holds
 key + 16-byte pointer per value (~40 B per 1009 B record at P2's shape), so with
 ~5 rewrites through the levels index WA ≈ 0.2. P2 at 1000 B:
 
-- incompressible: 1.70 + 0.2 ≈ **1.9** ≤ G1's 2.0;
-- 0.6 compressible: 0.6 × 1.11 + 0.2 ≈ **0.87** ≤ 1.5;
+- incompressible: 1.38 + 0.2 ≈ **1.6** ≤ G1's 2.3;
+- 0.6 compressible: 0.6 × 1.06 + 0.2 ≈ **0.84** ≤ 1.5;
 - load (no overwrites, no collection): ratio × 1.0 + 0.2 ≤ **1.2**.
 
-Space is held at 1.5 × L by construction (§6.7); the same runs at 130 % budget
-cost 2.35 and at 200 % 1.24, which is why 150 % is the default.
+Space is held at 1.75 × L by construction (§6.7); the same runs at 130 % budget
+cost 2.35, at 150 % 1.70 and at 200 % 1.24. The default was 150 % until
+12-24: P2 at 40 GB measured a total WA of 2.69 there, and at 4 GB 2.27 against
+1.70 at 175 %.
 
 ## 7. There is no write-ahead log
 

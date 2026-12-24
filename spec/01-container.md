@@ -520,7 +520,7 @@ default to it for a tree the application marks sensitive
   superblock's `value_codec` when the segment opens. Compressing individually
   keeps a single-record read to one decompression, and since records are packed
   back to back with no interior page headers, a record that compresses to half
-  its size makes the value log half as large. That is the lever behind the 1.5×
+  its size makes the value log half as large. That is the lever behind the 1.75×
   file bound (`04-segments.md` §6.10).
 
   **An encrypted database never compresses** (human decision 12-08): its

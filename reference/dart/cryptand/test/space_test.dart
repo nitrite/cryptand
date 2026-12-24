@@ -14,9 +14,9 @@ void main() {
     // space_test. Before the fix: 460 MB at 100 and superlinear (1 GB at
     // 300). Then flat near 80 MB with tiered levels keeping every version;
     // since §5 drops a superseded version at any level (F-150), ~26 MB.
-    // 6d30513: collection starts at V + K > 140% of space_floor. With 4 MiB
+    // 6d30513: collection starts at V + K > 165% of space_floor. With 4 MiB
     // value-log segments (explicit: desktop's default is 64 MiB) that is
-    // 4x4 + 4x32 MiB = 144 MiB, about cycle 211, so the plateau is sampled at
+    // 1.65 x (4x4 + 4x32) MiB = 238 MiB, about cycle 240, so the plateau is sampled at
     // 300 of 400. The 32 MiB segment target dominates the floor, so a smaller
     // value-log segment cannot shorten the run much.
     final path =
@@ -50,7 +50,7 @@ void main() {
     // 04 §6.7 space bound (a small database is held to the floor).
     final floor = 4 * e.vlog.segmentBytes + 4 * e.profile.segmentTargetBytes;
     expect((e.store.pageCount - e.store.freedPages) * e.store.pageSize,
-        lessThanOrEqualTo(150 * floor ~/ 100));
+        lessThanOrEqualTo(e.spaceBudgetPct * floor ~/ 100));
     await e.close();
     expect(len, lessThanOrEqualTo(at100 + at100 ~/ 20),
         reason: 'still growing: $at100 at cycle 300');
@@ -199,7 +199,8 @@ void main() {
     // One batch (2 MB) may sit over space_bound until the next commit's wait.
     // 04 §6.7 (ab1db49): space_bound = pct × floor + 3 segments.
     expect(worst,
-        lessThanOrEqualTo(1.5 + (3 * e.vlog.segmentBytes + 2.1e6) / floor));
+        lessThanOrEqualTo(e.spaceBudgetPct / 100 +
+            (3 * e.vlog.segmentBytes + 2.1e6) / floor));
     for (var i = 0; i < 400; i += 37) {
       expect(e.get(16, CNitriteId(i)), Uint8List(5000)..fillRange(0, 5000, 39));
     }
@@ -245,7 +246,8 @@ void main() {
     printOnFailure(
         'pinned $pinned of file ${e.store.pageCount * e.store.pageSize}');
     expect(worst,
-        lessThanOrEqualTo(1.5 + (3 * e.vlog.segmentBytes + 2.1e6) / floor));
+        lessThanOrEqualTo(e.spaceBudgetPct / 100 +
+            (3 * e.vlog.segmentBytes + 2.1e6) / floor));
     expect(e.store.pageCount * e.store.pageSize, greaterThan(2 * floor));
     for (var r = 0; r < 40; r += 13) {
       expect(e.get(16, CNitriteId(7), at: snaps[r]),

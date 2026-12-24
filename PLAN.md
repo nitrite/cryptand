@@ -10,7 +10,7 @@ only as far as the design below states;** anything beyond it goes to the human.
 | | target | measured by |
 |---|---|---|
 | G1 write amplification | P2 total WA **≤ 1.5** (compressible docs), **≤ 2.3** incompressible or encrypted at 4 GB (human 12-22, was 2.0; the 40 GB run may be higher and goes back to the human); load WA **≤ 1.2**; 1000 B and 4096 B values | `p2` at 40 GB, device bytes / logical (uncompressed) bytes, with both a JSON-like doc corpus and random bytes |
-| G2 space | file **≤ 1.5x live uncompressed bytes + 3 value-log segments** (human 12-22, was 1.5x; the extra is fixed, 201 MB on `desktop`), the engine's own hard bound on used pages, held at every point of the run. N6 checks that free gaps do not grow with size at 40 GB | same run, `file` vs live, sampled every batch |
+| G2 space | file **≤ 1.75x live uncompressed bytes + 3 value-log segments** (human 12-24, was 1.5x + 3 segments; the extra is fixed, 201 MB on `desktop`), the engine's own hard bound on used pages, held at every point of the run. N6 checks that free gaps do not grow with size at 40 GB | same run, `file` vs live, sampled every batch |
 | G3 memory | peak RSS ≤ page cache + memtable budget + 64 MB, flat over time, no O(n) structure | P2 + read rungs at 10^8 |
 | G4 speed | P2 wall time ≤ RocksDB's (1602 s at 1000 B); point read p50 ≤ today's | P2, read rungs |
 | G5 one algorithm | the same inputs give the **same file layout** in R, J and D (deterministic trace vectors, N2) | interop gate |
@@ -22,7 +22,7 @@ walks (F-240..F-251), so the three no longer run the same algorithm.
 
 ## Design decisions (human, 12-08)
 
-1. **File ≤ 1.5x live, with value compression on by default** (human 12-08, after
+1. **File ≤ 1.75x live (human 12-24, was 1.5x: WA 2.69 at 40 GB), with value compression on by default** (human 12-08, after
    the GC simulation: uncompressed uniform overwrites at 1.5x cost WA ~2.0,
    skewed ~1.8; compression is the lever that brings it under 1.5).
    `space_budget` stays a profile knob.

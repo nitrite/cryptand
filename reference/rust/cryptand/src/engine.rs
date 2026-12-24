@@ -323,7 +323,7 @@ pub struct Engine {
     pub changefeed: CowTree,
 
     /// §2 step 5's shards: writers to different shards never meet.
-    memtable: Vec<BTreeMap<crate::compare::MemKey, MemEntry>>,
+    memtable: Vec<crate::memtable::Shard>,
     pub(crate) memtable_bytes: usize,
     /// Nonces `arm` reserves per unit of work ([`Engine::NONCE_HEADROOM`]);
     /// tests lower it to make one unit outrun it (F-172).
@@ -484,6 +484,8 @@ pub struct Engine {
     /// output, freed after the write, was kept resident by macOS malloc's
     /// large-block cache: soak RSS reached 1.3 GB on a ~200 MB live heap.
     extent_buf: Vec<u8>,
+    /// The flush's write buffer. Kept: each one freed stayed resident (F-307).
+    flush_buf: Vec<u8>,
 }
 
 /// Bench counter (F-186): segments opened by scan cursors.
@@ -587,7 +589,7 @@ impl Engine {
             vlog_stats_tree: CowTree::new(tree_id::VLOG_STATS, 0, 0),
             checkpoints: CowTree::new(tree_id::CHECKPOINTS, 0, 0),
             changefeed: CowTree::new(tree_id::CHANGE_FEED, 0, 0),
-            memtable: (0..shards).map(|_| BTreeMap::new()).collect(),
+            memtable: (0..shards).map(|_| Default::default()).collect(),
             memtable_bytes: 0,
             spatial_indexes: Vec::new(),
             text_indexes: Vec::new(),
@@ -640,6 +642,7 @@ impl Engine {
             loop_durability: Durability::None,
             counters: Counters::default(),
             extent_buf: Vec::new(),
+            flush_buf: Vec::new(),
             keys: None,
             read_only_keys: Vec::new(),
             conv_phase: 0,
@@ -820,7 +823,7 @@ impl Engine {
             vlog_stats_tree: CowTree::new(tree_id::VLOG_STATS, sb.vlog_stats_root, sb.root_nonces[4]),
             checkpoints: CowTree::new(tree_id::CHECKPOINTS, sb.checkpoint_root, sb.root_nonces[5]),
             changefeed: CowTree::new(tree_id::CHANGE_FEED, sb.changefeed_root, sb.root_nonces[6]),
-            memtable: (0..shards).map(|_| BTreeMap::new()).collect(),
+            memtable: (0..shards).map(|_| Default::default()).collect(),
             memtable_bytes: 0,
             spatial_indexes: Vec::new(),
             text_indexes: Vec::new(),
@@ -873,6 +876,7 @@ impl Engine {
             loop_durability: Durability::from_code(sb.durability_achieved),
             counters: Counters::default(),
             extent_buf: Vec::new(),
+            flush_buf: Vec::new(),
             keys,
             read_only_keys: Vec::new(),
             conv_phase: 0,
@@ -1336,17 +1340,25 @@ impl Engine {
         // 10 §9 step 1: running jobs are abandoned; their outputs are debris.
         self.running.clear();
         self.seal_unsealed_vlog_segments()?;
-        if flush_memtable {
-            self.flush()?;
-        }
-        self.commit(Durability::Sync)?;
-        // 10 §10 step 4 (bd033b0): the other slot may still name pages past
-        // this page_count (01 §6's two-slot minimum); a second synced
-        // superblock frees them for the cut below.
-        if self.pager.slot_pages.iter().any(|&p| p > self.pager.page_count) {
+        // Whatever the flag says: the synced commit below always forced step D.
+        let _ = flush_memtable;
+        self.flush()?;
+        // F-308, 10 §10 step 4: the closing superblocks run no step D, credit
+        // or maintain(). The second depends on page counts, so a loop run by it
+        // made the layout depend on them.
+        let was = std::mem::replace(&mut self.in_maint, true);
+        let r = (|| {
             self.commit(Durability::Sync)?;
-        }
-        Ok(())
+            // 10 §10 step 4 (bd033b0): the other slot may still name pages past
+            // this page_count (01 §6's two-slot minimum); a second synced
+            // superblock frees them for the cut below.
+            if self.pager.slot_pages.iter().any(|&p| p > self.pager.page_count) {
+                self.commit(Durability::Sync)?;
+            }
+            Ok(())
+        })();
+        self.in_maint = was;
+        r
     }
 
     pub fn close(&mut self, flush_memtable: bool) -> Result<()> {
@@ -1570,7 +1582,7 @@ impl Engine {
             self.written_at.insert(user_part(&ik).to_vec(), seq);
         }
         let s = self.shard_of(user_part(&ik));
-        self.memtable[s].insert(crate::compare::MemKey(ik), e);
+        self.memtable[s].insert(&ik, &e);
     }
 
     #[doc(hidden)]
@@ -2038,27 +2050,17 @@ impl Engine {
             self.visible_seq = self.flushed_seq;
             return Ok(());
         }
-        let mut all: Vec<(Vec<u8>, MemEntry)> = Vec::with_capacity(self.memtable_len());
-        for shard in &mut self.memtable {
-            all.extend(std::mem::take(shard).into_iter().map(|(k, v)| (k.0, v)));
-        }
-        all.sort_by(|a, b| crate::compare::cmp_bytes(&a.0, &b.0));
+        let shards: Vec<_> = self.memtable.iter_mut().map(std::mem::take).collect();
         self.memtable_bytes = 0;
         self.memtable_range_deletes = 0;
-
-        let mut b = self.flush_builder()?;
         // 10 §2 step D (CFF 2.0): every memtable version is written;
         // collapsing versions is compaction's job (04 §5).
-        for (ik, e) in all {
-
-            // F-207: more trees than one head page can list go to another segment.
-            if b.tree_span_full(&ik) {
-                let full = std::mem::replace(&mut b, self.flush_builder()?);
-                self.publish_flushed(full)?;
-            }
-            b.add(SegEntry { internal_key: ik, value_kind: e.value_kind, value: e.value, expiry_ms: e.expiry_ms })?;
+        let mut heads: Vec<_> = shards.iter().map(|s| s.iter().peekable()).collect();
+        while heads.iter_mut().any(|h| h.peek().is_some()) {
+            self.flush_segment(&mut heads)?;
         }
-        self.publish_flushed(b)?;
+        drop(heads);
+        drop(shards);
         self.settle_counts();
         // A flush also advances the in-process value, as Dart's does: what a
         // published segment holds is visible, and compact()'s merge (10 §6)
@@ -2068,43 +2070,86 @@ impl Engine {
         Ok(())
     }
 
-    fn flush_builder(&mut self) -> Result<SegmentBuilder> {
+    fn flush_builder(&self, segment_id: u64) -> Result<SegmentBuilder> {
         let mut b = SegmentBuilder::with_reserve(
             self.pager.page_size,
             self.pager.tag_reserve(),
-            self.sb.next_segment_id,
+            segment_id,
             0,
             0,
             self.filter_bits_at(0),
         )?;
         b.commit_id = self.sb.commit_id + 1;
-        self.sb.next_segment_id += 1;
         Ok(b)
     }
 
-    fn publish_flushed(&mut self, b: SegmentBuilder) -> Result<()> {
-        let (entries, segment_id) = (b.entry_count(), b.segment_id);
-        self.publish_segment(b, 0, 0)?;
-        self.events.push(StoreEvent::Flushed { segment_id, entries });
-        Ok(())
-    }
+    /// One L0 segment from the front of `heads`. F-307: read twice, first to
+    /// learn the extent's size and header, then to write it 1 MiB at a time,
+    /// so a flush holds no copy of its output beside the memtable and a
+    /// running compaction's.
+    fn flush_segment<'a, I>(&mut self, heads: &mut [std::iter::Peekable<I>]) -> Result<()>
+    where
+        I: Iterator<Item = crate::memtable::MemRef<'a>> + Clone,
+    {
+        let segment_id = self.sb.next_segment_id;
+        self.sb.next_segment_id += 1;
+        let mut b = self.flush_builder(segment_id)?;
+        b.measure = true;
+        let mut ahead = heads.to_vec();
+        while let Some(e) = least(&mut ahead) {
+            // F-207: more trees than one head page can list go to another segment.
+            if b.entry_count() > 0 && b.tree_span_full(e.key) {
+                break;
+            }
+            b.add(e.into())?;
+        }
+        let header = b.finish()?;
+        let (entries, pages) = (b.entry_count(), b.page_count() as u32);
+        let distinct = b.distinct;
+        drop((b, ahead));
 
-    fn publish_segment(&mut self, b: SegmentBuilder, level: u8, group: u8) -> Result<SegmentRef> {
-        let extent = b.build()?;
-        let pages = (extent.len() / self.pager.page_size) as u32;
         let start = self.pager.alloc_extent(pages)?;
-        self.pager.write_extent(start, &extent)?;
-        let nonce = self.pager.written_nonce;
-        self.counters.write_amp_key_index += extent.len() as u64;
-        let seg = Segment::open(extent, self.pager.page_size)?;
-        let r = SegmentRef::of(&seg, level, group, start, nonce);
-        self.admit(r.segment_id, Arc::new(seg));
+        let mut b = self.flush_builder(segment_id)?;
+        b.reuse(std::mem::take(&mut self.flush_buf), (1 << 20) + header.len());
+        if distinct > 0 {
+            let bits = b.filter_bits_per_key as u32;
+            b.filter = Some(crate::filter::BlockedBloom::build_from_hashes(&[], bits, distinct));
+        }
+        let (mut at, mut nonce) = (start, 0);
+        let pager = &mut self.pager;
+        let mut write = |out: &mut [u8]| {
+            if at == start {
+                out[..header.len()].copy_from_slice(&header);
+            }
+            pager.write_extent(at, out)?;
+            if at == start {
+                nonce = pager.written_nonce; // F-128: the manifest records the head's
+            }
+            at += (out.len() / header.len()) as u64;
+            Ok(())
+        };
+        for _ in 0..entries {
+            b.add(least(heads).expect("the entries just measured").into())?;
+            b.take_pages(false, &mut write)?;
+        }
+        if b.finish()? != header || b.page_count() != pages as usize {
+            return invalid("a flush laid out its segment differently the second time");
+        }
+        b.take_pages(true, &mut write)?;
+        self.flush_buf = b.into_buf();
+
+        self.counters.write_amp_key_index += pages as u64 * self.pager.page_size as u64;
+        // Not cached here: a copy of every page only pushed pages in use out
+        // of the cache (F-307). Reads fetch the pages they need.
+        let h = crate::segment::SegmentHeader::parse(&header)?;
+        let r = SegmentRef::of_header(&h, pages, 0, 0, start, nonce);
         let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
         m.tree.commit_id = self.sb.commit_id + 1;
         let res = m.add(&mut self.pager, &r);
         self.manifest = m;
         res?;
-        Ok(r)
+        self.events.push(StoreEvent::Flushed { segment_id, entries });
+        Ok(())
     }
 
     /// Bytes of segment extent currently held in memory.
@@ -2138,7 +2183,7 @@ impl Engine {
     /// `12-profiles.md` §1's page cache budget.
     ///
     /// The cache is safe to evict from because **every segment is written
-    /// through the pager before it is cached** — `publish_segment` and
+    /// through the pager before it is cached** — `flush_segment` and
     /// `rotate_output` both `write_extent` first — so a miss is always
     /// re-readable, and [`Self::segment`] reloads it.
     ///
@@ -2623,7 +2668,8 @@ impl Engine {
     /// Every memtable entry's (user key, seq, `live_key_bytes` share).
     pub(crate) fn memtable_key_shares(&self) -> Result<Vec<(Vec<u8>, u64, u64)>> {
         let mut out = Vec::new();
-        for (ik, e) in self.memtable.iter().flatten() {
+        for e in self.memtable.iter().flat_map(|s| s.iter()) {
+            let ik = e.key;
             let p = parse_internal_key(ik)?;
             if p.op == op::PUT {
                 let inline = if e.value_kind == value_kind::INLINE { e.value.len() } else { 0 };
@@ -2636,8 +2682,8 @@ impl Engine {
 
     pub(crate) fn memtable_pointers(&self) -> Result<Vec<(Vec<u8>, u64, VlogPointer)>> {
         let mut out = Vec::new();
-        for (ik, e) in self.memtable.iter().flatten().filter(|(_, e)| e.value_kind == value_kind::VLOG) {
-            out.push((user_part(ik).to_vec(), parse_internal_key(ik)?.seq, VlogPointer::parse(&e.value)?));
+        for e in self.memtable.iter().flat_map(|s| s.iter()).filter(|e| e.value_kind == value_kind::VLOG) {
+            out.push((user_part(e.key).to_vec(), parse_internal_key(e.key)?.seq, VlogPointer::parse(e.value)?));
         }
         Ok(out)
     }
@@ -2651,13 +2697,10 @@ impl Engine {
         // the internal key and the value on every candidate charged a document
         // copy per superseded version, which is what a read of a
         // recently-updated key hits.
-        let mut best: Option<(&crate::compare::MemKey, &MemEntry, u64)> = None;
+        let mut best: Option<(crate::memtable::MemRef, u64)> = None;
         let shard = &self.memtable[self.shard_of(prefix)];
-        let bounds = (
-            std::ops::Bound::Included(crate::compare::MemSlice::new(prefix)),
-            std::ops::Bound::Unbounded,
-        );
-        for (ik, e) in shard.range::<crate::compare::MemSlice, _>(bounds) {
+        for e in shard.from(prefix) {
+            let ik = e.key;
             if !ik.starts_with(prefix) || ik.len() != prefix.len() + 9 {
                 break;
             }
@@ -2673,14 +2716,14 @@ impl Engine {
                     continue;
                 }
             }
-            if best.map_or(true, |(_, _, b)| seq > b) {
-                best = Some((ik, e, seq));
+            if best.map_or(true, |(_, b)| seq > b) {
+                best = Some((e, seq));
             }
         }
-        best.map(|(ik, e, _)| SegRecord {
-            internal_key: ik.0.clone(),
+        best.map(|(e, _)| SegRecord {
+            internal_key: e.key.to_vec(),
             value_kind: e.value_kind,
-            value: e.value.clone(),
+            value: e.value.to_vec(),
             expiry_ms: e.expiry_ms,
         })
     }
@@ -2694,7 +2737,8 @@ impl Engine {
         // nothing here to find.
         if self.memtable_range_deletes > 0 {
             for shard in &self.memtable {
-                for (ik, e) in shard.iter() {
+                for e in shard.iter() {
+                    let ik = e.key;
                     let p = parse_internal_key(ik)?;
                     if p.op != op::RANGE_DELETE || p.tree_id != tree {
                         continue;
@@ -2702,7 +2746,7 @@ impl Engine {
                     out.push(RangeDelete {
                         tree_id: tree,
                         start: user_part(ik).to_vec(),
-                        end: crate::segment::decode_range_delete_payload(tree, &e.value)?,
+                        end: crate::segment::decode_range_delete_payload(tree, e.value)?,
                         seq: p.seq,
                     });
                 }
@@ -2833,20 +2877,17 @@ impl Engine {
         // The memtable is bounded (`memtable_bytes`), so its part of the
         // range is copied once: the cursor then sees one point in time.
         for shard in &self.memtable {
-            let bounds = (
-                std::ops::Bound::Included(crate::compare::MemSlice::new(&start)),
-                std::ops::Bound::Unbounded,
-            );
             let mut buf = std::collections::VecDeque::new();
-            for (ik, e) in shard.range::<crate::compare::MemSlice, _>(bounds) {
+            for e in shard.from(&start) {
+                let ik = e.key;
                 let uk = &ik[..ik.len().saturating_sub(9)];
                 if !ScanCursor::in_tree(tree, upper_uk.as_deref(), uk) {
                     break;
                 }
                 buf.push_back(SegRecord {
-                    internal_key: ik.0.clone(),
+                    internal_key: ik.to_vec(),
                     value_kind: e.value_kind,
-                    value: e.value.clone(),
+                    value: e.value.to_vec(),
                     expiry_ms: e.expiry_ms,
                 });
             }
@@ -3342,6 +3383,9 @@ impl Engine {
                         self.filter_bits_at(job.target_level),
                     )?;
                     b.commit_id = self.sb.commit_id + 1;
+                    // Filter and inner pages come on top of the leaves.
+                    let cap = job.cap_bytes as usize;
+                    b.reuse(std::mem::take(&mut self.extent_buf), cap + cap / 8);
                     job.builder = Some(b);
                 }
                 let bytes = (e.internal_key.len()
@@ -3365,14 +3409,13 @@ impl Engine {
         if b.entry_count() == 0 {
             return Ok(());
         }
-        let mut extent = std::mem::take(&mut self.extent_buf);
-        let r = self.write_output(job, b, &mut extent);
+        let extent = b.build()?;
+        let r = self.write_output(job, &extent);
         self.extent_buf = extent;
         r
     }
 
-    fn write_output(&mut self, job: &mut CompactionJob, b: SegmentBuilder, extent: &mut Vec<u8>) -> Result<()> {
-        b.build_into(extent)?;
+    fn write_output(&mut self, job: &mut CompactionJob, extent: &[u8]) -> Result<()> {
         let pages = (extent.len() / self.pager.page_size) as u32;
         let start = self.pager.alloc_extent(pages)?;
         if let Err(e) = self.pager.write_extent(start, extent) {
@@ -3381,9 +3424,10 @@ impl Engine {
         }
         self.counters.write_amp_key_index += extent.len() as u64;
         self.held_outputs.insert(start, (pages, 0));
-        match Segment::open_bytes(extent, self.pager.page_size) {
-            Ok(seg) => job.outputs.push(SegmentRef::of(
-                &seg,
+        match crate::segment::SegmentHeader::parse(&extent[..self.pager.page_size]) {
+            Ok(h) => job.outputs.push(SegmentRef::of_header(
+                &h,
+                pages,
                 job.target_level,
                 job.target_group,
                 start,
@@ -3409,7 +3453,7 @@ impl Engine {
 
     /// F-280: a restore abandons every write the checkpoint does not hold.
     pub(crate) fn clear_memtable(&mut self) {
-        self.memtable.iter_mut().for_each(BTreeMap::clear);
+        self.memtable.iter_mut().for_each(crate::memtable::Shard::clear);
         self.memtable_bytes = 0;
         self.memtable_range_deletes = 0;
     }
@@ -4384,6 +4428,18 @@ fn free_entries(extents: &[FreeExtent]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     // because the build requires it and the sort is the proof.
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(entries)
+}
+
+/// Takes the entry with the least key off `heads`.
+/// ponytail: a linear pass; a heap if a profile ever has more than 32 shards.
+fn least<'a, I: Iterator<Item = crate::memtable::MemRef<'a>>>(
+    heads: &mut [std::iter::Peekable<I>],
+) -> Option<crate::memtable::MemRef<'a>> {
+    heads
+        .iter_mut()
+        .filter_map(|h| h.peek().map(|e| e.key).map(|k| (k, h)))
+        .min_by(|a, b| crate::compare::cmp_bytes(a.0, b.0))
+        .and_then(|(_, h)| h.next())
 }
 
 /// One merge input of a [`ScanCursor`]: a segment it re-seeks into per batch

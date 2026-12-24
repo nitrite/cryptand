@@ -187,7 +187,7 @@ final class Engine {
     this.memtableEntries,
     this.policy = const LocalityPolicy(),
     this.levels = LevelPolicy.desktop,
-    this.spaceBudgetPct = 150,
+    this.spaceBudgetPct = 175,
     this.filters = true,
     this.earlyExit = true,
     this.segmentTargetBytes,
