@@ -37,6 +37,9 @@ pub(crate) struct CollectionJob {
     entries: Vec<GcEntry>,
     next: usize,
     moving: bool,
+    /// F-307: the manifest the scan began under. While it stands, an entry the
+    /// scan found current is still current unless the memtable says otherwise.
+    stamp: (u64, u64),
     pub done: bool,
 }
 
@@ -47,6 +50,7 @@ pub(crate) struct GcEntry {
     seq: u64,
     offset: u32,
     len: u32,
+    expiry_ms: Option<u64>,
 }
 
 /// A value-log record, decoded: what liveness and moves need.
@@ -554,6 +558,7 @@ impl Engine {
             end: DATA_OFFSET as u64 + bytes,
             entries,
             next: 0,
+            stamp: self.manifest_stamp(),
             moving: false,
             done: false,
         }
@@ -605,7 +610,7 @@ impl Engine {
             uk.extend_from_slice(&info.key);
             if let Some(cur) = self.current_entry(&uk)? {
                 if cur.value_kind == value_kind::VLOG && cur.seq() == info.seq && VlogPointer::parse(&cur.value)? == p {
-                    j.entries.push(GcEntry { uk, seq: info.seq, offset: p.offset, len: p.len });
+                    j.entries.push(GcEntry { uk, seq: info.seq, offset: p.offset, len: p.len, expiry_ms: cur.expiry_ms });
                 }
             }
             j.cursor += len;
@@ -636,6 +641,7 @@ impl Engine {
         while j.next < j.entries.len() && left > 0 {
             let (offset, len, seq) = (j.entries[j.next].offset, j.entries[j.next].len, j.entries[j.next].seq);
             let uk = std::mem::take(&mut j.entries[j.next].uk);
+            let scanned_expiry = j.entries[j.next].expiry_ms;
             j.next += 1;
             let mut old = VlogPointer { segment_id: j.victim, offset, len, raw_len: 0 };
             let info = self.record_info(&old)?;
@@ -644,13 +650,27 @@ impl Engine {
             let np = self.append_into(Stream::Survivor, info.tree_id, s2, info.rflags, &info.key, &info.stored)?;
             self.counters.write_amp_gc += np.len as u64;
             // vlog_move: conditional on the entry still being `expect`.
-            if let Some(cur) = self.current_entry(&uk)? {
-                if cur.value_kind == value_kind::VLOG && cur.seq() == seq && VlogPointer::parse(&cur.value)? == old {
-                    let ik = internal_key(info.tree_id, &uk[4..], s2, op::PUT);
-                    self.insert_mem(ik, MemEntry { value_kind: value_kind::VLOG, value: np.encode().to_vec(), expiry_ms: cur.expiry_ms });
-                    self.count_dead(&old, info.raw);
-                    self.count_live(&np, info.raw);
+            let expiry = if j.stamp == self.manifest_stamp() && self.memtable_lookup(&uk, None).is_none() {
+                let fast = (self.range_delete_seq(info.tree_id, &uk, None)? <= seq).then_some(scanned_expiry);
+                #[cfg(debug_assertions)]
+                {
+                    let cur = self.current_entry(&uk)?.filter(|c| c.seq() == seq);
+                    debug_assert_eq!(fast, cur.map(|c| c.expiry_ms), "F-307: the scan's answer went stale");
                 }
+                fast
+            } else {
+                match self.current_entry(&uk)? {
+                    Some(cur) if cur.value_kind == value_kind::VLOG && cur.seq() == seq && VlogPointer::parse(&cur.value)? == old => {
+                        Some(cur.expiry_ms)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(expiry_ms) = expiry {
+                let ik = internal_key(info.tree_id, &uk[4..], s2, op::PUT);
+                self.insert_mem(ik, MemEntry { value_kind: value_kind::VLOG, value: np.encode().to_vec(), expiry_ms });
+                self.count_dead(&old, info.raw);
+                self.count_live(&np, info.raw);
             }
             left -= len as i128;
             n += len as u64;

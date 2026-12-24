@@ -2253,7 +2253,7 @@ impl Engine {
     /// freed and reallocated — so the stamp is both. Together they are
     /// complete: an edit through the mutators moves the epoch, and any other
     /// way of changing the tree's contents has to move the root.
-    fn manifest_stamp(&self) -> (u64, u64) {
+    pub(crate) fn manifest_stamp(&self) -> (u64, u64) {
         (self.manifest.epoch(), self.manifest.root())
     }
 
