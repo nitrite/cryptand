@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: no row in F-252..F-306 is open; 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-307 only F-307 (P2 40 GB speed, WA, RSS) is open; 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -61,7 +61,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 ## Next action
 
 1. N6: P2 40 GB runs on the remote since 12-24 04:12 (`~/n6.sh run`, clone `~/n6` at 451cac8, logs and STATUS in `~/n6-logs`): 12 runs
-   (R/J/D, 1000 and 4096 B, random and JSON), then RocksDB twice; about a day. It holds `~/disk.lock`. Each log must end in `exit 0`.
+   (R/J/D, 1000 and 4096 B, random and JSON), then RocksDB twice; R's first took 5.8 h, so 3-4 days. It holds `~/disk.lock`. Each log must end in `exit 0`.
    Then the 11 §6 aged scan (Rust and Dart have `p8_aged_scan`; Java has none), and the results against G1–G4 in RESULTS.md.
 2. N7 right after N6 is verified, without asking again (human 12-24): read rungs at 10^8, patho 10^6, soak 24 h per language.
 
