@@ -1609,8 +1609,11 @@ impl Engine {
             pages = (DATA_OFFSET as u64 + need).div_ceil(page_size);
         }
         let pages = pages as u32;
-        let start = self.pager.alloc_extent(pages)?;
         let id = self.sb.next_vlog_segment_id;
+        if id > u32::MAX as u64 {
+            return invalid("value-log segment ids are used up (04 §6.4)");
+        }
+        let start = self.pager.alloc_extent(pages)?;
         self.sb.next_vlog_segment_id += 1;
         let capacity = pages as u64 * page_size - DATA_OFFSET as u64;
         // The write mode, which `decrypt()` turns off while `cipher` stays 1.
@@ -1676,6 +1679,9 @@ impl Engine {
     }
 
     fn append_value_untagged(&mut self, tree: u32, seq: u64, cke_key: &[u8], value: &[u8]) -> Result<VlogPointer> {
+        if value.len() > u32::MAX as usize {
+            return invalid("a value may not exceed 4 GiB (04 §6.4)");
+        }
         let codec = self.sb.value_codec;
         let (rflags, stored) = if self.sb.cipher != 0 { (0, value.to_vec()) } else { vlog::store_value(codec, value) };
         self.append_into(Stream::Write, tree, seq, rflags, cke_key, &stored)
@@ -1725,7 +1731,9 @@ impl Engine {
                 vlog::encode_record(seed, tree, seq, rflags, cke_key, stored)
             };
         };
-        self.append_raw(seg, &record)
+        let raw_len = if rflags & vlog::RFLAG_COMPRESSED != 0 { crate::varint::get_uvar(stored)?.0 } else { stored.len() as u64 };
+        let p = self.append_raw(seg, &record)?;
+        Ok(VlogPointer { raw_len: raw_len as u32, ..p })
     }
 
     /// Writes one framed record at `seg`'s tail and advances its watermark.
@@ -1743,7 +1751,7 @@ impl Engine {
         s.records += 1;
         self.vlog_dirty.insert(seg);
         self.counters.write_amp_value += record.len() as u64;
-        Ok(VlogPointer { segment_id: seg, offset: DATA_OFFSET + offset as u32, len: record.len() as u32 })
+        Ok(VlogPointer { segment_id: seg, offset: DATA_OFFSET + offset as u32, len: record.len() as u32, raw_len: 0 })
     }
 
     /// 04 §6.7: a record becomes live (`raw` = uncompressed key + value bytes).
@@ -1862,7 +1870,7 @@ impl Engine {
         let raw = self.pager.read_at(at, p.len as usize)?;
         let encrypted = self.vlog_encrypted(p.segment_id)?;
         let rec = vlog::decode_record(self.vlog_seed_of(p.segment_id)?, &raw, encrypted)?;
-        if encrypted {
+        let value = if encrypted {
             let open = |ring: &KeyRing| {
                 ring.decrypt_vlog(p.segment_id, p.offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), &raw)
             };
@@ -1875,11 +1883,15 @@ impl Engine {
                 Err(Error::Tamper(_)) => open(k),
                 r => r,
             });
-            Ok(r?.1)
+            r?.1
         } else {
             let codec = self.vlog_codec_of(p.segment_id)?;
-            vlog::raw_value(rec.rflags, codec, rec.value)
+            vlog::raw_value(rec.rflags, codec, rec.value)?
+        };
+        if value.len() != p.raw_len as usize {
+            return corrupt(format!("VLOG pointer says {} value bytes, the record holds {} (04 §6.4)", p.raw_len, value.len()));
         }
+        Ok(value)
     }
 
     /// `S.commit_id`, the newest synced superblock (01 §1); 0 if none.

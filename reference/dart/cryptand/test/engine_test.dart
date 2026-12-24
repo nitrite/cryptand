@@ -98,7 +98,7 @@ void main() {
           ckeKey: Uint8List.fromList([1]),
           value: Uint8List(64));
       expect(
-          () => vlog.readValue(VlogPointer(ptr.segmentId, ptr.offset + 1 << 20, 64)),
+          () => vlog.readValue(VlogPointer(ptr.segmentId, ptr.offset + 1 << 20, 64, 64)),
           throwsA(isA<CorruptionException>()));
     });
 
@@ -116,8 +116,11 @@ void main() {
       // assert the CRC path exists by checking a good read succeeds and a
       // pointer with a wrong length fails.
       expect(vlog.readValue(ptr).length, 200);
-      expect(() => vlog.readValue(VlogPointer(ptr.segmentId, ptr.offset, 4)),
+      expect(() => vlog.readValue(VlogPointer(ptr.segmentId, ptr.offset, 4, 200)),
           throwsA(isA<CryptandException>()));
+      // 04 §6.4: `raw_len` must be the value's length.
+      expect(() => vlog.readValue(VlogPointer(ptr.segmentId, ptr.offset, ptr.len, 199)),
+          throwsA(isA<CorruptionException>()));
     });
 
     test('one segment is open per stream, not per writer', () {

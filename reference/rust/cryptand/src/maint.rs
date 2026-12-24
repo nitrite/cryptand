@@ -159,8 +159,7 @@ impl Engine {
         self.unflushed_key_bytes -= (cke_len + inline) as i64;
         if old.value_kind == value_kind::VLOG {
             let p = VlogPointer::parse(&old.value)?;
-            let raw = self.record_info(&p)?.raw;
-            self.count_dead(&p, raw);
+            self.count_dead(&p, cke_len + p.raw_len as u64);
         }
         Ok(())
     }
@@ -195,7 +194,7 @@ impl Engine {
             op::DELETE => self.batch_logical += cke_len as u64,
             _ if e.value_kind == value_kind::VLOG => {
                 let p = VlogPointer::parse(&e.value)?;
-                let raw = self.record_info(&p)?.raw;
+                let raw = cke_len as u64 + p.raw_len as u64;
                 self.batch_logical += raw;
                 self.count_live(&p, raw);
                 self.add_live_key(cke_len, value_kind::VLOG, 0);
@@ -557,8 +556,9 @@ impl Engine {
         let mut n = 0u64;
         while j.cursor < j.end && left > 0 {
             let len = self.record_len_at(j.victim, j.cursor, j.end)?;
-            let p = VlogPointer { segment_id: j.victim, offset: j.cursor as u32, len: len as u32 };
+            let mut p = VlogPointer { segment_id: j.victim, offset: j.cursor as u32, len: len as u32, raw_len: 0 };
             let info = self.record_info(&p)?;
+            p.raw_len = (info.raw - info.key.len() as u64) as u32;
             let mut uk = info.tree_id.to_be_bytes().to_vec();
             uk.extend_from_slice(&info.key);
             if let Some(cur) = self.current_entry(&uk)? {
@@ -595,8 +595,9 @@ impl Engine {
             let (offset, len, seq) = (j.entries[j.next].offset, j.entries[j.next].len, j.entries[j.next].seq);
             let uk = std::mem::take(&mut j.entries[j.next].uk);
             j.next += 1;
-            let old = VlogPointer { segment_id: j.victim, offset, len };
+            let mut old = VlogPointer { segment_id: j.victim, offset, len, raw_len: 0 };
             let info = self.record_info(&old)?;
+            old.raw_len = (info.raw - info.key.len() as u64) as u32;
             let s2 = self.allocate_seq(1);
             let np = self.append_into(Stream::Survivor, info.tree_id, s2, info.rflags, &info.key, &info.stored)?;
             self.counters.write_amp_gc += np.len as u64;

@@ -53,14 +53,19 @@ typedef VlogRecord = ({int treeId, int seq, Uint8List key, Uint8List value});
 
 /// A 16-byte value-log pointer, section 6.4.
 final class VlogPointer {
-  const VlogPointer(this.segmentId, this.offset, this.len);
+  const VlogPointer(this.segmentId, this.offset, this.len, this.rawLen);
   final int segmentId;
   final int offset;
   final int len;
 
+  /// The value's uncompressed length, so an overwrite never reads the record
+  /// (F-307).
+  final int rawLen;
+
   Uint8List encode() {
     final w = ByteWriter(16)
-      ..u64(segmentId)
+      ..u32(segmentId)
+      ..u32(rawLen)
       ..u32(offset)
       ..u32(len);
     return w.takeBytes();
@@ -71,7 +76,8 @@ final class VlogPointer {
       throw CorruptionException('VLOG pointer is 16 bytes, got ${b.length}');
     }
     final r = ByteReader(b);
-    return VlogPointer(r.u64(), r.u32(), r.u32());
+    final segmentId = r.u32(), rawLen = r.u32();
+    return VlogPointer(segmentId, r.u32(), r.u32(), rawLen);
   }
 
   @override
@@ -409,7 +415,7 @@ final class VlogSegment {
     records++;
     _count(total, raw, 1);
 
-    return VlogPointer(id, offset, total);
+    return VlogPointer(id, offset, total, raw - ckeKey.length);
   }
 
   /// Seals the segment.
@@ -445,7 +451,12 @@ final class VlogSegment {
         p++) {
       pageOf(p);
     }
-    return _decode(ptr, store.readAt(_base + ptr.offset, ptr.len), crypto);
+    final rec = _decode(ptr, store.readAt(_base + ptr.offset, ptr.len), crypto);
+    if (rec.value.length != ptr.rawLen) { // 04 §6.4
+      throw CorruptionException('VLOG pointer $ptr says ${ptr.rawLen} value '
+          'bytes, the record holds ${rec.value.length}');
+    }
+    return rec;
   }
 
   /// Nonce counter, tree_id, seq, rflags, tag and crc32c around no plaintext.
@@ -550,8 +561,10 @@ final class VlogSegment {
       throw CorruptionException('value-log segment $id: record at $off past '
           'its watermark');
     }
-    final ptr = VlogPointer(id, off, r.position + len);
-    return (ptr, _decode(ptr, store.readAt(_base + off, ptr.len), crypto));
+    final total = r.position + len;
+    final rec = _decode(
+        VlogPointer(id, off, total, 0), store.readAt(_base + off, total), crypto);
+    return (VlogPointer(id, off, total, rec.value.length), rec);
   }
 
   /// The stored value bytes and rflags at [ptr], for a GC move (04 §6.8:
@@ -623,13 +636,13 @@ final class VlogSegment {
         rel = 0;
         total = want;
       }
-      final ptr = VlogPointer(id, off, total);
+      final at = VlogPointer(id, off, total, 0);
       // The framing walks without the key either way (section 5.3 keeps
       // `record_len`, the counter and the CRC in the clear); only the payload
       // needs one.
       final rec =
-          _decode(ptr, Uint8List.sublistView(buf, rel, rel + total), crypto);
-      yield (ptr, rec.treeId, rec.key, rec.value);
+          _decode(at, Uint8List.sublistView(buf, rel, rel + total), crypto);
+      yield (VlogPointer(id, off, total, rec.value.length), rec.treeId, rec.key, rec.value);
       off += total;
     }
   }
@@ -734,6 +747,9 @@ final class ValueLog {
     if (pages * pageSize - VlogSegment.dataOffset < need) {
       pages = (need + VlogSegment.dataOffset + pageSize - 1) ~/ pageSize;
     }
+    if (_nextId > 0xFFFFFFFF) {
+      throw StateError('value-log segment ids are used up (04 §6.4)');
+    }
     seg = VlogSegment(
       id: _nextId++,
       stream: stream,
@@ -787,6 +803,10 @@ final class ValueLog {
     required Uint8List value,
     required int seq,
   }) {
+    if (value.length > 0xFFFFFFFF) {
+      throw const InvalidArgumentException(
+          'a value may not exceed 4 GiB (04 §6.4)');
+    }
     // An encrypted record carries a clear counter and a Poly1305 tag on top
             // of the framing (section 5.3).
     // The record's exact size decides the rollover, so compress first.
@@ -882,14 +902,11 @@ final class ValueLog {
   final Map<int, (VlogSegment, int)> retired = {};
 
   /// [flushed]: the entry is in a segment, dropped by a compaction.
-  void markDead(VlogPointer ptr, {bool flushed = false}) {
+  void markDead(VlogPointer ptr, int ckeLen, {bool flushed = false}) {
     final s = segments[ptr.segmentId];
     if (s == null) return;
-    // 04 §6.7 live_raw: the record's uncompressed key + value bytes. ponytail:
-    // decodes the record (one read); a raw_len cache if overwrites measure it.
-    final rec = s.read(ptr, (_) {}, crypto: crypto);
     final was = s.unflushed;
-    s._count(-ptr.len, -(rec.key.length + rec.value.length), -1);
+    s._count(-ptr.len, -(ckeLen + ptr.rawLen), -1);
     if (flushed) s.unflushed = was;
     if (s.liveRaw < 0) s.liveRaw = 0;
     if (s.liveBytes < 0) s.liveBytes = 0;

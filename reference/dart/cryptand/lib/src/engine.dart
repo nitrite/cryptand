@@ -1377,7 +1377,7 @@ final class Engine {
       liveKeyBytes -= _Maintain._keyShare(
           rec.op, rec.valueKind, rec.value.length, k.length);
       if (rec.valueKind == ValueKind.vlog) {
-        vlog.markDead(VlogPointer.decode(rec.value));
+        vlog.markDead(VlogPointer.decode(rec.value), k.length);
       }
     }
     final seq = _nextSeq++;

@@ -1118,10 +1118,7 @@ public final class Engine implements AutoCloseable {
             if (!vlog.hasStats(p.segmentId()) && !vlog.isOpen(p.segmentId())) {
                 return; // segment already freed (Dart's markDead: s == null)
             }
-            // ponytail: reads (and decompresses) the old record for its raw
-            // length; 04 §6.7 allows reading just the leading uvar raw_len.
-            VlogSegment.Record r = vlog.read(p);
-            vlog.countDead(p, r.key().length + r.value().length, 1, seq);
+            vlog.countDead(p, ckeLen + p.rawLen(), 1, seq);
         }
     }
 
@@ -6076,8 +6073,10 @@ public final class Engine implements AutoCloseable {
         final long seq;
         final long offset;
         final long len;
+        final long rawLen;
 
-        GcEntry(int treeId, byte[] cke, long seq, long offset, long len) {
+        GcEntry(int treeId, byte[] cke, long seq, long offset, long len, long rawLen) {
+            this.rawLen = rawLen;
             this.uk = Ikey.userKey(treeId, cke);
             this.treeId = treeId;
             this.cke = cke;
@@ -6111,9 +6110,9 @@ public final class Engine implements AutoCloseable {
             long at = vlog.walkSlice(victim, cursor, budget, w -> {
                 VlogSegment.Record r = w.record();
                 n[0] += w.length();
-                VlogPointer p = new VlogPointer(victim.segmentId, w.offset(), w.length());
+                VlogPointer p = new VlogPointer(victim.segmentId, w.offset(), w.length(), r.value().length);
                 if (isCurrent(r.treeId(), r.key(), r.seq(), p)) {
-                    entries.add(new GcEntry(r.treeId(), r.key(), r.seq(), w.offset(), w.length()));
+                    entries.add(new GcEntry(r.treeId(), r.key(), r.seq(), w.offset(), w.length(), r.value().length));
                 }
             });
             if (at < 0) {
@@ -6132,7 +6131,7 @@ public final class Engine implements AutoCloseable {
             long n = 0;
             while (next < entries.size() && n < budget) {
                 GcEntry e = entries.get(next++);
-                VlogPointer old = new VlogPointer(victim.segmentId, e.offset, e.len);
+                VlogPointer old = new VlogPointer(victim.segmentId, e.offset, e.len, e.rawLen);
                 vlogMove(e, old);
                 n += e.len;
             }

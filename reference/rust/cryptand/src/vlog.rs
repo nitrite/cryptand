@@ -41,12 +41,16 @@ pub struct VlogPointer {
     pub segment_id: u64,
     pub offset: u32,
     pub len: u32,
+    /// The value's uncompressed length, so an overwrite never reads the record (F-307).
+    pub raw_len: u32,
 }
 
 impl VlogPointer {
     pub fn encode(&self) -> [u8; POINTER_BYTES] {
         let mut b = [0u8; POINTER_BYTES];
-        b[0..8].copy_from_slice(&self.segment_id.to_le_bytes());
+        // The id fits: `open_vlog_segment` refuses one past u32::MAX.
+        b[0..4].copy_from_slice(&(self.segment_id as u32).to_le_bytes());
+        b[4..8].copy_from_slice(&self.raw_len.to_le_bytes());
         b[8..12].copy_from_slice(&self.offset.to_le_bytes());
         b[12..16].copy_from_slice(&self.len.to_le_bytes());
         b
@@ -56,7 +60,7 @@ impl VlogPointer {
         if b.len() < POINTER_BYTES {
             return corrupt("VLOG pointer shorter than 16 bytes");
         }
-        Ok(VlogPointer { segment_id: u64le(b, 0), offset: u32le(b, 8), len: u32le(b, 12) })
+        Ok(VlogPointer { segment_id: u32le(b, 0) as u64, raw_len: u32le(b, 4), offset: u32le(b, 8), len: u32le(b, 12) })
     }
 }
 

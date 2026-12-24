@@ -935,13 +935,21 @@ CFF 1.x promotion. The number is kept so references to §6.4–§6.8 stay stable
 `value_kind = 4 (VLOG)`, 16 bytes:
 
 ```
-u64  vlog_segment_id
+u32  vlog_segment_id
+u32  raw_len         -- the value's uncompressed length
 u32  offset          -- from the START OF THE EXTENT, of the record's record_len
 u32  len             -- the record's total stored size, varint included
 ```
 
 `offset + len` MUST be ≤ `data_offset + bytes` (tree 7). A value-log segment MUST
 NOT exceed 4 GiB.
+
+`raw_len` MUST equal the value's length after decompression; a reader that
+resolves the pointer MUST treat a difference as corruption. Segment ids are
+`u64` everywhere else (tree 7, the head page, the AAD); a writer MUST refuse to
+open a segment whose id would exceed 2^32 − 1. Ids are never reused, so this
+bounds the value bytes ever written, not the size: 2^32 segments are 16 PiB at
+`mobile`'s 4 MiB and 256 PiB at `desktop`'s 64 MiB (human decision 12-24).
 
 ### 6.5 Inline threshold
 
@@ -988,10 +996,10 @@ move) MUST look up the key's current entry *before* applying, and if that entry
 is a `VLOG` pointer, subtract the old record from its segment's `live_*`
 counters in the same commit. A new record adds itself to its segment's counters
 in the commit that publishes it. A record's `live_bytes` share is its pointer's
-`len` (§6.4); its `live_raw` share is `len(CKE key)` plus its raw value length,
-which for a compressed record is the `uvar raw_len` at the start of its value:
-an overwrite reads those first bytes of the old record (usually a cached page)
-rather than widening the pointer (human decision 12-08). `live_key_bytes`
+`len` (§6.4); its `live_raw` share is `len(CKE key)` plus its pointer's
+`raw_len`. An overwrite therefore never reads the old record: at 40 GB that
+read missed the cache nearly every time and took most of the run (F-307; human
+decision 12-24, replacing 12-08's). `live_key_bytes`
 counts, per live index entry, `len(CKE key)` plus its inline value length (0
 for a `VLOG` pointer), the same unit. A tombstone or range delete is not a live
 entry and counts 0 in total: a delete subtracts the key's previous entry and

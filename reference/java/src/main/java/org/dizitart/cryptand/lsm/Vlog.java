@@ -323,7 +323,7 @@ public final class Vlog {
             throw x;
         }
         completeWrite(r);
-        return new VlogPointer(r.open().seg.segmentId, r.offset(), r.size());
+        return new VlogPointer(r.open().seg.segmentId, r.offset(), r.size(), rec.value().length);
     }
 
     /**
@@ -337,7 +337,7 @@ public final class Vlog {
         Open o = r.open();
         if (o.tail.compareAndSet(r.end(), r.offset())) {
             o.records--;
-            countDead(new VlogPointer(o.seg.segmentId, r.offset(), r.size()), raw, 1, seq);
+            countDead(new VlogPointer(o.seg.segmentId, r.offset(), r.size(), 0), raw, 1, seq);
         }
     }
 
@@ -405,7 +405,7 @@ public final class Vlog {
         }
         open.records++;
         // A new record is a negative subtraction: live once its entry is flushed.
-        countDead(new VlogPointer(open.seg.segmentId, offset, size), rec.key().length + rec.value().length, -1, rec.seq());
+        countDead(new VlogPointer(open.seg.segmentId, offset, size, rec.value().length), rec.key().length + rec.value().length, -1, rec.seq());
         return new Reservation(open, offset, end, size, record);
     }
 
@@ -429,6 +429,9 @@ public final class Vlog {
         int pages = (int) ((segmentBytes + pageSize - 1) / pageSize);
         if (need > (long) pages * pageSize - VlogSegment.DATA_OFFSET) {
             pages = (int) ((need + VlogSegment.DATA_OFFSET + pageSize - 1) / pageSize);
+        }
+        if (nextSegmentId.get() > 0xFFFFFFFFL) {
+            throw new IllegalStateException("value-log segment ids are used up (04 §6.4)");
         }
         long start = pager.allocate(pages);
         VlogSegment s = new VlogSegment();
@@ -634,6 +637,15 @@ public final class Vlog {
         return seg;
     }
 
+    /** §6.4: the pointer's {@code raw_len} is the value's length. */
+    private static VlogSegment.Record checked(VlogPointer p, VlogSegment.Record r) {
+        if (r.value().length != p.rawLen()) {
+            throw new CorruptionException("a VLOG pointer says " + p.rawLen() + " value bytes, the record holds "
+                    + r.value().length);
+        }
+        return r;
+    }
+
     /** Resolves a pointer. One sized read, because the pointer carries the record's total length. */
     public synchronized VlogSegment.Record read(VlogPointer p) {
         Open open = openOf(p.segmentId());
@@ -679,7 +691,7 @@ public final class Vlog {
             pager.file().readFully(pager.offsetOf(s.startPage) + p.offset(), buf, 0, buf.length);
         }
         pager.countReads(pagesSpanned(p.offset(), buf.length));
-        return decodeAt(s, buf, p.offset());
+        return checked(p, decodeAt(s, buf, p.offset()));
     }
 
     /**
@@ -743,7 +755,7 @@ public final class Vlog {
                 VlogPointer p = pointers.get(order.get(i));
                 int local = (int) (p.offset() - from);
                 byte[] buf = java.util.Arrays.copyOfRange(window, local, local + (int) p.len());
-                out[order.get(i)] = decodeAt(seg, buf, p.offset());
+                out[order.get(i)] = checked(p, decodeAt(seg, buf, p.offset()));
             }
             at = end;
         }

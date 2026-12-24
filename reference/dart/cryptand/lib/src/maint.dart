@@ -168,7 +168,8 @@ final class _CJob implements _Job {
           e.liveKeyBytes -= share;
           e.flushedKeyBytes -= share;
           if (rec.valueKind == ValueKind.vlog) {
-            e.vlog.markDead(VlogPointer.decode(rec.value), flushed: true);
+            e.vlog.markDead(VlogPointer.decode(rec.value), ik.length - 13,
+                flushed: true);
           }
         }
       } else if (levelled && !isRd && _coveredByRd(user, rec.seq)) {
@@ -284,7 +285,7 @@ final class _GJob implements _Job {
     var n = 0;
     while (next < entries.length && budget > 0) {
       final (treeId, cke, seq, off, len) = entries[next++];
-      final s = victim.readStored(VlogPointer(victim.id, off, len),
+      final s = victim.readStored(VlogPointer(victim.id, off, len, 0),
           crypto: e.vlog.crypto);
       final s2 = e._nextSeq++;
       final to = e.vlog.appendStored(
@@ -306,9 +307,9 @@ final class _GJob implements _Job {
           p.offset == off) {
         final ik = internalKey(treeId, cke, s2, Op.put);
         e._memPut(ik, ValueKind.vlog, to.encode(), cur.expiryMs);
-        e.vlog.markDead(p);
+        e.vlog.markDead(p, cke.length);
       } else {
-        e.vlog.markDead(to); // born dead
+        e.vlog.markDead(to, cke.length); // born dead
       }
       budget -= len;
       n += len;
@@ -824,7 +825,7 @@ extension _Maintain on Engine {
     if (cur == null) return;
     liveKeyBytes -= _keyShare(cur.op, cur.valueKind, cur.value.length, ckeLen);
     if (cur.valueKind == ValueKind.vlog) {
-      vlog.markDead(VlogPointer.decode(cur.value));
+      vlog.markDead(VlogPointer.decode(cur.value), ckeLen);
     }
   }
 
