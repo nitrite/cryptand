@@ -63,6 +63,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 1. N6: P2 40 GB runs on the remote since 12-24 04:12 (`~/n6.sh run`, clone `~/n6` at 451cac8, logs and STATUS in `~/n6-logs`): 12 runs
    (R/J/D, 1000 and 4096 B, random and JSON), then RocksDB twice; about a day. It holds `~/disk.lock`. Each log must end in `exit 0`.
    Then the 11 §6 aged scan (Rust and Dart have `p8_aged_scan`; Java has none), and the results against G1–G4 in RESULTS.md.
+2. N7 right after N6 is verified, without asking again (human 12-24): read rungs at 10^8, patho 10^6, soak 24 h per language.
 
 Carried to later milestones:
 - N6: `design/` and `adoption/rollout.md` still describe 1.x promotion and `locality_debt`; rewrite them with N6's numbers.
