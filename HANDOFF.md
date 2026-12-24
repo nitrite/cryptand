@@ -60,13 +60,15 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N6 is paused for speed (human 12-24; F-307). Done: `raw_len` in the 16-byte VLOG pointer (human's choice), all three languages, corpus
+1. N6 is running on the remote since 12-24 20:58, on 637d3c0 (`~/n6.sh run`, state in `~/n6-logs/STATUS`). Before it, the speed pause
+   (human 12-24; F-307) did: `raw_len` in the 16-byte VLOG pointer (human's choice), all three languages, corpus
    regenerated. Also done: leaves evicted
    first (R, D), R's lookup pruning, pread/pwrite, chunked collection reads, no second lookup on moves. Full R run: 4,555 s (was 20,881;
    RocksDB 1,602), WA 2.689, RSS 1,008 MB (since fixed: 187 MB peak, about 157 MB steady, over 25 min at 40 GB; G3 is 160). The human raised the space budget
    to 175% (12-24; 4 GB trial WA 1.70, was 2.27). Defaults, spec and 2 trace vectors changed with it; F-308 (R and J ran maintain() at
-   close/open) came out of that. N6 restarts once the quick gate and the remote kills and fault seeds are clean on that commit.
-   Then update the clone `~/n6`, rebuild and rerun `~/n6.sh run` (logs `~/n6-logs`), then the 11 §6 aged scan (Java has no p8), RESULTS.md.
+   close/open) came out of that. 637d3c0: quick gate green, 3000 fault seeds
+   and 1000 kills per language with 0 failures, CI had no failed job (macOS jobs cancelled). The full gate last ran on 3986054.
+   When the 14 rows end: the 11 §6 aged scan (Java has no p8), RESULTS.md against G1-G4 with a finding per miss, full gate.
 2. N7 right after N6 is verified, without asking again (human 12-24): read rungs at 10^8, patho 10^6, soak 24 h per language.
 
 Carried to later milestones:
