@@ -60,15 +60,12 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N6 is running on the remote (`~/n6.sh run`, state in `~/n6-logs/STATUS`), restarted 12-25 on the commit that packs J's and D's
-   memtable (F-307; human: fix J and D memory before N7). Row order: R 4096 B, RocksDB, D, then J. R's two 1000 B rows are kept from
-   637d3c0 (`~/n6-logs/keep`): random 3,505 s, WA 2.06, 197 MB; JSON 2,544 s, WA 1.03, 197 MB. J's and D's old rows there are
-   superseded. J's rows run with `-Xmx192m` on the later commit that charges J's
-   point index to the page cache; `~/n6.sh` holds before them (`~/n6-logs/HOLD-JAVA`);
-   then stop it, build that commit in `~/n6` and run `~/n6j.sh run`.
-   Still to run on the new J and D code: 3000 fault seeds and 1000 kills. The full gate last ran on 3986054.
-   When the rows end: the 11 §6 aged scan (Java has no p8), RESULTS.md against G1-G4 with a finding per miss, full gate.
-2. N7 as soon as N6's D and J rows and the crash tests on the new code are clean (human 12-25). On the remote: clone the commit to
+1. N6's 40 GB rows are done in R, D and J, all exit 0 (numbers in F-307; logs `~/n6-logs`). G2 met in all 12; G3 missed in all 12;
+   G4 missed at 1000 B; RocksDB has no complete row (disk too small).
+   Crash tests on 29be2a9 (3000 fault seeds and 1000 kills per language) run on the remote since 12-25 23:01: `~/n6-logs/crash2`,
+   `run.log` ends with `all done ... bad=[]` when clean. The full gate last ran on 3986054.
+   Left: the 11 §6 aged scan (Java has no p8), RESULTS.md against G1-G4 with a finding per miss, full gate.
+2. N7 as soon as those crash tests are clean (human 12-25). On the remote: clone the commit to
    `~/n7`, `bash ~/n7.sh build`, then `rungs` (patho 10^6; build, settle, read at 10^8; J at `-Xmx192m`, patho 512m), then `soaks`
    (24 h each). Logs `~/n7-logs`. Smoke-tested at 10^5 in all three. `examples/rss_scale.rs` was deleted by b05c0a5; restored for this.
 
