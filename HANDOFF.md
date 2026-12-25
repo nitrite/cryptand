@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-307 only F-307 (P2 40 GB speed, WA, RSS) is open; 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-307 only F-307 (P2 40 GB speed, WA, RSS) is open, and F-309; 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -65,9 +65,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    Crash tests on 29be2a9 clean 12-26: 3000 fault seeds and 1000 kills per language, 0 failures (`~/n6-logs/crash2`). The full gate last
    ran on 3986054.
    Left: the 11 §6 aged scan (Java has no p8), RESULTS.md against G1-G4 with a finding per miss, full gate.
-2. N7 runs on the remote since 12-26 01:42 (`~/n7-after-crash.sh`, state in `~/n7-logs/STATUS`): d24eba6 in `~/n7`; it builds, runs `n7.sh rungs` (patho 10^6; build, settle, read at 10^8; J at `-Xmx192m`,
-   patho 512m), then, if every rung is exit 0, `n7.sh soaks` (24 h per language, one after another). `N7 HELD: ...` in STATUS says what
-   stopped it. Then RESULTS.md: no regression past 1.0's numbers without a written reason.
+2. N7's rungs are done 12-26, all exit 0 and sound: RESULTS.md §11, with the regressions past 1.0 and their reasons (scan, get p99 and
+   load are not profiled). The 24 h soaks run since 12-26 04:26, R, J, D in turn (`~/n7-logs/STATUS`, `<lang>-soak.log`; `N7 HELD: ...`
+   says what stopped it); then add them to RESULTS.md. F-309 (range deletes make compaction quadratic, all three) is open.
    Remote cleaned 12-26: old `~/bisect` checkouts and build output removed, their edits saved in `~/cryptand-patches/12-26`; logs kept.
 
 Carried to later milestones:

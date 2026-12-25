@@ -379,6 +379,39 @@ compaction, not in the vlog machinery DIVERGENCE.md lists. Java's RSS is the
 JVM heap default, not engine state. G1 (WA 1.x) and G2 (file <= 1.5x live)
 are missed by all three at this baseline.
 
+## 11. Cryptand 2 rungs (PLAN N7), 12-26
+
+Remote M1 16 GB, internal SSD, d24eba6, desktop profile, plaintext, `~/n7.sh rungs`; logs remote `~/n7-logs`. Same tools as section 5.
+Every step exit 0, every `verify` sound. The 1.0 column is section 5's last passing plaintext 10^8 row (10-17/18). Footprint = peak
+memory footprint. Java ran at `-Xmx192m`, 1.0 at `-Xmx128m`.
+
+| 10^8 | Rust 1.0 | Rust 2 | Java 1.0 | Java 2 | Dart 1.0 | Dart 2 |
+|---|---:|---:|---:|---:|---:|---:|
+| load docs/s | 136 000 | 103 500 | 88 600 | 69 700 | 9 665 | 26 138 |
+| file built, GB | 43.7 | 30.4 | 69.1 | 50.7 | 70.3 | 50.7 |
+| build footprint, MB | 189 | 60 | 223 | 269 | 221 | 109 |
+| settle footprint, MB | 315 | 67 | 203 | 279 | 113 | 105 |
+| read footprint, MB | 180 | 125 | 189 | 276 | 246 | 196 |
+| get uniform p50 / p99, us | 224 / 1038 | 180 / 598 | 241 / 1055 | 188 / 1900 | 650 / 1397 | 146 / 2410 |
+| get zipf p50, us | 125 | 103 | 142 | 102 | 223 | 130 |
+| scan rows/s | 3.08M | 0.93M | 623k | 519k | 436k | 383k |
+| verify, s | 32 | 315 | 119 | 1 477 | 510 | 768 |
+
+Files compare within a language only: Java's tool stores each document with its field names, Rust's goes through the name dictionary.
+
+Regressions past 1.0, and why:
+- `verify` (all three): it now recounts tree 7's live counters exactly (N5, 04 §11 invariant 10), which looks up the current version of
+  every row, and decodes the value-log records. Confirmed for Rust by a profile at 2x10^6; Java and Dart do the same lookups in code.
+- Scan (all three) and get p99 (Java, Dart): not profiled. Expected from separation at 64 bytes (12 §2.5): each value is now a
+  second read, from the value log, and is decompressed.
+- Load (Rust -24 %, Java -21 %): not profiled. Each value is now compressed and written to the value log.
+- Java footprint: the heap limit was 192 MB, not 128 MB; not rerun at 128 MB.
+
+Patho at 10^6, 8 workloads, `bad=0`, all sound. Total wall, 1.0 (72e7823) to now: Rust 106 to 150 s, Java 95 to 118 s, Dart 807 to
+550 s. `rangedel` is the largest part: 97, 45 and 311 s (F-309). 1.0's times per workload were not recorded, except `colls`
+(Rust 47 to 4.5 s, Java 2.4 to 8.9 s, Dart 112 to 5.2 s), so the reason for Rust's and Java's slower totals is not established.
+Peak footprint over all 8 in one process: Rust 680 MB, Java 649 MB (`-Xmx512m`, was 4.4 GB), Dart 422 MB.
+
 ## Running it
 
 ```bash
