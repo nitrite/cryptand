@@ -311,11 +311,12 @@ public final class Segment {
         if (ix != null) {
             return ix;
         }
-        ix = buildPointIndex();
-        long bytes = ix.length * 8L;
-        if (pager.pointIndexBytes.addAndGet(bytes) > pager.pageCacheBudgetBytes()) {
-            pager.pointIndexBytes.addAndGet(-bytes);
-            ix = NO_INDEX;
+        // Charged before it is built: two slots or more per entry, a power of two.
+        int cap = Integer.highestOneBit((int) Math.min(1 << 28, Math.max(8, meta.entryCount))) << 2;
+        ix = NO_INDEX;
+        if (pager.chargePointIndex(cap * 8L)) {
+            ix = buildPointIndex(cap);
+            pager.pointIndexBytes.addAndGet((ix.length - (long) cap) * 8L); // damaged: none was built
         }
         pointIndex = ix;
         return ix;
@@ -330,9 +331,10 @@ public final class Segment {
         pointIndex = NO_INDEX;
     }
 
-    private long[] buildPointIndex() {
-        long[] found = new long[64];
-        int n = 0;
+    private long[] buildPointIndex(int cap) {
+        long[] slots = new long[cap];
+        int mask = cap - 1;
+        int keys = 0;
         byte[] prev = null;
         try {
             Cursor c = cursor();
@@ -341,12 +343,15 @@ public final class Segment {
                 byte[] uk = Ikey.userKeyOf(c.key());
                 if (prev == null || !java.util.Arrays.equals(prev, uk)) {
                     prev = uk;
-                    long h = Cfh64.hash(uk);
-                    if (n + 2 > found.length) {
-                        found = java.util.Arrays.copyOf(found, found.length * 2);
+                    if (++keys > cap / 2) {
+                        return NO_INDEX; // more keys than the header's entry_count: a damaged file
                     }
-                    found[n++] = h;
-                    found[n++] = (c.page() - startPage) << 32 | (long) c.cell() << 16 | (h >>> 48);
+                    long h = Cfh64.hash(uk);
+                    int i = (int) h & mask;
+                    while (slots[i] != 0) {
+                        i = (i + 1) & mask;
+                    }
+                    slots[i] = (c.page() - startPage) << 32 | (long) c.cell() << 16 | (h >>> 48);
                 }
                 if (!c.next()) {
                     break;
@@ -357,16 +362,6 @@ public final class Segment {
             // actually lands on the damage and takes the range out of service
             // by name -- not for every read of the segment.
             return NO_INDEX;
-        }
-        int cap = Integer.highestOneBit(Math.max(16, n)) << 1;
-        long[] slots = new long[cap];
-        int mask = cap - 1;
-        for (int k = 0; k < n; k += 2) {
-            int i = (int) found[k] & mask;
-            while (slots[i] != 0) {
-                i = (i + 1) & mask;
-            }
-            slots[i] = found[k + 1];
         }
         return slots;
     }

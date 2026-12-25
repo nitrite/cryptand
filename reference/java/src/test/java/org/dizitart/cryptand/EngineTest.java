@@ -790,5 +790,23 @@ class EngineTest {
             assertTrue(e.pager().pointIndexBytes.get() <= e.pager().pageCacheBudgetBytes());
             assertTrue(e.segments().stream().noneMatch(Segment::pointIndexed));
         }
+        // F-307: an index comes out of the page cache's budget, not on top of it.
+        try (Engine e = Engine.create(dir.resolve("f307.cryptand"), options())) {
+            long budget = 2 << 20;
+            e.pager().pageCacheBytes(budget);
+            int n = 20_000;
+            for (int i = 0; i < n; i++) {
+                e.batch().put(TREE, key(i), val("a value long enough that the segments outgrow the cache " + i)).commit();
+            }
+            e.commitNow();
+            e.compact();
+            for (int i = 0; i < 2 * n; i++) {
+                assertNotNull(e.get(TREE, key(i % n)));
+            }
+            assertTrue(e.segments().stream().anyMatch(Segment::pointIndexed));
+            assertTrue(e.pager().pointIndexBytes.get() <= budget / 2);
+            long held = e.pager().pageCacheResidentBytes() + e.pager().pointIndexBytes.get();
+            assertTrue(held <= budget, held + " bytes held");
+        }
     }
 }

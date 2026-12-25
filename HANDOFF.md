@@ -63,7 +63,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 1. N6 is running on the remote (`~/n6.sh run`, state in `~/n6-logs/STATUS`), restarted 12-25 on the commit that packs J's and D's
    memtable (F-307; human: fix J and D memory before N7). Row order: R 4096 B, RocksDB, D, then J. R's two 1000 B rows are kept from
    637d3c0 (`~/n6-logs/keep`): random 3,505 s, WA 2.06, 197 MB; JSON 2,544 s, WA 1.03, 197 MB. J's and D's old rows there are
-   superseded. Meanwhile: J's point index is outside the page cache budget; fix it before J's rows run, and put that build in `~/n6`.
+   superseded. J's rows run with `-Xmx192m` on the later commit that charges J's
+   point index to the page cache; `~/n6.sh` holds before them (`~/n6-logs/HOLD-JAVA`);
+   then stop it, build that commit in `~/n6` and run `~/n6j.sh run`.
    Still to run on the new J and D code: 3000 fault seeds and 1000 kills. The full gate last ran on 3986054.
    When the rows end: the 11 §6 aged scan (Java has no p8), RESULTS.md against G1-G4 with a finding per miss, full gate.
 2. N7 right after N6 is verified, without asking again (human 12-24): read rungs at 10^8, patho 10^6, soak 24 h per language.

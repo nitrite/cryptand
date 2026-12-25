@@ -1235,7 +1235,7 @@ public final class Pager {
      * the decoration this budget stopped being.
      */
     private void enforceBudget() {
-        while (resident() > 1 && (long) resident() * pageSize > pageCacheBytes) {
+        while (resident() > 1 && (long) resident() * pageSize + pointIndexBytes.get() > pageCacheBytes) {
             java.util.LinkedHashMap<Long, byte[]> from =
                     payloads.size() >= cache.size() ? payloads : cache;
             java.util.Iterator<java.util.Map.Entry<Long, byte[]>> it = from.entrySet().iterator();
@@ -1350,6 +1350,21 @@ public final class Pager {
     /** {@code 12-profiles.md} §1's budget for this pager. */
     public long pageCacheBudgetBytes() {
         return pageCacheBytes;
+    }
+
+    /**
+     * Takes {@code bytes} of the page cache budget for a point index, or
+     * refuses. At most half of it, which is what {@link #treeSlots} leaves.
+     */
+    public boolean chargePointIndex(long bytes) {
+        if (pointIndexBytes.addAndGet(bytes) > pageCacheBytes / 2) {
+            pointIndexBytes.addAndGet(-bytes);
+            return false;
+        }
+        synchronized (cache) {
+            enforceBudget();
+        }
+        return true;
     }
 
     /** Sets the budget from the profile. Evicts immediately if it shrank. */
