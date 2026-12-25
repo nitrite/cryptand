@@ -65,9 +65,11 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    Crash tests on 29be2a9 (3000 fault seeds and 1000 kills per language) run on the remote since 12-25 23:01: `~/n6-logs/crash2`,
    `run.log` ends with `all done ... bad=[]` when clean. The full gate last ran on 3986054.
    Left: the 11 §6 aged scan (Java has no p8), RESULTS.md against G1-G4 with a finding per miss, full gate.
-2. N7 as soon as those crash tests are clean (human 12-25). On the remote: clone the commit to
-   `~/n7`, `bash ~/n7.sh build`, then `rungs` (patho 10^6; build, settle, read at 10^8; J at `-Xmx192m`, patho 512m), then `soaks`
-   (24 h each). Logs `~/n7-logs`. Smoke-tested at 10^5 in all three. `examples/rss_scale.rs` was deleted by b05c0a5; restored for this.
+2. N7 is queued on the remote since 12-26 01:14 (`~/n7-after-crash.sh`, state in `~/n7-logs/STATUS`): when the crash tests end with all 10
+   jobs at exit 0 it clones d24eba6 to `~/n7`, builds, runs `n7.sh rungs` (patho 10^6; build, settle, read at 10^8; J at `-Xmx192m`,
+   patho 512m), then, if every rung is exit 0, `n7.sh soaks` (24 h per language, one after another). `N7 HELD: ...` in STATUS says what
+   stopped it. Then RESULTS.md: no regression past 1.0's numbers without a written reason.
+   Remote cleaned 12-26: old `~/bisect` checkouts and build output removed, their edits saved in `~/cryptand-patches/12-26`; logs kept.
 
 Carried to later milestones:
 - N6: `design/` and `adoption/rollout.md` still describe 1.x promotion and `locality_debt`; rewrite them with N6's numbers.
