@@ -361,10 +361,10 @@ void main() {
       await c.put(const CNitriteId(1), d);
       await db.engine.flush();
 
-      expect(db.engine.extents.values.last.header.valueBytes,
-          bare.engine.extents.values.last.header.valueBytes);
-      expect(db.engine.extents.values.last.header.entryCount,
-          greaterThan(bare.engine.extents.values.last.header.entryCount));
+      expect(db.engine.liveSegments.last.header.valueBytes,
+          bare.engine.liveSegments.last.header.valueBytes);
+      expect(db.engine.liveSegments.last.header.entryCount,
+          greaterThan(bare.engine.liveSegments.last.header.entryCount));
     });
   });
 }

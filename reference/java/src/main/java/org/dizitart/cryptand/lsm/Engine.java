@@ -46,7 +46,6 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -238,15 +237,8 @@ public final class Engine implements AutoCloseable {
     private Manifest manifest;
     private Vlog vlog;
 
-    private final ConcurrentSkipListMap<byte[], BtreePage.Leaf>[] shards;
-    /**
-     * Entries resident in each memtable shard, and their total.
-     *
-     * <p>{@code ConcurrentSkipListMap.size()} is documented O(n) — it walks the
-     * list — so neither {@link #applyBackpressure} nor {@link #flushShards} may
-     * ask a shard how big it is on the write path.
-     */
-    private final java.util.concurrent.atomic.AtomicInteger[] shardEntries;
+    private final Memtable[] shards;
+    /** Entries resident in the memtable. */
     private final java.util.concurrent.atomic.AtomicLong residentEntries =
             new java.util.concurrent.atomic.AtomicLong();
     private final CopyOnWriteArrayList<RangeDelete> pendingRangeDeletes = new CopyOnWriteArrayList<>();
@@ -351,11 +343,9 @@ public final class Engine implements AutoCloseable {
         // phone chose. Set before the first read, because an already-compressed
         // page is decompressed on the way out.
         pager.setPageCodec(sb.pageCodec);
-        this.shards = new ConcurrentSkipListMap[Math.max(1, sb.memtableShards)];
-        this.shardEntries = new java.util.concurrent.atomic.AtomicInteger[shards.length];
+        this.shards = new Memtable[Math.max(1, sb.memtableShards)];
         for (int i = 0; i < shards.length; i++) {
-            shards[i] = new ConcurrentSkipListMap<>(BtreePage::memcmp);
-            shardEntries[i] = new java.util.concurrent.atomic.AtomicInteger();
+            shards[i] = new Memtable();
         }
         this.nextSeq = new AtomicLong(sb.nextSeq);
         this.visibleSeq = sb.visibleSeq;
@@ -1086,12 +1076,15 @@ public final class Engine implements AutoCloseable {
     }
 
     /** Key-byte changes of writes still only in the memtable: {seq, delta}. */
-    private final List<long[]> keyDeltas = new ArrayList<>();
+    private final DeltaLog keyDeltas = new DeltaLog(2);
+    /** Their sum. */
+    private long unflushedKeyBytes;
 
     private void keyDelta(long seq, long d) {
         synchronized (keyDeltas) { // writers (single writer) and the committer (structure)
             if (seq > vlog.flushedSeq()) {
-                keyDeltas.add(new long[]{seq, d});
+                keyDeltas.add(seq, d);
+                unflushedKeyBytes += d;
             } else {
                 sb.liveKeyBytes += d;
             }
@@ -1102,13 +1095,10 @@ public final class Engine implements AutoCloseable {
     private void markFlushed(long through) {
         synchronized (keyDeltas) {
             vlog.markFlushed(through);
-            keyDeltas.removeIf(k -> {
-                if (k[0] > through) {
-                    return false;
-                }
+            keyDeltas.drain(through, k -> {
                 sb.liveKeyBytes += k[1];
-                return true;
-            });
+                unflushedKeyBytes -= k[1];
+            }, k -> { });
         }
     }
 
@@ -1131,11 +1121,7 @@ public final class Engine implements AutoCloseable {
     /** {@code live_key_bytes} with the memtable's changes. */
     public long liveKeyBytes() {
         synchronized (keyDeltas) {
-            long k = sb.liveKeyBytes;
-            for (long[] d : keyDeltas) {
-                k += d[1];
-            }
-            return k;
+            return sb.liveKeyBytes + unflushedKeyBytes;
         }
     }
 
@@ -1154,7 +1140,9 @@ public final class Engine implements AutoCloseable {
     public Iterable<BtreePage.Leaf> memtableEntries() {
         List<BtreePage.Leaf> out = new ArrayList<>();
         for (var shard : shards) {
-            out.addAll(shard.values());
+            for (Memtable.Cursor c = shard.from(null, Long.MAX_VALUE); c.isValid(); c.next()) {
+                out.add(c.entry());
+            }
         }
         return out;
     }
@@ -1278,14 +1266,13 @@ public final class Engine implements AutoCloseable {
                             e.expiryMs, e.hasExpiry, e.kind == BtreePage.Kind.VLOG ? e.placed.encode() : e.value, 0);
                 }
                 int sh = shardIndex(e.treeId, e.cke);
-                BtreePage.Leaf replaced = shards[sh].put(ik, cell);
+                BtreePage.Leaf replaced = shards[sh].put(cell);
                 Runnable mid = midPublishHook;
                 if (mid != null && seq == base) {
                     mid.run(); // tests: one entry of the batch is in the memtable
                 }
                 memtableBytes.addAndGet(recordBytes(cell) - (replaced == null ? 0 : recordBytes(replaced)));
                 if (replaced == null) {
-                    shardEntries[sh].incrementAndGet();
                     residentEntries.incrementAndGet();
                 }
                 seq++;
@@ -1428,7 +1415,7 @@ public final class Engine implements AutoCloseable {
         }
     }
 
-    private ConcurrentSkipListMap<byte[], BtreePage.Leaf> shardFor(int treeId, byte[] cke) {
+    private Memtable shardFor(int treeId, byte[] cke) {
         return shards[shardIndex(treeId, cke)];
     }
 
@@ -1640,7 +1627,7 @@ public final class Engine implements AutoCloseable {
             // D: flush memtable shards into L0 segments and edit the manifest.
             boolean flushed = flushShards(target, forceFlush);
             boolean empty = true;
-            for (ConcurrentSkipListMap<byte[], BtreePage.Leaf> sh : shards) {
+            for (Memtable sh : shards) {
                 empty &= sh.isEmpty();
             }
             if (empty) {
@@ -2224,13 +2211,22 @@ public final class Engine implements AutoCloseable {
     private boolean flushShards(long target, boolean force) {
         boolean r = flushShards0(target, force);
         boolean empty = true;
-        for (ConcurrentSkipListMap<byte[], BtreePage.Leaf> sh : shards) {
+        for (Memtable sh : shards) {
             empty &= sh.isEmpty();
         }
         if (empty) {
             diskVisible = Math.max(diskVisible, target); // 10 §1: every record <= target is in a root
         }
         return r;
+    }
+
+    /** Every memtable entry with {@code seq <= target}, in key order across the shards. */
+    private EntrySource.Merge memtableThrough(long target) {
+        List<EntrySource> sources = new ArrayList<>(shards.length);
+        for (Memtable shard : shards) {
+            sources.add(shard.from(null, target));
+        }
+        return new EntrySource.Merge(sources);
     }
 
     private boolean flushShards0(long target, boolean force) {
@@ -2246,53 +2242,41 @@ public final class Engine implements AutoCloseable {
         // compaction that the flush had just made necessary. The two profile
         // constants are not independent, and the one that has to give is this:
         // `l0_trigger` counts runs, and a flush produces one run.
-        List<EntrySource> sources = new ArrayList<>(shards.length);
-        List<int[]> taken = new ArrayList<>(shards.length);
-        List<List<byte[]>> keys = new ArrayList<>(shards.length);
-        for (int si = 0; si < shards.length; si++) {
-            ConcurrentSkipListMap<byte[], BtreePage.Leaf> shard = shards[si];
-            if (shard.isEmpty()) {
-                continue;
-            }
-            if (!force && !memtableOver()) {
-                continue; // 10 §2.1.1: step D only over the total budget, or forced
-            }
-            // Taken in the shard's own order, into a plain list. Copying them
-            // into a sorted map first re-sorted keys that a skip list already
-            // had in order — 20 000 comparator calls per flush to reproduce an
-            // ordering that was handed over for free.
-            List<byte[]> tookKeys = new ArrayList<>();
-            List<BtreePage.Leaf> tookCells = new ArrayList<>();
-            for (Map.Entry<byte[], BtreePage.Leaf> e : shard.entrySet()) {
-                if (Ikey.seqOf(e.getKey()) <= target) {
-                    tookKeys.add(e.getKey());
-                    tookCells.add(e.getValue());
-                }
-            }
-            if (tookKeys.isEmpty()) {
-                continue;
-            }
-            sources.add(new EntrySource.OfLists(tookKeys, tookCells));
-            taken.add(new int[]{si});
-            keys.add(tookKeys);
+        if (!force && !memtableOver()) {
+            return false; // 10 §2.1.1: step D only over the total budget, or forced
         }
-        if (sources.isEmpty()) {
+        // Two passes over the same entries (F-307): nothing at or below `target`
+        // is still being written, and only this method, under `structure`, drops any.
+        EntrySource.Merge measured = memtableThrough(target);
+        EntrySource.Merge merge = memtableThrough(target);
+        if (!merge.isValid()) {
             return false;
         }
-
-        SegmentBuilder b = new SegmentBuilder(pager, sb.nextSegmentId++, 0, 0, sb.filterBitsUpper);
-        EntrySource.Merge merge = new EntrySource.Merge(sources);
         List<SegmentMeta> built = new ArrayList<>();
+        long flushedEntries = 0;
+        long flushedBytes = 0;
         while (merge.isValid()) {
+            SegmentBuilder m = SegmentBuilder.measuring(pager, sb.filterBitsUpper);
             // F-207: more trees than one head page can list go to another segment.
-            if (b.treeSpanFull(merge.entry().key())) {
-                built.add(b.finish());
-                b = new SegmentBuilder(pager, sb.nextSegmentId++, 0, 0, sb.filterBitsUpper);
+            while (measured.isValid() && !m.treeSpanFull(measured.key())) {
+                m.add(measured.entry());
+                measured.next();
             }
-            b.add(merge.entry());
-            merge.next();
+            SegmentBuilder b = m.streaming(sb.nextSegmentId++);
+            try {
+                for (long n = m.entryCount(); n > 0; n--) {
+                    BtreePage.Leaf e = merge.entry();
+                    flushedEntries++;
+                    flushedBytes += recordBytes(e);
+                    b.add(e);
+                    merge.next();
+                }
+                built.add(b.finish());
+            } catch (RuntimeException x) {
+                b.abandon(); // ENOSPC (M2.3): owned by nothing, the extent would leak
+                throw x;
+            }
         }
-        built.add(b.finish());
         for (SegmentMeta m : built) {
             bytesFlush.addAndGet((long) m.pages * sb.pageSize());
             bytesKeyIndex.addAndGet((long) m.pages * sb.pageSize());
@@ -2305,34 +2289,11 @@ public final class Engine implements AutoCloseable {
         // key is invisible - a wrong answer, and one that only appears
         // under a durability mode that lets a reader run during the flush.
         republishLevels();
-        // ponytail: one skip-list `remove` per entry, which is O(n log n) for
-        // the whole drain. **Measured**: `ConcurrentSkipListMap.doRemove` is
-        // 10.6 % of the create profile (JFR, 20 000 documents, `desktop`), so
-        // the ceiling this comment named is now a number. Draining by swapping
-        // in a fresh shard would be O(1), and is still not done because a
-        // writer holds no lock on this path: an entry inserted between the swap
-        // and the re-insertion of the survivors would be lost. The fix is to
-        // give the memtable a version and have the single write site at
-        // `shards[sh].put` re-publish when it observes a swap -- not to remove
-        // faster. It is left undone deliberately: it is a change to the one
-        // path where a lost write is silent, and the tests here would pass
-        // either way.
-        //
-        // The counters are batched: 40 000 atomic read-modify-writes to record
-        // what two additions can.
-        for (int i = 0; i < keys.size(); i++) {
-            int si = taken.get(i)[0];
-            int removed = 0;
-            for (byte[] k : keys.get(i)) {
-                BtreePage.Leaf gone = shards[si].remove(k);
-                if (gone != null) {
-                    removed++;
-                    memtableBytes.addAndGet(-recordBytes(gone));
-                }
-            }
-            shardEntries[si].addAndGet(-removed);
-            residentEntries.addAndGet(-removed);
+        for (Memtable shard : shards) {
+            shard.dropThrough(target);
         }
+        memtableBytes.addAndGet(-flushedBytes);
+        residentEntries.addAndGet(-flushedEntries);
         pendingRangeDeletes.removeIf(rd -> rd.seq() <= target);
         flushes.incrementAndGet();
         markFlushed(target); // every entry at or below target is in this segment
@@ -2491,32 +2452,25 @@ public final class Engine implements AutoCloseable {
         // Newest first. Usually the first entry is the answer; the loop only
         // runs on when a version is still in flight, which is rare and
         // transient.
-        // `ceilingEntry` then `higherEntry`, not `tailMap(from, true).entrySet()`:
-        // the view, its entry set and its iterator are three allocations per
-        // point read, and the loop almost always stops on the first entry.
-        // `isEmpty` first. A `ConcurrentSkipListMap` still walks its index
-        // levels to answer `ceilingEntry` on an empty map, and after a flush
-        // every shard is empty until the next write: this was 8 % of the
-        // point-read profile, spent proving there was nothing there.
-        //
-        // `residentEntries` first, for the same reason and more so: choosing the
+        // `residentEntries` first: choosing the
         // shard hashes the key, 12 % of a point read once the segment side
         // became a hash probe. It counts an entry after the entry is in its
         // shard and before the batch is published, so zero proves there is no
         // published entry to find; an in-flight one may be missed, which only
         // a caller that does not require publication would notice.
-        ConcurrentSkipListMap<byte[], BtreePage.Leaf> shard = !withMemtable
+        Memtable shard = !withMemtable
                 || requirePublished && residentEntries.get() == 0 ? null : shardFor(treeId, cke);
-        for (Map.Entry<byte[], BtreePage.Leaf> m = shard == null || shard.isEmpty() ? null : shard.ceilingEntry(from = Ikey.seekAt(uk, snapshotSeq));
-                m != null; m = shard.higherEntry(m.getKey())) {
-            if (!Ikey.hasUserKey(m.getKey(), uk)) {
+        for (Memtable.Cursor m = shard == null || shard.isEmpty() ? null
+                : shard.from(from = Ikey.seekAt(uk, snapshotSeq), Long.MAX_VALUE);
+                m != null && m.isValid(); m.next()) {
+            if (!Ikey.hasUserKey(m.key(), uk)) {
                 break;
             }
-            long seq = Ikey.seqOf(m.getKey());
+            long seq = Ikey.seqOf(m.key());
             if (requirePublished && !isPublished(seq)) {
                 continue;
             }
-            best = m.getValue();
+            best = m.entry();
             bestSeq = seq;
             break;
         }
@@ -2795,11 +2749,10 @@ public final class Engine implements AutoCloseable {
             // segment list this cursor did not take and the shard it no longer
             // occupies.
             java.util.TreeMap<byte[], BtreePage.Leaf> resident = new java.util.TreeMap<>(BtreePage::memcmp);
-            for (ConcurrentSkipListMap<byte[], BtreePage.Leaf> shard : shards) {
-                for (Map.Entry<byte[], BtreePage.Leaf> e : shard.subMap(from, true, to, true).entrySet()) {
-                    if (Ikey.seqOf(e.getKey()) <= snapshotSeq) {
-                        resident.put(e.getKey(), e.getValue());
-                    }
+            for (Memtable shard : shards) {
+                for (Memtable.Cursor c = shard.from(from, snapshotSeq);
+                        c.isValid() && BtreePage.memcmp(c.key(), to) <= 0; c.next()) {
+                    resident.put(c.key(), c.entry());
                 }
             }
             LevelState state = levels;
@@ -3725,9 +3678,6 @@ public final class Engine implements AutoCloseable {
             for (var shard : shards) {
                 shard.clear();
             }
-            for (var counter : shardEntries) {
-                counter.set(0);
-            }
             residentEntries.set(0);
             memtableBytes.set(0);
             pendingRangeDeletes.clear();
@@ -3747,7 +3697,8 @@ public final class Engine implements AutoCloseable {
             vlog.inherit(abandoned, sb.commitId);
             completeAll(c.seq()); // the verify below compares counters only while no write runs
             synchronized (keyDeltas) {
-                keyDeltas.clear(); // of the abandoned memtable
+                keyDeltas.drain(Long.MAX_VALUE, k -> { }, k -> { }); // of the abandoned memtable
+                unflushedKeyBytes = 0;
             }
             rebuildFreeList(free, c.commitId());
             visibleSeq = c.seq();
@@ -6172,8 +6123,7 @@ public final class Engine implements AutoCloseable {
                 BtreePage.Leaf cell = new BtreePage.Leaf(ik, BtreePage.Kind.VLOG, cur.expiryMs(),
                         cur.hasExpiry(), np.encode(), 0);
                 int sh = shardIndex(e.treeId, e.cke);
-                if (shards[sh].put(ik, cell) == null) {
-                    shardEntries[sh].incrementAndGet();
+                if (shards[sh].put(cell) == null) {
                     residentEntries.incrementAndGet();
                     memtableBytes.addAndGet(recordBytes(cell));
                 }

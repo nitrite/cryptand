@@ -102,8 +102,7 @@ final class _CJob implements _Job {
   void _rotate() {
     final b = out;
     if (b == null || b.entryCount == 0) return;
-    outputs.add(e.place(Segment(b.build(), e.pageSize),
-        level: target, group: group, admit: false));
+    outputs.add(e.place(b.finish(), level: target, group: group));
     out = null;
   }
 
@@ -782,16 +781,40 @@ extension _Maintain on Engine {
   }
 
   void _flush2b() {
-    var b = _builder(level: 0);
-    for (final p in _memtable.values) {
-      if (b.treeSpanFull(p.internalKey)) {
-        _publish(b, level: 0, group: 0);
-        b = _builder(level: 0);
+    // Two passes over the same entries (F-307): see [SegmentBuilder.streamTo].
+    final measured = _memtable.entries().iterator;
+    final written = _memtable.entries().iterator;
+    SegEntry entry(MemEntry p) =>
+        SegEntry(p.internalKey, p.valueKind, p.value, expiryMs: p.expiryMs);
+    var more = measured.moveNext();
+    while (more) {
+      final m = _builderId(level: 0, group: 0, id: 0)..measuring();
+      do {
+        m.add(entry(measured.current));
+        more = measured.moveNext();
+      } while (more && !m.treeSpanFull(measured.current.internalKey));
+      final pages = m.measure();
+      final b = _builder(level: 0);
+      final start = store.allocExtent(pages);
+      b.streamTo(m, (i, page) {
+        if (i >= pages) {
+          throw StateError('a streamed segment outgrew its $pages pages');
+        }
+        store.writeInExtent(start + i, page);
+      });
+      for (var n = m.entryCount; n > 0; n--) {
+        written.moveNext();
+        b.add(entry(written.current));
       }
-      b.add(
-          SegEntry(p.internalKey, p.valueKind, p.value, expiryMs: p.expiryMs));
+      final head = b.finish().single;
+      if (PageHeader.read(head).extentPages != pages) {
+        throw StateError('a streamed segment is not its $pages pages');
+      }
+      store.writeInExtent(start, head);
+      manifest.add(_placed(head, start, pages, store.writtenNonce, 0, 0));
+      _levelCache.remove(0);
+      _invalidateCandidateOrder();
     }
-    _publish(b, level: 0, group: 0);
     _memtable.clear();
     settleCounts();
     _memtableRangeDeletes = 0;
@@ -800,7 +823,7 @@ extension _Maintain on Engine {
 
   /// Adds one memtable entry and its 10 §6.1 bytes.
   void _memPut(Uint8List ik, int kind, Uint8List value, int? expiryMs) {
-    _memtable[ik] = _Pending(ik, kind, value, expiryMs: expiryMs);
+    _memtable.put(MemEntry(ik, kind, value, expiryMs: expiryMs));
     _memBytes += _entryBytes(ik, kind, value.length, expiryMs);
   }
 

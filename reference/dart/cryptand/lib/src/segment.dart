@@ -390,7 +390,47 @@ final class SegmentBuilder {
   late final int _payloadSize;
 
   final List<Uint8List> _pages = []; // page 0 reserved for the header
-  static final Uint8List _released = Uint8List(0);
+  int _pagesOut = 0;
+
+  // F-307: a flush builds its segment twice. The first pass keeps no page and
+  // only counts them; the second hands each to [_sink] as it fills, for an
+  // extent of that size, so neither holds the segment.
+  bool _measuring = false;
+  void Function(int index, Uint8List page)? _sink;
+  BlockedBloom? _filter;
+
+  /// Before any [add]: keep no page, for [measure].
+  void measuring() => _measuring = true;
+
+  /// After every [add] to a [measuring] builder: the extent's pages.
+  int measure() {
+    _drain();
+    final filter = filterBitsPerKey <= 0 || _distinct == 0
+        ? 0
+        : 20 + blockCountFor(_distinct, filterBitsPerKey) * kBlockBytes;
+    return 1 + _pagesOut + (filter + _payloadSize - 1) ~/ _payloadSize;
+  }
+
+  /// Before any [add]: hand every page but the head to [sink] as it fills.
+  /// [measured] has seen the same entries.
+  void streamTo(
+      SegmentBuilder measured, void Function(int index, Uint8List page) sink) {
+    _sink = sink;
+    if (filterBitsPerKey > 0 && measured._distinct > 0) {
+      _filter = BlockedBloom.sized(
+          bitsPerKey: filterBitsPerKey, distinctKeys: measured._distinct);
+    }
+  }
+
+  void _out(Uint8List page) {
+    _pagesOut++;
+    if (_sink case final s?) {
+      s(_pagesOut, page);
+    } else {
+      _pages.add(page);
+    }
+  }
+
   _PendingPage? _leaf;
 
   /// Leaves are level 0; internal levels are 1 and above.
@@ -420,7 +460,10 @@ final class SegmentBuilder {
   /// Distinct **user** keys, `u32be(tree_id) || CKE(key)`, for the filter.
   /// §2.4: all versions of a key share one entry, so `entry_count` from the
   /// header — which counts versions — is the wrong number for `block_count`.
-  final List<Uint8List> _userKeys = [];
+  /// Their hashes, in blocks so that no growth copies them.
+  final List<Int64List> _hashes = [];
+  int _distinct = 0;
+  static const _hashBlock = 8192;
 
   int get entryCount => _entryCount;
 
@@ -428,7 +471,7 @@ final class SegmentBuilder {
   int get leavesEmitted => _emitted[0] ?? 0;
 
   /// Bytes of pages emitted so far, the head included: §3.1's cap.
-  int get bytes => _pages.length * pageSize;
+  int get bytes => _pagesOut * pageSize;
 
   /// Appends one entry. Keys MUST arrive strictly increasing.
   void add(SegEntry e) {
@@ -446,8 +489,15 @@ final class SegmentBuilder {
     }
     if (filterBitsPerKey > 0) {
       final u = Uint8List.sublistView(k, 0, k.length - 9);
-      if (_userKeys.isEmpty || compareKeys(_userKeys.last, u) != 0) {
-        _userKeys.add(Uint8List.fromList(u));
+      if (prev == null ||
+          compareKeys(Uint8List.sublistView(prev, 0, prev.length - 9), u) != 0) {
+        if (_filter case final f?) {
+          f.addHash(cfh64(u));
+        } else if (!_measuring) {
+          if (_distinct % _hashBlock == 0) _hashes.add(Int64List(_hashBlock));
+          _hashes.last[_distinct % _hashBlock] = cfh64(u);
+        }
+        _distinct++;
       }
     }
     _prevKey = k;
@@ -595,7 +645,8 @@ final class SegmentBuilder {
   int _emitPage(_PendingPage p) {
     assert(nodePageBytes(p.keys, p.payloads) - PageHeader.size ==
         p.sizeWith(-1, -1, p.prefixLen));
-    _pages.add(encodeNodePage(
+    if (_measuring) return ++_pagesOut;
+    _out(encodeNodePage(
       pageSize: pageSize,
       payloadSize: _payloadSize,
       isLeaf: p.isLeaf,
@@ -604,7 +655,7 @@ final class SegmentBuilder {
       subtreeEntries: p.subtreeEntries,
       commitId: commitId,
     ));
-    return _pages.length; // page 0 is the segment header
+    return _pagesOut; // page 0 is the segment header
   }
 
   /// Finishes the segment and returns the complete extent.
@@ -615,12 +666,30 @@ final class SegmentBuilder {
   /// a valid root, so it is dropped rather than written. Without that
   /// collapse a one-entry segment would carry a pointless internal page.
   Uint8List build() {
+    final pages = finish();
+    final out = Uint8List(pageSize * pages.length);
+    for (var i = 0; i < pages.length; i++) {
+      out.setRange(pageSize * i, pageSize * (i + 1), pages[i]);
+    }
+    return out;
+  }
+
+  /// [build] as the extent's pages, each held once; of a [streamTo] builder
+  /// the head alone, which the caller writes last.
+  List<Uint8List> finish() {
+    final (rootPage, rootEntries) = _drain();
+    final filterPage = _emitFilter();
+    return [_buildHeader(rootPage, rootEntries, filterPage), ..._pages];
+  }
+
+  /// Emits every page still open; the root's index and its entries.
+  (int, int) _drain() {
     _flushLeaf();
-    if (_pages.isEmpty) {
+    if (_pagesOut == 0) {
       throw const InvalidArgumentException('an empty segment has no root');
     }
 
-    var rootPage = _pages.length;
+    var rootPage = _pagesOut;
     var rootEntries = _entryCount;
 
     var level = 1;
@@ -645,32 +714,28 @@ final class SegmentBuilder {
         break;
       }
       _emitAndRoute(level, p);
-      rootPage = _pages.length;
+      rootPage = _pagesOut;
       rootEntries = p.subtreeEntries;
       level++;
     }
 
-    final filterPage = _emitFilter();
-    final header = _buildHeader(rootPage, rootEntries, filterPage);
-    final out = Uint8List(pageSize * (_pages.length + 1))
-      ..setRange(0, pageSize, header);
-    // F-158: each page is released once copied, so the output is held once,
-    // not twice, at its peak.
-    for (var i = 0; i < _pages.length; i++) {
-      out.setRange(pageSize * (i + 1), pageSize * (i + 2), _pages[i]);
-      _pages[i] = _released;
-    }
-    return out;
+    return (rootPage, rootEntries);
   }
 
   /// Appends the filter's pages to the extent and returns the index of the
   /// first, or 0 when there is no filter.
   int _emitFilter() {
-    if (filterBitsPerKey <= 0 || _userKeys.isEmpty) return 0;
-    final payload = BlockedBloom.build(_userKeys,
-            bitsPerKey: filterBitsPerKey, distinctKeys: _userKeys.length)
-        .encodePayload();
-    final first = _pages.length + 1;
+    if (filterBitsPerKey <= 0 || _distinct == 0) return 0;
+    var f = _filter;
+    if (f == null) {
+      f = BlockedBloom.sized(
+          bitsPerKey: filterBitsPerKey, distinctKeys: _distinct);
+      for (var i = 0; i < _distinct; i++) {
+        f.addHash(_hashes[i ~/ _hashBlock][i % _hashBlock]);
+      }
+    }
+    final payload = f.encodePayload();
+    final first = _pagesOut + 1;
     final capacity = _payloadSize;
     for (var off = 0; off < payload.length; off += capacity) {
       final n = (payload.length - off).clamp(0, capacity);
@@ -682,7 +747,7 @@ final class SegmentBuilder {
         commitId: commitId,
         payloadLen: n,
       ).writeInto(page);
-      _pages.add(page);
+      _out(page);
     }
     return first;
   }
@@ -753,7 +818,7 @@ final class SegmentBuilder {
       pageType: PageType.segmentHeader,
       flags: PageFlags.extentHead,
       treeId: TreeId.noTree,
-      extentPages: _pages.length + 1,
+      extentPages: _pagesOut + 1,
       commitId: commitId,
       payloadLen: w.length,
     ).writeInto(page);

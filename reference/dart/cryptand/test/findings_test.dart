@@ -21,7 +21,7 @@ void main() {
       await e.put(t, CNitriteId(i), b([1]));
     }
     await e.flush();
-    final s = e.extents.values.single;
+    final s = e.liveSegments.single..extent; // every page loaded: only the index can grow it
     final before = s.residentBytes;
     for (var pass = 0; pass < 2; pass++) {
       for (var i = 0; i < 1000; i++) {

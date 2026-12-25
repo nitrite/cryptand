@@ -116,21 +116,16 @@ public final class BlockedBloom {
      * of an array, so the prefix can be hashed where it already is and only the
      * {@code long} kept.
      *
-     * @param hashes {@code Cfh64.hash} of each distinct user key
-     * @param count  how many of {@code hashes} are populated
+     * @param count how many distinct user keys the caller will {@link #addHash}
      */
-    public static BlockedBloom buildFromHashes(long[] hashes, int count, int bitsPerKey) {
+    static BlockedBloom sized(long count, int bitsPerKey) {
         int blockCount = blockCountFor(count, bitsPerKey);
-        int probes = probesFor(bitsPerKey);
-        BlockedBloom f = new BlockedBloom(blockCount, bitsPerKey, probes, count,
+        return new BlockedBloom(blockCount, bitsPerKey, probesFor(bitsPerKey), count,
                 new byte[blockCount * BLOCK_BYTES]);
-        for (int i = 0; i < count; i++) {
-            f.addHash(hashes[i]);
-        }
-        return f;
     }
 
-    private void addHash(long hash) {
+    /** {@code Cfh64.hash} of one user key. */
+    void addHash(long hash) {
         int base = blockOf(hash, blockCount) * BLOCK_BYTES;
         int h1 = (int) hash;
         int h2 = (int) (hash >>> 32) | 1;

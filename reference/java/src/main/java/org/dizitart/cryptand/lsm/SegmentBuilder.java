@@ -38,6 +38,7 @@ public final class SegmentBuilder {
     private final int payloadSize;
 
     private final List<byte[]> treePages = new ArrayList<>();
+    private int treePageCount;
     private final List<BtreePage.Leaf> batch = new ArrayList<>();
     private final List<BtreePage.Internal> leafSeparators = new ArrayList<>();
     /** The real least / greatest internal key under each entry of {@link #leafSeparators}. */
@@ -63,10 +64,11 @@ public final class SegmentBuilder {
     }
     /**
      * {@code Cfh64} of each distinct user key, for the filter — not the keys
-     * themselves. See {@link BlockedBloom#buildFromHashes}.
+     * themselves. See {@link BlockedBloom#sized}. In blocks, so no growth copies them.
      */
-    private long[] distinctHashes = new long[1024];
+    private final List<long[]> distinctHashes = new ArrayList<>();
     private int distinctCount;
+    private static final int HASHES = 8192;
     private int lastTreeId = -1;
     private long lastTreeCount;
     private final Map<Integer, Long> treeSpan = new TreeMap<>();
@@ -96,13 +98,101 @@ public final class SegmentBuilder {
         meta.filterBitsPerKey = filterBitsPerKey;
     }
 
+    // F-307: a flush builds its segment twice. The first pass keeps no page and
+    // only counts them; the second writes each into an extent of that size as
+    // it fills, so neither holds the segment.
+    private boolean measuring;
+    private int measuredPages;
+    private Stream streamed;
+    private BlockedBloom filter;
+
+    /** A pass over the entries that only counts pages: {@link #streaming} then builds the segment. */
+    static SegmentBuilder measuring(Pager pager, int filterBitsPerKey) {
+        SegmentBuilder b = new SegmentBuilder(pager, 0, 0, 0, filterBitsPerKey);
+        b.measuring = true;
+        return b;
+    }
+
+    /** After every {@link #add} to a measuring builder: the builder that writes the same entries to L0. */
+    SegmentBuilder streaming(long segmentId) {
+        finish();
+        SegmentBuilder b = new SegmentBuilder(pager, segmentId, 0, 0, meta.filterBitsPerKey);
+        if (meta.filterBitsPerKey > 0) {
+            b.filter = BlockedBloom.sized(distinctCount, meta.filterBitsPerKey);
+        }
+        b.streamed = new Stream(measuredPages);
+        return b;
+    }
+
+    /** Gives a streaming builder's extent back when its segment will not be finished (M2.3). */
+    void abandon() {
+        pager.abandonExtent(streamed.start, streamed.pages);
+    }
+
+    /** An extent written front to back in chunks, page 0 last. */
+    private final class Stream {
+        final int pages;
+        final long start;
+        final long commit = pager.writeCommitId(); // one for the whole extent (F-128)
+        private final byte[] chunk;
+        private final List<byte[]> held = new ArrayList<>(); // the chunk's tree pages, for the cache
+        private int chunkStart = 1;
+        private int next = 1;
+
+        Stream(int pages) {
+            this.pages = pages;
+            this.start = pager.allocate(pages);
+            this.chunk = new byte[Math.min(pages, CHUNK_PAGES) * pager.pageSize()];
+        }
+
+        void page(int type, byte[] payload) {
+            if (next == pages) {
+                throw new IllegalStateException("a streamed segment outgrew its " + pages + " measured pages");
+            }
+            if (next - chunkStart == CHUNK_PAGES) {
+                flush();
+            }
+            PageHeader h = new PageHeader();
+            h.pageType = type;
+            pager.buildExtentPageInto(start + next, h, payload, chunk, (next - chunkStart) * pager.pageSize(), commit);
+            if (type != PageHeader.Type.SEGMENT_FILTER) {
+                held.add(payload);
+            }
+            next++;
+        }
+
+        void flush() {
+            int n = (next - chunkStart) * pager.pageSize();
+            pager.writeAt(pager.offsetOf(start + chunkStart), n == chunk.length ? chunk : Arrays.copyOf(chunk, n));
+            for (int i = 0; i < held.size(); i++) {
+                pager.admitTreePage(start + chunkStart + i, held.get(i)); // tree pages precede the filter's
+            }
+            held.clear();
+            chunkStart = next;
+        }
+    }
+
+    /** One finished tree page; returns its index in the extent. */
+    private long emit(byte[] payload) {
+        if (streamed != null) {
+            streamed.page(typeOf(payload), payload);
+        } else if (!measuring) {
+            treePages.add(payload);
+        }
+        return ++treePageCount;
+    }
+
+    private static int typeOf(byte[] payload) {
+        return BtreePage.isLeafPayload(payload) ? PageHeader.Type.BTREE_LEAF : PageHeader.Type.BTREE_INTERNAL;
+    }
+
     public long entryCount() {
         return entryCount;
     }
 
     /** Bytes of tree pages emitted so far — what a caller sizes an output segment by. */
     public long emittedBytes() {
-        return (long) treePages.size() * pager.pageSize();
+        return (long) treePageCount * pager.pageSize();
     }
 
     /**
@@ -159,11 +249,20 @@ public final class SegmentBuilder {
         }
 
         if (lastUserKey == null || !Ikey.sameUserKey(lastUserKey, ik)) {
-            if (distinctCount == distinctHashes.length) {
-                distinctHashes = Arrays.copyOf(distinctHashes, distinctCount * 2);
+            if (!measuring) {
+                long hash = org.dizitart.cryptand.util.Cfh64.hash(ik, 0, ik.length - 9);
+                if (streamed != null) {
+                    if (filter != null) {
+                        filter.addHash(hash);
+                    }
+                } else {
+                    if (distinctCount % HASHES == 0) {
+                        distinctHashes.add(new long[HASHES]);
+                    }
+                    distinctHashes.get(distinctCount / HASHES)[distinctCount % HASHES] = hash;
+                }
             }
-            distinctHashes[distinctCount++] =
-                    org.dizitart.cryptand.util.Cfh64.hash(ik, 0, ik.length - 9);
+            distinctCount++;
             lastUserKey = ik;
         }
 
@@ -230,16 +329,15 @@ public final class SegmentBuilder {
     }
 
     private void emitLeaf() {
-        byte[] payload = BtreePage.encodeLeaves(batch, payloadSize, batch.size());
-        if (payload == null) {
+        byte[] payload = measuring ? null : BtreePage.encodeLeaves(batch, payloadSize, batch.size());
+        if (payload == null && !measuring) {
             // The arithmetic above and `pack` disagreed, which they must not.
             // Failing loudly here beats writing a short page: a segment whose
             // last cell silently vanished passes every checksum.
             throw new IllegalStateException("leaf page overflowed after the fit test said it would not: "
                     + batch.size() + " cells, prefix " + batchPrefix + ", " + batchBytes + " body bytes");
         }
-        long index = 1 + treePages.size();
-        treePages.add(payload);
+        long index = emit(payload);
         byte[] min = batch.get(0).key();
         byte[] max = batch.get(batch.size() - 1).key();
         // 04 §2.3 (CFF 2.0): the shortest separator against the previous
@@ -344,12 +442,23 @@ public final class SegmentBuilder {
 
         // The filter, over distinct user keys only, so all versions of a key
         // share one entry.
+        if (measuring) {
+            int filterBytes = meta.filterBitsPerKey == 0 ? 0 : BlockedBloom.HEADER_BYTES
+                    + BlockedBloom.blockCountFor(distinctCount, meta.filterBitsPerKey) * BlockedBloom.BLOCK_BYTES;
+            measuredPages = 1 + treePageCount + (filterBytes + payloadSize - 1) / payloadSize;
+            return meta;
+        }
         List<byte[]> filterPages = new ArrayList<>();
         if (meta.filterBitsPerKey > 0) {
-            BlockedBloom f = BlockedBloom.buildFromHashes(distinctHashes, distinctCount,
-                    meta.filterBitsPerKey);
+            BlockedBloom f = filter;
+            if (f == null) {
+                f = BlockedBloom.sized(distinctCount, meta.filterBitsPerKey);
+                for (int i = 0; i < distinctCount; i++) {
+                    f.addHash(distinctHashes.get(i / HASHES)[i % HASHES]);
+                }
+            }
             byte[] encoded = f.encode();
-            meta.filterPage = 1 + treePages.size();
+            meta.filterPage = 1 + treePageCount;
             for (int off = 0; off < encoded.length; off += payloadSize) {
                 filterPages.add(Arrays.copyOfRange(encoded, off, Math.min(encoded.length, off + payloadSize)));
             }
@@ -357,7 +466,10 @@ public final class SegmentBuilder {
 
         shortenBoundsToFit();
 
-        int pages = 1 + treePages.size() + filterPages.size();
+        int pages = 1 + treePageCount + filterPages.size();
+        if (streamed != null) {
+            return finishStream(pages, filterPages);
+        }
         long start = pager.allocate(pages);
         meta.startPage = start;
         meta.pages = pages;
@@ -388,8 +500,7 @@ public final class SegmentBuilder {
                 byte[] payload;
                 if (i < treePages.size()) {
                     payload = treePages.get(i);
-                    h.pageType = BtreePage.isLeafPayload(payload)
-                            ? PageHeader.Type.BTREE_LEAF : PageHeader.Type.BTREE_INTERNAL;
+                    h.pageType = typeOf(payload);
                 } else {
                     payload = filterPages.get(i - treePages.size());
                     h.pageType = PageHeader.Type.SEGMENT_FILTER;
@@ -409,6 +520,27 @@ public final class SegmentBuilder {
         for (int i = 0; i < treePages.size(); i++) {
             pager.admitTreePage(start + 1 + i, treePages.get(i));
         }
+        return meta;
+    }
+
+    private SegmentMeta finishStream(int pages, List<byte[]> filterPages) {
+        Stream s = streamed;
+        if (pages != s.pages) {
+            throw new IllegalStateException("a streamed segment has " + pages + " pages, " + s.pages + " measured");
+        }
+        for (byte[] p : filterPages) {
+            s.page(PageHeader.Type.SEGMENT_FILTER, p);
+        }
+        s.flush();
+        meta.startPage = s.start;
+        meta.pages = pages;
+        PageHeader head = new PageHeader();
+        head.pageType = PageHeader.Type.SEGMENT_HEADER;
+        head.flags = PageHeader.Flags.EXTENT_HEAD;
+        head.extentPages = pages;
+        byte[] page = pager.buildExtentPage(s.start, head, meta.encodeHeadPayload(), s.commit);
+        meta.nonce = head.nonce; // F-128: what the manifest entry records
+        pager.writeAt(pager.offsetOf(s.start), page);
         return meta;
     }
 
@@ -459,14 +591,13 @@ public final class SegmentBuilder {
     }
 
     private BtreePage.Internal emitInternal(List<BtreePage.Internal> cells) {
-        byte[] payload = BtreePage.encodeInternals(cells, payloadSize);
-        if (payload == null) {
+        byte[] payload = measuring ? null : BtreePage.encodeInternals(cells, payloadSize);
+        if (payload == null && !measuring) {
             // As in `emitLeaf`: the arithmetic and `pack` must not disagree.
             throw new IllegalStateException("internal page overflowed after the fit test said it "
                     + "would not: " + cells.size() + " cells");
         }
-        long index = 1 + treePages.size();
-        treePages.add(payload);
+        long index = emit(payload);
         long entries = 0;
         for (BtreePage.Internal c : cells) {
             entries += c.childSubtreeEntries();

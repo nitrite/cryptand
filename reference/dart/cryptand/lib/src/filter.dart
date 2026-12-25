@@ -55,14 +55,22 @@ final class BlockedBloom {
     required int distinctKeys,
     Hash64 hash = cfh64,
   }) {
-    final blockCount = blockCountFor(distinctKeys, bitsPerKey);
-    final probes = probesFor(bitsPerKey);
-    final f = BlockedBloom._(Uint8List(blockCount * kBlockBytes), blockCount,
-        bitsPerKey, probes, distinctKeys, hash);
+    final f = BlockedBloom.sized(
+        bitsPerKey: bitsPerKey, distinctKeys: distinctKeys, hash: hash);
     for (final k in userKeys) {
-      f._add(k);
+      f.addHash(hash(k));
     }
     return f;
+  }
+
+  /// An empty filter for [distinctKeys] keys the caller will [addHash].
+  factory BlockedBloom.sized(
+      {required int bitsPerKey,
+      required int distinctKeys,
+      Hash64 hash = cfh64}) {
+    final blockCount = blockCountFor(distinctKeys, bitsPerKey);
+    return BlockedBloom._(Uint8List(blockCount * kBlockBytes), blockCount,
+        bitsPerKey, probesFor(bitsPerKey), distinctKeys, hash);
   }
 
   final Uint8List blocks;
@@ -75,8 +83,7 @@ final class BlockedBloom {
   /// `block = (h1 * block_count) >> 32`, a u64 multiply keeping the high half.
   int _blockOf(int h1) => (h1 * blockCount) >> 32;
 
-  void _add(List<int> key) {
-    final h = _hash(key);
+  void addHash(int h) {
     final h1 = h & 0xFFFFFFFF;
     final h2 = ((h >>> 32) | 1) & 0xFFFFFFFF; // forced ODD
     final base = _blockOf(h1) * kBlockBytes;

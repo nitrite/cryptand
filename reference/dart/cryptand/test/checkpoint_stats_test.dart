@@ -65,7 +65,7 @@ void main() {
       }
       await e.flush();
       final seqAfter = e.visibleSeq;
-      final nextSegBefore = e.extents.length;
+      final nextSegBefore = e.liveSegments.length;
       expect(e.get(tree, const CNitriteId(150)), isNotNull);
       expect(seqAfter, greaterThan(seqAtCheckpoint));
 
@@ -83,7 +83,7 @@ void main() {
       expect(e.visibleSeq, greaterThan(seqAfter),
           reason: 'next_seq survived the restore, as ids that are never '
               'reused must');
-      expect(e.extents.length, greaterThanOrEqualTo(1));
+      expect(e.liveSegments.length, greaterThanOrEqualTo(1));
       expect(nextSegBefore, greaterThan(0));
     });
 

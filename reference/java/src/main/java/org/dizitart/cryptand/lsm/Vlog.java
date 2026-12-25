@@ -984,7 +984,7 @@ public final class Vlog {
     /** 04 §6.7: {bytes, raw, records} superseded since the last publish, per segment. */
     private final Map<Long, long[]> pendingDead = new HashMap<>();
     /** Counts whose write is still only in the memtable: {seq, segment, bytes, raw, records} to subtract. */
-    private final List<long[]> unflushed = new ArrayList<>();
+    private final DeltaLog unflushed = new DeltaLog(5);
     /** {@link #unflushed} summed per segment: {bytes, raw, records}. */
     private final Map<Long, long[]> unflushedSum = new HashMap<>();
     private long flushedSeq;
@@ -999,20 +999,13 @@ public final class Vlog {
             return;
         }
         flushedSeq = through;
-        unflushed.removeIf(u -> {
-            if (u[0] > through) {
-                return false;
-            }
+        unflushedSum.clear();
+        unflushed.drain(through, u -> {
             long[] d = pendingDead.computeIfAbsent(u[1], k -> new long[3]);
             d[0] += u[2];
             d[1] += u[3];
             d[2] += u[4];
-            return true;
-        });
-        unflushedSum.clear();
-        for (long[] u : unflushed) {
-            addUnflushed(u);
-        }
+        }, this::addUnflushed);
     }
 
     private void addUnflushed(long[] u) {

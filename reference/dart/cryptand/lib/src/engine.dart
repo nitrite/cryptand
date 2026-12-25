@@ -26,6 +26,7 @@ import 'cve.dart';
 import 'errors.dart';
 import 'filter.dart' show cfh64;
 import 'manifest.dart';
+import 'memtable.dart';
 import 'multiproc.dart';
 import 'profile.dart';
 import 'security.dart';
@@ -81,17 +82,6 @@ final class RunCursor {
     }
     return [for (final run in runs) RunCursor(e, run)];
   }
-}
-
-/// One buffered write, before it reaches a segment.
-final class _Pending {
-  _Pending(this.internalKey, this.valueKind, this.value, {this.expiryMs});
-  final Uint8List internalKey;
-  final int valueKind;
-  final Uint8List value;
-
-  /// `spec/04-segments.md` §9 — Unix milliseconds, UTC.
-  final int? expiryMs;
 }
 
 /// How aggressively the engine keeps values near their keys.
@@ -636,17 +626,28 @@ final class Engine {
     }
   }
 
-  /// Writes [seg]'s extent into the store and returns its placed entry.
-  /// F-158: a compaction output is not admitted ([admit] false), as Rust
-  /// `rotate_output`: a whole output extent evicted the cache and stayed.
-  SegmentRef place(Segment seg,
-      {required int level, required int group, bool admit = true}) {
-    final start = store.allocExtent(seg.pageCount);
-    store.writeExtent(start, seg.extent);
-    if (admit) _admit(seg);
-    return SegmentRef.of(seg, level: level, group: group)
-        .placedAt(start, store.writtenNonce);
+  /// Writes a segment's [pages] into the store and returns its placed entry.
+  /// F-158: not admitted to the cache, as Rust `rotate_output`: a whole output
+  /// extent evicted the cache and stayed.
+  SegmentRef place(List<Uint8List> pages,
+      {required int level, required int group}) {
+    final start = store.allocExtent(pages.length);
+    var nonce = 0;
+    for (var i = 0; i < pages.length; i++) {
+      store.writeInExtent(start + i, pages[i]);
+      if (i == 0) nonce = store.writtenNonce; // F-128: the head's
+    }
+    return _placed(pages.first, start, pages.length, nonce, level, group);
   }
+
+  SegmentRef _placed(Uint8List head, int start, int pages, int nonce, int level,
+          int group) =>
+      SegmentRef.of(
+              Segment.lazy(head, (i) => store.read(start + i), pages, pageSize,
+                  retain: false),
+              level: level,
+              group: group)
+          .placedAt(start, nonce);
 
   /// Segments a checksum failure has taken out of service, and the key range
   /// each one covered — `spec/13-operations.md` §4.
@@ -707,20 +708,6 @@ final class Engine {
     return bad;
   }
 
-  /// The memtable, ordered by internal key.
-  ///
-  /// This was a `Map<Uint8List, _Pending>`, and a plain `Map` keyed by
-  /// `Uint8List` cannot be looked up at all: Dart gives `Uint8List` identity
-  /// equality, so a key rebuilt from the same bytes is a *different* key. Every
-  /// point read therefore walked the whole memtable comparing prefixes by hand
-  /// — O(pending writes) per `get`, against `memtableEntries` of 4096 — and the
-  /// scan path sorted a filtered copy of the keys on every call.
-  ///
-  /// The Rust implementation range-seeks an ordered map and breaks when the
-  /// prefix stops matching; Java uses a `ConcurrentSkipListMap`. An ordered map
-  /// here makes the lookup O(log n), makes `_memtable[k]` work by content, and
-  /// makes the two sorts below redundant, because `keys` is already in
-  /// `compareKeys` order.
   /// Range deletes resident in [_memtable].
   ///
   /// `_rangeDeleteSeq` runs on **every point read**, and its memtable half was
@@ -738,14 +725,14 @@ final class Engine {
 
   /// For `verify`: the value-log pointers of unflushed entries, by internal key.
   List<(Uint8List, VlogPointer)> get memtablePointers => [
-        for (final e in _memtable.entries)
-          if (e.value.valueKind == ValueKind.vlog)
-            (e.key, VlogPointer.decode(e.value.value))
+        for (final e in _memtable.entries())
+          if (e.valueKind == ValueKind.vlog)
+            (e.internalKey, VlogPointer.decode(e.value))
       ];
 
   /// For `verify`: every memtable entry as (internal key, value kind, value).
   Iterable<(Uint8List, int, Uint8List)> get memtableEntriesNow =>
-      _memtable.values.map((p) => (p.internalKey, p.valueKind, p.value));
+      _memtable.entries().map((p) => (p.internalKey, p.valueKind, p.value));
 
   /// A restore put older roots back: the next `verify` sets [liveKeyBytes].
   bool recountKeyBytes = false;
@@ -753,8 +740,7 @@ final class Engine {
   /// For `verify`: the seq of [user]'s current entry, expired or not.
   int? currentSeq(Uint8List user) => _winnerAt(user, null, expiry: false)?.seq;
 
-  final SplayTreeMap<Uint8List, _Pending> _memtable =
-      SplayTreeMap<Uint8List, _Pending>(compareKeys);
+  final Memtable _memtable = Memtable();
 
   int _nextSeq = 1;
   int _nextSegmentId = 1;
@@ -1398,7 +1384,7 @@ final class Engine {
     final w = ByteWriter(endCke.length + 4)
       ..uvar(endCke.length)
       ..bytes(endCke);
-    if (_memtable[ik] == null) _memtableRangeDeletes++;
+    if (!_memtable.contains(ik)) _memtableRangeDeletes++;
     _memPut(ik, ValueKind.inline, w.takeBytes(), null);
     _batchLogical += startCke.length + endCke.length; // 10 §6.1
     if (_liveTransactions > 0) {
@@ -1828,14 +1814,6 @@ final class Engine {
             !filters ? 0 : (level == lastLevel ? filterBitsLast : filterBitsUpper),
       );
 
-  Segment _publish(SegmentBuilder b, {required int level, required int group}) {
-    final seg = Segment(b.build(), pageSize);
-    manifest.add(place(seg, level: level, group: group));
-    _levelCache.remove(level);
-    _invalidateCandidateOrder();
-    return seg;
-  }
-
   void _retire(SegmentRef ref) {
     manifest.remove(ref);
     extents.remove(ref.segmentId);
@@ -2219,11 +2197,11 @@ final class Engine {
       }
     }
     if (_memtableRangeDeletes > 0) {
-      for (final e in _memtable.entries) {
-        final k = e.key;
+      for (final e in _memtable.entries()) {
+        final k = e.internalKey;
         if (k[k.length - 1] != Op.rangeDelete) continue;
         final p = parseInternalKey(k);
-        final r = ByteReader(e.value.value);
+        final r = ByteReader(e.value);
         final end = r.bytesCopy(r.uvar());
         final rd = RangeDelete(
           treeId: p.treeId,
@@ -2287,12 +2265,12 @@ final class Engine {
       }
     }
     if (_memtableRangeDeletes > 0) {
-      for (final e in _memtable.entries) {
-        final k = e.key;
+      for (final e in _memtable.entries()) {
+        final k = e.internalKey;
         if (k[k.length - 1] != Op.rangeDelete) continue;
         final p = parseInternalKey(k);
         if (p.treeId != treeId) continue;
-        final r = ByteReader(e.value.value);
+        final r = ByteReader(e.value);
         final end = r.bytesCopy(r.uvar());
         out.add(RangeDelete(
           treeId: p.treeId,
@@ -2452,8 +2430,9 @@ final class Engine {
     if (_memtable.isEmpty) return null;
     final lo = Uint8List(prefix.length + 9)..setRange(0, prefix.length, prefix);
     SegRecord? best;
-    Uint8List? k = _memtable.containsKey(lo) ? lo : _memtable.firstKeyAfter(lo);
-    while (k != null && k.length == prefix.length + 9) {
+    for (final p in _memtable.entries(lo)) {
+      final k = p.internalKey;
+      if (k.length != prefix.length + 9) break;
       var match = true;
       for (var i = 0; i < prefix.length; i++) {
         if (k[i] != prefix[i]) {
@@ -2463,11 +2442,9 @@ final class Engine {
       }
       if (!match) break;
       if (ceiling == null || parseInternalKey(k).seq <= ceiling) {
-        final p = _memtable[k]!;
         final rec = SegRecord(k, p.valueKind, p.value, p.expiryMs);
         if (best == null || rec.seq > best.seq) best = rec;
       }
-      k = _memtable.firstKeyAfter(k);
     }
     return best;
   }
@@ -2570,12 +2547,10 @@ final class Engine {
     // F-192: seek to `lower` and stop at the first key out of range (the merge
     // below stops there too). Filtering every memtable key made each bounded
     // scan O(memtable): 0.5 ms per full-text write lookup, 24x Java's build.
-    final pending = <Uint8List>[];
-    for (var k = _memtable.containsKey(lower) ? lower : _memtable.firstKeyAfter(lower);
-        k != null && _inRange(k, treeId, lower, upper);
-        k = _memtable.firstKeyAfter(k)) {
-      pending.add(k);
-    }
+    final pending = _memtable
+        .entries(lower)
+        .takeWhile((e) => _inRange(e.internalKey, treeId, lower, upper))
+        .toList();
     var pi = 0;
 
     // **Sourced from the manifest, not from the extent map.** The manifest is
@@ -2622,7 +2597,7 @@ final class Engine {
       SegmentCursor? pick;
       var fromMem = false;
       if (pi < pending.length) {
-        bestKey = pending[pi];
+        bestKey = pending[pi].internalKey;
         fromMem = true;
       }
       for (final c in sources) {
@@ -2642,7 +2617,7 @@ final class Engine {
       final Uint8List value;
       final int? expiry;
       if (fromMem) {
-        final p = _memtable[bestKey]!;
+        final p = pending[pi];
         op = bestKey[bestKey.length - 1];
         valueKind = p.valueKind;
         value = p.value;
