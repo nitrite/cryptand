@@ -68,7 +68,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    then stop it, build that commit in `~/n6` and run `~/n6j.sh run`.
    Still to run on the new J and D code: 3000 fault seeds and 1000 kills. The full gate last ran on 3986054.
    When the rows end: the 11 §6 aged scan (Java has no p8), RESULTS.md against G1-G4 with a finding per miss, full gate.
-2. N7 right after N6 is verified, without asking again (human 12-24): read rungs at 10^8, patho 10^6, soak 24 h per language.
+2. N7 as soon as N6's D and J rows and the crash tests on the new code are clean (human 12-25). On the remote: clone the commit to
+   `~/n7`, `bash ~/n7.sh build`, then `rungs` (patho 10^6; build, settle, read at 10^8; J at `-Xmx192m`, patho 512m), then `soaks`
+   (24 h each). Logs `~/n7-logs`. Smoke-tested at 10^5 in all three. `examples/rss_scale.rs` was deleted by b05c0a5; restored for this.
 
 Carried to later milestones:
 - N6: `design/` and `adoption/rollout.md` still describe 1.x promotion and `locality_debt`; rewrite them with N6's numbers.
