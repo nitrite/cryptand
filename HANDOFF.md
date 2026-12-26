@@ -69,7 +69,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 2. N7's rungs are done 12-26, all exit 0 and sound: RESULTS.md §11, with the regressions past 1.0 and their reasons (scan, get p99 and
    load are not profiled). The 24 h soaks were stopped 12-26 09:10 for F-310 and restarted from zero on its first fix, R, J, D in turn (about
    3 days; `~/n7-logs/STATUS`, `<lang>-soak.log` must end `exit 0`). Then add them to RESULTS.md against §8.
-   They run f57c575, without F-310's second part, so their `verify` keeps slowing. The first Rust soak's
+   They run f57c575, without F-310's second part, so their `verify` has slow periods (up to 1,356 s by cycle 18; RESULTS §11). The first Rust soak's
    3 cycles on d24eba6 are kept in `~/n7-logs/soak-rust-d24eba6`. Crash tests for F-309 and F-310 follow the soaks by themselves:
    `~/f309-crash.sh`, result `~/n7-logs/crash-f309/run.log`. If the chain dies: `~/n7-soaks.log`.
    Remote cleaned 12-26: old `~/bisect` checkouts and build output removed, their edits saved in `~/cryptand-patches/12-26`; logs kept.
@@ -81,6 +81,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-26: F-310 timed fairly, old and new in turn: R's slow periods gone, J a little faster, D a little slower in good periods (gap now 16 KB).
 - 12-26: F-310's value reads (R, J, D), F-311 (R, J) and F-312 (R) fixed; every quick-gate stage green. F-313 (Dart scans read values one
   at a time) and F-314 (Dart `verify` never compared keys) found and fixed.
 - 12-26: N6 aged scan run beside the soaks; Java bench `P8AgedScan` added; F-311 and F-312 found.

@@ -129,8 +129,9 @@ final class _FileOrder {
 
   static const _most = 1 << 18;
 
-  /// Reading through a gap this small beats a second read.
-  static const _gap = 128 << 10;
+  /// Reading through a gap this small beats a second read. Rust and Java use
+  /// 128 KB; here the copying costs more than the reads it saves (RESULTS §11).
+  static const _gap = 16 << 10;
 
   /// The most read at once (one record may be longer).
   static const _chunk = 1 << 20;

@@ -405,7 +405,18 @@ Regressions past 1.0, and why:
   F-310 (12-26, after this run; the table is not rerun) replaced the lookups with one merge. On a 32.2 GB file aged by three soak cycles:
   Rust 4,450 to 117 s, Java 371 s (old code unfinished at 32 min), Dart 269 s (old code not measured).
   It still grew with age, now in random value reads: 90 to 780 s over the first nine cycles of that code's Rust soak. Reading them in file
-  order takes 125 s on a 34 GB clone from cycle 8 (cycle 7 took 554 s).
+  order avoided the slow runs in Rust (one file age tried; the soak itself is not rerun). Clones of one 34 GB file (cycle 8), beside the soak, every run sound, seconds:
+
+  | `verify` | key order (f57c575) | file order |
+  |---|---|---|
+  | Rust, six pairs in turn | 126, 705, 129, 525, 124, 717 | 125, 127, 127, 129, 126, 128 |
+  | Java | 430, 429, 507 | 398, 409, 401 |
+  | Dart, 16 KB gap | 306, 307, 309, 292, 299, 641 | 316, 346 |
+
+  Key order has slow periods: the disk then serves about 14,000 to 21,000 reads/s of 15 KB instead of larger ones. What starts one is
+  not found, so one timing of the old code proves little. File order was not caught in one in Rust (13 runs). Java's old code was
+  not caught in one either, so its gain is only the 5 to 20 % shown. In Dart file order costs a little in good periods. Its gap is 16 KB because 128 KB
+  took 365 to 377 s (94 GB read for 9.3 million values) and 4 KB took 511 and 628 s.
 - Scan (all three) and get p99 (Java, Dart): not profiled. Expected from separation at 64 bytes (12 §2.5): each value is now a
   second read, from the value log, and is decompressed.
 - Load (Rust -24 %, Java -21 %): not profiled. Each value is now compressed and written to the value log.
