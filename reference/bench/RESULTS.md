@@ -432,7 +432,7 @@ Peak footprint over all 8 in one process: Rust 680 MB, Java 649 MB (`-Xmx512m`, 
 ## 12. Aged scan (11 §6, PLAN N6), 12-26
 
 N documents of 600 random bytes (Dart: the bench's own documents), a full scan, 10xN random updates, the scan again. Pages read, not
-time; run on f57c575 beside the N7 soak. Limits under review: 1.5x and 0.3.
+time; run on f57c575 beside the N7 soak. Limits (11 §6): 1.5x and 0.3.
 
 | | N | aged/fresh | value reads per row |
 |---|---|---|---|
