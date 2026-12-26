@@ -404,6 +404,7 @@ Regressions past 1.0, and why:
   every row, and decodes the value-log records. Confirmed for Rust by a profile at 2x10^6; Java and Dart do the same lookups in code.
   F-310 (12-26, after this run; the table is not rerun) replaced the lookups with one merge. On a 32.2 GB file aged by three soak cycles:
   Rust 4,450 to 117 s, Java 371 s (old code unfinished at 32 min), Dart 269 s (old code not measured).
+  It still grows with age: 90 to 417 s over the first six cycles of the new Rust soak, now in random value reads.
 - Scan (all three) and get p99 (Java, Dart): not profiled. Expected from separation at 64 bytes (12 §2.5): each value is now a
   second read, from the value log, and is decompressed.
 - Load (Rust -24 %, Java -21 %): not profiled. Each value is now compressed and written to the value log.

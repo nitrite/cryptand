@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-312 only F-307 (P2 40 GB speed, WA, RSS), F-311 and F-312 (aged scan) are open; 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-312 only F-307 (P2 40 GB speed, WA, RSS), F-310 (rest: `verify` reads values at random), F-311 and F-312 (aged scan) are open; 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -68,7 +68,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    F-312 (R). Fix them and rerun before restating 11 §6's limits (needs the human).
    Left: that, RESULTS.md against G1-G4 with a finding per miss, full gate.
 2. N7's rungs are done 12-26, all exit 0 and sound: RESULTS.md §11, with the regressions past 1.0 and their reasons (scan, get p99 and
-   load are not profiled). The 24 h soaks were stopped 12-26 09:10 for F-310 and restarted from zero on its fix, R, J, D in turn (about
+   load are not profiled). The 24 h soaks were stopped 12-26 09:10 for F-310 and restarted from zero on its first fix, R, J, D in turn (about
    3 days; `~/n7-logs/STATUS`, `<lang>-soak.log` must end `exit 0`). Then add them to RESULTS.md against §8. The first Rust soak's
    3 cycles on d24eba6 are kept in `~/n7-logs/soak-rust-d24eba6`. Crash tests for F-309 and F-310 follow the soaks by themselves:
    `~/f309-crash.sh`, result `~/n7-logs/crash-f309/run.log`. If the chain dies: `~/n7-soaks.log`.
@@ -82,7 +82,7 @@ Carried to later milestones:
 ## Log (older entries: git log -p HANDOFF.md)
 
 - 12-26: N6 aged scan run beside the soaks; Java bench `P8AgedScan` added; F-311 and F-312 found.
-- 12-26: F-310 fixed in R, J and D (`verify` counts live rows in one merge: 4,450 to 117 s on Rust's aged file); quick gate green; soaks restarted.
+- 12-26: F-310 partly fixed in R, J and D (soak cycles 1 to 6 still grow from 90 to 417 s: value reads in key order; `verify` counts live rows in one merge: 4,450 to 117 s on Rust's aged file); quick gate green; soaks restarted.
 - 12-26: F-309 fixed in R, J and D (range deletes no longer quadratic in scans, point reads, compaction); every quick-gate stage green. F-310 found.
 - 12-24: F-304..F-306 (writes that fail on a full disk) fixed. `gate.sh`, `fuzz.sh` and `torture.py` delete their temporary files.
   N5 done: full gate green, 3000 fault seeds and 1000 kills per language with 0 failures on 451cac8's code.
