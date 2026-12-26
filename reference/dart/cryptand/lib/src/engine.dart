@@ -716,12 +716,11 @@ final class Engine {
   /// answer. Measured on the cross-language CRUD matrix, that was **479 ms of a
   /// 521 ms mixed-phase read cost**: 14 015 reads against a memtable averaging
   /// 1 137 entries, so reads ran 15x slower whenever writes were interleaved
-  /// and full speed whenever they were not. A count at the one point every
-  /// memtable write funnels through makes the scan skippable.
+  /// and full speed whenever they were not. A list kept at the one point every
+  /// range delete funnels through replaces the scan (F-309).
   ///
-  /// The Rust implementation carries the same counter for the same reason. This
-  /// one did not.
-  int _memtableRangeDeletes = 0;
+  /// The Rust implementation carries the same list for the same reason.
+  final List<RangeDelete> _memtableRangeDeletes = [];
 
   /// For `verify`: the value-log pointers of unflushed entries, by internal key.
   List<(Uint8List, VlogPointer)> get memtablePointers => [
@@ -1114,7 +1113,7 @@ final class Engine {
     // F-280: both hold rows written after the checkpoint.
     abandonRunning();
     _memtable.clear();
-    _memtableRangeDeletes = 0;
+    _memtableRangeDeletes.clear();
     _memBytes = 0;
     // Index handles opened before the restore would publish abandoned roots;
     // reopen them.
@@ -1384,7 +1383,11 @@ final class Engine {
     final w = ByteWriter(endCke.length + 4)
       ..uvar(endCke.length)
       ..bytes(endCke);
-    if (!_memtable.contains(ik)) _memtableRangeDeletes++;
+    _memtableRangeDeletes.add(RangeDelete(
+        treeId: treeId,
+        start: userKeyPrefix(treeId, startCke),
+        end: userKeyPrefix(treeId, endCke),
+        seq: seq));
     _memPut(ik, ValueKind.inline, w.takeBytes(), null);
     _batchLogical += startCke.length + endCke.length; // 10 §6.1
     if (_liveTransactions > 0) {
@@ -2191,26 +2194,11 @@ final class Engine {
     for (var l = 0; l <= lastLevel; l++) {
       for (final ref in refsAt(l)) {
         if (!ref.hasRangeDeletes) continue;
-        for (final rd in segment(ref).rangeDeletes) {
-          if (rd.covers(prefix)) out.add(rd);
-        }
+        out.addAll(segment(ref).rangeDeletesIn(prefix, prefix));
       }
     }
-    if (_memtableRangeDeletes > 0) {
-      for (final e in _memtable.entries()) {
-        final k = e.internalKey;
-        if (k[k.length - 1] != Op.rangeDelete) continue;
-        final p = parseInternalKey(k);
-        final r = ByteReader(e.value);
-        final end = r.bytesCopy(r.uvar());
-        final rd = RangeDelete(
-          treeId: p.treeId,
-          start: userKeyPrefix(p.treeId, Uint8List.fromList(p.cke)),
-          end: userKeyPrefix(p.treeId, end),
-          seq: p.seq,
-        );
-        if (rd.covers(prefix)) out.add(rd);
-      }
+    for (final rd in _memtableRangeDeletes) {
+      if (rd.covers(prefix)) out.add(rd);
     }
     return out;
   }
@@ -2222,11 +2210,11 @@ final class Engine {
   /// assumption — with no range deletes anywhere, the read and scan paths skip
   /// the whole mechanism on one boolean instead of walking the manifest.
   bool get hasAnyRangeDeletes {
-    // A counter, not a scan of the memtable — see [_memtableRangeDeletes] —
+    // A list, not a scan of the memtable — see [_memtableRangeDeletes] —
     // and for the segments, the flag [_candidateRefs] computes on the walk it
     // already does. This runs on **every point read**, and walking every level
     // of the manifest to answer it was the un-cached half of that walk.
-    if (_memtableRangeDeletes > 0) return true;
+    if (_memtableRangeDeletes.isNotEmpty) return true;
     _candidateRefs();
     return _anyRefRangeDeletes;
   }
@@ -2249,37 +2237,27 @@ final class Engine {
     return rd;
   }
 
-  /// Every range delete in [treeId], gathered once.
+  /// Every range delete in [treeId] that reaches into `[lower, upper)`,
+  /// gathered once.
   ///
   /// A scan hoists this: recomputing it per row would make a scan cost
   /// O(rows × segments) for a mechanism that is normally not in use at all.
-  List<RangeDelete> _allRangeDeletes(int treeId) {
+  List<RangeDelete> _rangeDeletesIn(
+      int treeId, Uint8List lower, Uint8List? upper) {
     if (!hasAnyRangeDeletes) return const [];
+    bool reaches(RangeDelete rd) =>
+        rd.treeId == treeId &&
+        compareKeys(rd.end, lower) > 0 &&
+        (upper == null || compareKeys(rd.start, upper) < 0);
     final out = <RangeDelete>[];
     for (var l = 0; l <= lastLevel; l++) {
       for (final ref in refsAt(l)) {
         if (!ref.hasRangeDeletes) continue;
-        for (final rd in segment(ref).rangeDeletes) {
-          if (rd.treeId == treeId) out.add(rd);
-        }
+        out.addAll(
+            segment(ref).rangeDeletesIn(lower, upper).where(reaches));
       }
     }
-    if (_memtableRangeDeletes > 0) {
-      for (final e in _memtable.entries()) {
-        final k = e.internalKey;
-        if (k[k.length - 1] != Op.rangeDelete) continue;
-        final p = parseInternalKey(k);
-        if (p.treeId != treeId) continue;
-        final r = ByteReader(e.value);
-        final end = r.bytesCopy(r.uvar());
-        out.add(RangeDelete(
-          treeId: p.treeId,
-          start: userKeyPrefix(p.treeId, Uint8List.fromList(p.cke)),
-          end: userKeyPrefix(p.treeId, end),
-          seq: p.seq,
-        ));
-      }
-    }
+    out.addAll(_memtableRangeDeletes.where(reaches));
     return out;
   }
 
@@ -2341,7 +2319,9 @@ final class Engine {
   /// [_winner] by user key, `u32be(tree_id) || CKE(key)`. [expiry] false is
   /// §6.8's liveness test: an expired cell still exists and a backwards clock
   /// resurrects it (04 §9, F-060), so collection moves its value too.
-  SegRecord? _winnerAt(Uint8List prefix, int? ceiling, {bool expiry = true}) {
+  /// [ranges] false: the caller knows no range delete hides the key.
+  SegRecord? _winnerAt(Uint8List prefix, int? ceiling,
+      {bool expiry = true, bool ranges = true}) {
     // The memtable holds records that are sequenced but not yet in a segment.
     // `spec/10-transactions.md` §2 step 5 publishes into it, and a reader at
     // `visible_seq` sees them; a `get` that skipped it would lose every write
@@ -2409,7 +2389,7 @@ final class Engine {
 
     // §4: `rd` is the greatest RANGE_DELETE seq covering this key at or below
     // the snapshot. A delete newer than the winning entry hides it.
-    final rd = _rangeDeleteSeq(prefix, ceiling);
+    final rd = ranges ? _rangeDeleteSeq(prefix, ceiling) : 0;
     if (best == null || rd > best.seq) return null;
     if (best.op == Op.delete || best.op == Op.rangeDelete) return null;
     // §9: an expired entry is invisible, "treated exactly as a DELETE".
@@ -2537,10 +2517,11 @@ final class Engine {
       {KeyRange? range, Snapshot? at, bool keysOnly = false}) sync* {
     _checkReader();
     final ceiling = at?.seq;
-    final rangeDeletes = _allRangeDeletes(treeId);
     final lower = userKeyPrefix(treeId, range?.lower ?? Uint8List(0));
     final upperKey = range?.upper;
     final upper = upperKey == null ? null : userKeyPrefix(treeId, upperKey);
+    final rangeDeletes = RangeSweep(_rangeDeletesIn(treeId, lower, upper)
+        .where((rd) => ceiling == null || rd.seq <= ceiling));
 
     // The memtable is ordered, so filtering preserves the order and no sort
     // is needed here any more.
@@ -2643,10 +2624,7 @@ final class Engine {
       lastUserKey = Uint8List.fromList(userKey);
       if (op == Op.delete) continue;
       final entrySeq = parseInternalKey(bestKey).seq;
-      if (rangeDeletes.isNotEmpty &&
-          _rangeDeleteSeqIn(rangeDeletes, userKey, ceiling) > entrySeq) {
-        continue;
-      }
+      if (rangeDeletes.seqAt(userKey) > entrySeq) continue;
       if (keysOnly) {
         // 04 §6.7 range-delete accounting: expired entries still count.
         yield (cke: Uint8List.sublistView(userKey, 4), value: Uint8List(0));

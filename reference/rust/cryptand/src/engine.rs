@@ -26,7 +26,7 @@ use crate::profile::ProfileConstants;
 use crate::security::KeyRing;
 use crate::segment::{
     encode_range_delete_payload, internal_key, op, parse_internal_key, user_part, user_prefix,
-    value_kind, RangeDelete, SegEntry, SegRecord, Segment, SegmentBuilder,
+    value_kind, RangeDelete, RangeSweep, SegEntry, SegRecord, Segment, SegmentBuilder,
 };
 use crate::value::{NumType, Value};
 use crate::vlog::{
@@ -194,7 +194,7 @@ pub struct CompactionJob {
     runs: Vec<RunCursor>,
     reaches_last: bool,
     min_retained: u64,
-    range_tombstones: Vec<RangeDelete>,
+    range_tombstones: RangeSweep,
     last_user: Option<Vec<u8>>,
     newer_visible_seq: Option<u64>,
     /// Whether this key already passed its newest version with
@@ -357,7 +357,7 @@ pub struct Engine {
     /// `13-operations.md` §8: this handle's side of the lock sidecar.
     mp: Option<crate::multiproc::Attached>,
     /// Range deletes currently in the memtable. See `insert_mem`.
-    memtable_range_deletes: u64,
+    memtable_range_deletes: Vec<RangeDelete>,
     manifest_cache: HashMap<u8, Vec<SegmentRef>>,
     /// The whole of tree 6, for `all_refs`, on the same epoch.
     manifest_all_cache: Option<Arc<Vec<SegmentRef>>>,
@@ -610,7 +610,7 @@ impl Engine {
             lru_clock: 0,
             read_only: false,
             mp: None,
-            memtable_range_deletes: 0,
+            memtable_range_deletes: Vec::new(),
             manifest_cache: HashMap::new(),
             manifest_all_cache: None,
             manifest_candidates: None,
@@ -844,7 +844,7 @@ impl Engine {
             lru_clock: 0,
             read_only,
             mp,
-            memtable_range_deletes: 0,
+            memtable_range_deletes: Vec::new(),
             manifest_cache: HashMap::new(),
             manifest_all_cache: None,
             manifest_candidates: None,
@@ -1570,13 +1570,17 @@ impl Engine {
         self.memtable_bytes += ik.len() + crate::maint::cell_len(&e);
         let parsed = parse_internal_key(&ik).ok();
         let seq = parsed.as_ref().map(|p| p.seq).unwrap_or(0);
-        // Every memtable write funnels through here, so counting range deletes
-        // at this one point is exhaustive. `range_deletes_for` runs on **every
-        // point read** and its memtable half is a full iteration of every
-        // shard; the count lets that half be skipped when there is nothing to
-        // find, which is the overwhelmingly common case.
-        if parsed.as_ref().map(|p| p.op) == Some(op::RANGE_DELETE) {
-            self.memtable_range_deletes += 1;
+        // Every memtable write funnels through here, so collecting range
+        // deletes at this one point is exhaustive. `range_deletes_for` runs on
+        // **every point read** and would otherwise iterate every shard.
+        if let Some(p) = parsed.as_ref().filter(|p| p.op == op::RANGE_DELETE) {
+            self.memtable_range_deletes.push(RangeDelete {
+                tree_id: p.tree_id,
+                start: user_part(&ik).to_vec(),
+                end: crate::segment::decode_range_delete_payload(p.tree_id, &e.value)
+                    .expect("a range delete this process encoded"),
+                seq,
+            });
         }
         if self.live_transactions > 0 {
             self.written_at.insert(user_part(&ik).to_vec(), seq);
@@ -2052,7 +2056,7 @@ impl Engine {
         }
         let shards: Vec<_> = self.memtable.iter_mut().map(std::mem::take).collect();
         self.memtable_bytes = 0;
-        self.memtable_range_deletes = 0;
+        self.memtable_range_deletes.clear();
         // 10 §2 step D (CFF 2.0): every memtable version is written;
         // collapsing versions is compaction's job (04 §5).
         let mut heads: Vec<_> = shards.iter().map(|s| s.iter().peekable()).collect();
@@ -2728,53 +2732,31 @@ impl Engine {
         })
     }
 
-    /// Every range delete over `tree`, hoisted once per scan rather than per
+    /// Every range delete of `tree` that reaches into `[lo, hi]` (user keys;
+    /// no `hi`: to the end of the tree), hoisted once per scan rather than per
     /// row — a per-row lookup makes a scan O(rows x segments).
-    pub fn range_deletes_for(&mut self, tree: u32) -> Result<Vec<RangeDelete>> {
-        let mut out = Vec::new();
-        // Skipped, not sampled: the counter is maintained at the single point
-        // every memtable write passes through, so zero means there is provably
-        // nothing here to find.
-        if self.memtable_range_deletes > 0 {
-            for shard in &self.memtable {
-                for e in shard.iter() {
-                    let ik = e.key;
-                    let p = parse_internal_key(ik)?;
-                    if p.op != op::RANGE_DELETE || p.tree_id != tree {
-                        continue;
-                    }
-                    out.push(RangeDelete {
-                        tree_id: tree,
-                        start: user_part(ik).to_vec(),
-                        end: crate::segment::decode_range_delete_payload(tree, e.value)?,
-                        seq: p.seq,
-                    });
-                }
-            }
-        }
+    pub fn range_deletes_for(&mut self, tree: u32, lo: &[u8], hi: Option<&[u8]>) -> Result<Vec<RangeDelete>> {
+        let reaches = |rd: &&RangeDelete| rd.tree_id == tree && rd.end[..] > *lo && hi.is_none_or(|h| rd.start[..] <= *h);
+        let mut out: Vec<RangeDelete> = self.memtable_range_deletes.iter().filter(reaches).cloned().collect();
         let refs = self.all_refs_shared()?;
         for r in refs.iter() {
             if !r.has_range_deletes {
                 continue;
             }
             let seg = self.segment(r)?;
-            for rd in seg.range_deletes()? {
-                if rd.tree_id == tree {
-                    out.push(rd);
-                }
-            }
+            out.extend(seg.range_deletes_in(lo, hi)?.filter(|rd| rd.tree_id == tree).cloned());
         }
         Ok(out)
     }
 
     pub(crate) fn range_delete_seq(&mut self, tree: u32, prefix: &[u8], ceiling: Option<u64>) -> Result<u64> {
-        // Provably nothing to find: the memtable counter is maintained at the
+        // Provably nothing to find: the memtable's list is maintained at the
         // one point every memtable write passes through, and
         // `manifest_any_range_deletes` is computed from the manifest entries on
         // the epoch this read is already using. Without this, every point read
         // on a database that has never seen a range delete walked the whole
         // manifest and allocated a vector to report that fact.
-        if self.memtable_range_deletes == 0 {
+        if self.memtable_range_deletes.is_empty() {
             // `candidate_order` is what computes the flag, and it is only
             // called here for readers that have not already gone through it.
             if self.manifest_candidates.is_none() {
@@ -2785,7 +2767,7 @@ impl Engine {
             }
         }
         let mut best = 0u64;
-        for rd in self.range_deletes_for(tree)? {
+        for rd in self.range_deletes_for(tree, prefix, Some(prefix))? {
             if !rd.covers(prefix) {
                 continue;
             }
@@ -2922,11 +2904,14 @@ impl Engine {
             });
         }
         self.evict_over_budget(u64::MAX);
+        let ceiling = at.map(|s| s.seq).unwrap_or(u64::MAX);
+        let mut rds = self.range_deletes_for(tree, &start, upper_uk.as_deref())?;
+        rds.retain(|d| d.seq <= ceiling);
         Ok(ScanCursor {
             tree,
             upper_uk,
-            ceiling: at.map(|s| s.seq).unwrap_or(u64::MAX),
-            rds: self.range_deletes_for(tree)?,
+            ceiling,
+            rds: RangeSweep::new(rds),
             values,
             window: self.sb.readahead_window.max(1) as usize,
             sources,
@@ -3066,7 +3051,7 @@ impl Engine {
                 for r in &fresh {
                     for rd in self.segment(r)?.range_deletes()? {
                         if rd.end > hi {
-                            hi = rd.end;
+                            hi = rd.end.clone();
                         }
                     }
                 }
@@ -3177,7 +3162,7 @@ impl Engine {
         let mut range_tombstones: Vec<RangeDelete> = Vec::new();
         if reaches_last {
             for r in &inputs {
-                range_tombstones.extend(self.segment(r)?.range_deletes()?.into_iter().filter(|rd| rd.seq <= min_retained));
+                range_tombstones.extend(self.segment(r)?.range_deletes()?.iter().filter(|rd| rd.seq <= min_retained).cloned());
             }
         }
 
@@ -3193,7 +3178,7 @@ impl Engine {
             runs,
             reaches_last,
             min_retained,
-            range_tombstones,
+            range_tombstones: RangeSweep::new(range_tombstones),
             last_user: None,
             newer_visible_seq: None,
             floor_seen: false,
@@ -3259,7 +3244,7 @@ impl Engine {
         let drop_it = drop_it
             || (reaches_last
                 && rec.op() != op::RANGE_DELETE
-                && job.range_tombstones.iter().any(|rd| rd.seq > seq && rd.seq <= min_retained && rd.covers(&uk)));
+                && job.range_tombstones.seq_at(&uk) > seq);
         if drop_it {
             // 04 §6.7: compaction never moves the counters; the write that
             // superseded this version already did.
@@ -3455,7 +3440,7 @@ impl Engine {
     pub(crate) fn clear_memtable(&mut self) {
         self.memtable.iter_mut().for_each(crate::memtable::Shard::clear);
         self.memtable_bytes = 0;
-        self.memtable_range_deletes = 0;
+        self.memtable_range_deletes.clear();
     }
 
     /// F-280: drops the running jobs when the manifest they were planned
@@ -4480,7 +4465,7 @@ pub struct ScanCursor {
     tree: u32,
     upper_uk: Option<Vec<u8>>,
     ceiling: u64,
-    rds: Vec<RangeDelete>,
+    rds: RangeSweep,
     values: bool,
     window: usize,
     sources: Vec<ScanSource>,
@@ -4665,7 +4650,7 @@ impl ScanCursor {
                 continue;
             }
             self.last_uk = Some(uk.to_vec());
-            let rd = self.rds.iter().filter(|d| d.covers(uk) && d.seq <= self.ceiling).map(|d| d.seq).max().unwrap_or(0);
+            let rd = self.rds.seq_at(uk);
             if rd > rec.seq() || rec.op() == op::DELETE {
                 continue;
             }
@@ -4689,7 +4674,7 @@ impl ScanCursor {
                 continue; // an older version of a key already decided
             }
             self.last_uk = Some(uk.to_vec());
-            let rd = self.rds.iter().filter(|d| d.covers(uk) && d.seq <= self.ceiling).map(|d| d.seq).max().unwrap_or(0);
+            let rd = self.rds.seq_at(uk);
             if rd > rec.seq() || rec.op() == op::DELETE || e.expired(&rec) {
                 continue;
             }

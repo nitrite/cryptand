@@ -8,6 +8,7 @@
 /// produce the same bytes.
 library;
 
+import 'dart:collection';
 import 'dart:typed_data';
 
 import 'bytes.dart';
@@ -1282,6 +1283,33 @@ final class RangeDelete {
   String toString() => 'RANGE_DELETE seq $seq over tree $treeId';
 }
 
+/// F-309: the range deletes a walk in user-key order still needs, so a row is
+/// tested against the ones open at its key and not against all of them.
+final class RangeSweep {
+  RangeSweep(Iterable<RangeDelete> rds)
+      : _byStart = [...rds]..sort((a, b) => compareKeys(a.start, b.start));
+
+  final List<RangeDelete> _byStart;
+  int _next = 0;
+
+  /// Those started, by seq (then start: a seq may repeat).
+  final _open = SplayTreeSet<RangeDelete>((a, b) =>
+      a.seq != b.seq ? a.seq.compareTo(b.seq) : compareKeys(a.start, b.start));
+
+  /// The greatest seq covering [user], 0 if none. No call may go back in key
+  /// order. CKE is prefix-free, so internal-key order is user-key order.
+  int seqAt(Uint8List user) {
+    while (_next < _byStart.length &&
+        compareKeys(_byStart[_next].start, user) <= 0) {
+      _open.add(_byStart[_next++]);
+    }
+    while (_open.isNotEmpty && compareKeys(_open.last.end, user) <= 0) {
+      _open.remove(_open.last);
+    }
+    return _open.isEmpty ? 0 : _open.last.seq;
+  }
+}
+
 /// The segment header, section 2.1.
 final class SegmentHeader {
   const SegmentHeader({
@@ -1618,6 +1646,36 @@ final class Segment {
       c.next();
     }
     return _rangeDeletes = out;
+  }
+
+  /// The index of the greatest end among [rangeDeletes] up to each.
+  late final List<int> _reach = () {
+    final rds = rangeDeletes, out = <int>[];
+    for (var i = 0; i < rds.length; i++) {
+      out.add(i > 0 && compareKeys(rds[out[i - 1]].end, rds[i].end) >= 0
+          ? out[i - 1]
+          : i);
+    }
+    return out;
+  }();
+
+  /// The range deletes that reach into `[lo, hi]` (user keys; no [hi]: to the
+  /// end). They are in start order: back from the last that starts in time,
+  /// until none before it ends late enough (F-309).
+  Iterable<RangeDelete> rangeDeletesIn(Uint8List lo, Uint8List? hi) sync* {
+    final rds = rangeDeletes;
+    var n = hi == null ? rds.length : 0;
+    for (var top = rds.length; n < top;) {
+      final mid = (n + top) >>> 1;
+      if (compareKeys(rds[mid].start, hi!) <= 0) {
+        n = mid + 1;
+      } else {
+        top = mid;
+      }
+    }
+    while (--n >= 0 && compareKeys(rds[_reach[n]].end, lo) > 0) {
+      if (compareKeys(rds[n].end, lo) > 0) yield rds[n];
+    }
   }
 
   /// The segment's whole membership filter, decoded afresh on every call

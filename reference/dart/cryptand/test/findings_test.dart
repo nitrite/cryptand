@@ -3,6 +3,7 @@
 library;
 
 import 'dart:io';
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
 import 'package:cryptand/cryptand.dart';
@@ -158,6 +159,63 @@ void main() {
     await e.flush();
     await e.compact();
     expect(e.scanTree(t).length, 81);
+  });
+
+  test('F-309: overlapping range deletes match the model, scans and compaction', () async {
+    // Nested, overlapping and touching ranges in two trees; the range deletes
+    // go in the same pass, so a row kept in error shows.
+    final rnd = Random(309);
+    for (var round = 0; round < 12; round++) {
+      final e = Engine();
+      final model = [<int, int>{}, <int, int>{}];
+      List<Map<int, int>>? then;
+      Snapshot? snap;
+      for (var i = 0; i < 1500; i++) {
+        final tr = rnd.nextInt(2), k = rnd.nextInt(300);
+        if (rnd.nextInt(6) == 0) {
+          final hi = k + 1 + rnd.nextInt(rnd.nextInt(4) == 0 ? 200 : 12);
+          await e.removeRange(t + tr, CNitriteId(k), CNitriteId(hi));
+          model[tr].removeWhere((m, _) => m >= k && m < hi);
+        } else {
+          await e.put(t + tr, CNitriteId(k), b([i >> 8, i & 255]));
+          model[tr][k] = i;
+        }
+        if (i % 400 == 399) await e.flush();
+        if (i == 900 && round.isOdd) {
+          await e.flush(); // a snapshot sees committed writes
+          snap = e.snapshot();
+          then = [Map.of(model[0]), Map.of(model[1])];
+        }
+      }
+      List<int>? val(int? i) => i == null ? null : [i >> 8, i & 255];
+      // Scans first: the compaction below drops the range deletes.
+      for (var tr = 0; tr < 2; tr++) {
+        for (final (lo, hi) in [(0, 300), (40, 41), (90, 210)]) {
+          final range = KeyRange(encodeKey(CNitriteId(lo)), encodeKey(CNitriteId(hi)));
+          for (final (at, m) in [(null, model), if (snap != null) (snap, then!)]) {
+            expect([for (final r in e.scanTree(t + tr, range: range, at: at)) (r.cke.toString(), r.value.toString())],
+                [for (var k = lo; k < hi; k++)
+                    if (m[tr][k] case final i?) (encodeKey(CNitriteId(k)).toString(), val(i).toString())],
+                reason: 'round $round, tree $tr, scan $lo..$hi, snapshot ${at != null}');
+          }
+        }
+      }
+      for (final compacted in [false, true]) {
+        if (compacted) {
+          await e.flush();
+          await e.compact();
+        }
+        for (var tr = 0; tr < 2; tr++) {
+          for (var k = 0; k < 300; k++) {
+            final at = 'round $round, tree $tr, key $k';
+            expect(e.get(t + tr, CNitriteId(k)), val(model[tr][k]), reason: at);
+            if (snap != null) {
+              expect(e.get(t + tr, CNitriteId(k), at: snap), val(then![tr][k]), reason: '$at, snapshot');
+            }
+          }
+        }
+      }
+    }
   });
 
   test('F-018: a range delete reaching past its inputs still hides its rows', () async {

@@ -408,7 +408,7 @@ Regressions past 1.0, and why:
 - Java footprint: the heap limit was 192 MB, not 128 MB; not rerun at 128 MB.
 
 Patho at 10^6, 8 workloads, `bad=0`, all sound. Total wall, 1.0 (72e7823) to now: Rust 106 to 150 s, Java 95 to 118 s, Dart 807 to
-550 s. `rangedel` is the largest part: 97, 45 and 311 s (F-309). 1.0's times per workload were not recorded, except `colls`
+550 s. `rangedel` is the largest part: 97, 45 and 311 s, mostly the range deletes' own scans (F-309, fixed after this run; not rerun here). 1.0's times per workload were not recorded, except `colls`
 (Rust 47 to 4.5 s, Java 2.4 to 8.9 s, Dart 112 to 5.2 s), so the reason for Rust's and Java's slower totals is not established.
 Peak footprint over all 8 in one process: Rust 680 MB, Java 649 MB (`-Xmx512m`, was 4.4 GB), Dart 422 MB.
 

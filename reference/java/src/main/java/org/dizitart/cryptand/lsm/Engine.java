@@ -2492,7 +2492,7 @@ public final class Engine implements AutoCloseable {
             // so this costs no I/O, and `HAS_RANGE_DELETES` keeps it to the few
             // segments that have one at all.
             if (seg.meta().hasRangeDeletes()) {
-                rd = Math.max(rd, greatestRangeDelete(seg.rangeDeletes(), treeId, cke, snapshotSeq));
+                rd = Math.max(rd, greatestRangeDelete(seg.rangeDeletesIn(treeId, cke, cke), treeId, cke, snapshotSeq));
             }
             if (!coversUserKey(seg.meta(), uk)) {
                 continue;
@@ -2712,7 +2712,7 @@ public final class Engine implements AutoCloseable {
         private final long snapshotSeq;
         private final long nowMs;
         private final EntrySource.Merge merge;
-        private final List<RangeDelete> rangeDeletes = new ArrayList<>();
+        private final RangeSweep rangeDeletes;
         private final List<Row> window = new ArrayList<>();
         private int windowPos;
         private Row current;
@@ -2756,9 +2756,10 @@ public final class Engine implements AutoCloseable {
                 }
             }
             LevelState state = levels;
+            List<RangeDelete> rds = new ArrayList<>();
             for (RangeDelete rd : pendingRangeDeletes) {
-                if (rd.treeId() == treeId && rd.seq() <= snapshotSeq) {
-                    rangeDeletes.add(rd);
+                if (rd.treeId() == treeId && rd.seq() <= snapshotSeq && reaches(rd, lowCke, highCke)) {
+                    rds.add(rd);
                 }
             }
 
@@ -2769,9 +2770,9 @@ public final class Engine implements AutoCloseable {
                 // the key-range prune, because a RANGE_DELETE is keyed by its
                 // interval's start and hides keys the segment does not cover.
                 if (seg.meta().hasRangeDeletes()) {
-                    for (RangeDelete rd : seg.rangeDeletes()) {
-                        if (rd.treeId() == treeId && rd.seq() <= snapshotSeq) {
-                            rangeDeletes.add(rd);
+                    for (RangeDelete rd : seg.rangeDeletesIn(treeId, lowCke, highCke)) {
+                        if (rd.seq() <= snapshotSeq) {
+                            rds.add(rd);
                         }
                     }
                 }
@@ -2785,6 +2786,7 @@ public final class Engine implements AutoCloseable {
                         : new EntrySource.OfSegment(seg, from));
             }
             this.merge = new EntrySource.Merge(sources, reverse);
+            this.rangeDeletes = new RangeSweep(rds, reverse);
         }
 
         public boolean next() {
@@ -2853,8 +2855,7 @@ public final class Engine implements AutoCloseable {
                     continue;
                 }
                 byte[] cke = Ikey.ckeOf(best.key());
-                long rd = greatestRangeDelete(rangeDeletes, treeId, cke, snapshotSeq);
-                if (rd > bestSeq) {
+                if (rangeDeletes.seqAt(cke) > bestSeq) {
                     continue;
                 }
                 int op = Ikey.opOf(best.key());
@@ -2868,6 +2869,12 @@ public final class Engine implements AutoCloseable {
                 window.add(new Row(treeId, cke, best));
             }
             readAhead(window);
+        }
+
+        /** Whether {@code rd} reaches into the scan's bounds. */
+        private boolean reaches(RangeDelete rd, byte[] lowCke, byte[] highCke) {
+            return (lowCke == null || BtreePage.memcmp(rd.end(), lowCke) > 0)
+                    && (highCke == null || BtreePage.memcmp(rd.start(), highCke) <= 0);
         }
 
         private boolean outOfRange(byte[] uk) {
@@ -5849,7 +5856,7 @@ public final class Engine implements AutoCloseable {
                 return dropped(cell);
             }
             if (bottommost && seq <= floor) {
-                if (op == BtreePage.Op.DELETE || covered(ik, seq)) {
+                if (op == BtreePage.Op.DELETE || covered(uk, seq)) {
                     return dropped(cell);
                 }
                 if (op == BtreePage.Op.PUT && cell.hasExpiry() && cell.expiryMs() <= nowMs) {
@@ -5871,31 +5878,25 @@ public final class Engine implements AutoCloseable {
         }
 
         /** Covered by a job range delete with a higher seq that is itself <= floor (last level only). */
-        private boolean covered(byte[] ik, long seq) {
+        private boolean covered(byte[] uk, long seq) {
             if (jobRds == null) {
-                jobRds = new ArrayList<>();
+                List<RangeDelete> rds = new ArrayList<>();
                 for (SegmentMeta m : inputs) {
                     if (m.hasRangeDeletes()) {
                         for (RangeDelete rd : Segment.open(pager, m).rangeDeletes()) {
                             if (rd.seq() <= floor) {
-                                jobRds.add(rd);
+                                rds.add(new RangeDelete(rd.treeId(), Ikey.userKey(rd.treeId(), rd.start()),
+                                        Ikey.userKey(rd.treeId(), rd.end()), rd.seq()));
                             }
                         }
                     }
                 }
+                jobRds = new RangeSweep(rds, false);
             }
-            int tree = Ikey.treeIdOf(ik);
-            byte[] cke = Ikey.ckeOf(ik);
-            for (RangeDelete rd : jobRds) {
-                if (rd.treeId() == tree && seq < rd.seq() && BtreePage.memcmp(cke, rd.start()) >= 0
-                        && BtreePage.memcmp(cke, rd.end()) < 0) {
-                    return true;
-                }
-            }
-            return false;
+            return jobRds.seqAt(uk) > seq;
         }
 
-        private List<RangeDelete> jobRds;
+        private RangeSweep jobRds; // bounds are user keys, tree id included
         private boolean newerRetained;
 
         private BtreePage.Leaf dropped(BtreePage.Leaf cell) {

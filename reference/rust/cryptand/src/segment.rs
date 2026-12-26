@@ -784,6 +784,35 @@ impl RangeDelete {
     }
 }
 
+/// F-309: the range deletes a walk in user-key order still needs, so a row is
+/// tested against the ones open at its key and not against all of them.
+pub(crate) struct RangeSweep {
+    /// Not yet reached, greatest start first.
+    ahead: Vec<RangeDelete>,
+    /// `(seq, end)` of those started; the greatest seq is on top.
+    open: std::collections::BinaryHeap<(u64, Vec<u8>)>,
+}
+
+impl RangeSweep {
+    pub(crate) fn new(mut rds: Vec<RangeDelete>) -> RangeSweep {
+        rds.sort_by(|a, b| b.start.cmp(&a.start));
+        RangeSweep { ahead: rds, open: Default::default() }
+    }
+
+    /// The greatest seq covering `uk`, 0 if none. No call may go back in key
+    /// order. CKE is prefix-free, so internal-key order is user-key order.
+    pub(crate) fn seq_at(&mut self, uk: &[u8]) -> u64 {
+        while self.ahead.last().is_some_and(|rd| rd.start[..] <= *uk) {
+            let rd = self.ahead.pop().unwrap();
+            self.open.push((rd.seq, rd.end));
+        }
+        while self.open.peek().is_some_and(|(_, end)| end[..] <= *uk) {
+            self.open.pop();
+        }
+        self.open.peek().map_or(0, |(seq, _)| *seq)
+    }
+}
+
 /// §2.5's payload: `uvar end_key_len || end_key`, carried as an INLINE value.
 /// `end_key` is `CKE(end)`, the same `key` §1 puts inside the internal key,
 /// with no tree id (F-042: this wrote `u32be(tree_id) || CKE(end)`, which
@@ -1499,6 +1528,9 @@ pub struct Segment {
     /// Point lookups served before the index existed; what decides when to
     /// build it.
     point_lookups: std::sync::atomic::AtomicU64,
+    /// [`Segment::range_deletes`], read once: finding them walks every entry.
+    /// Beside each, the index of the greatest end up to it.
+    range_deletes: std::sync::OnceLock<(Vec<RangeDelete>, Vec<usize>)>,
 }
 
 /// A hash table from user key to the **first** cell of that key in the
@@ -1580,6 +1612,7 @@ impl Segment {
             last_used: std::sync::atomic::AtomicU64::new(0),
             point_index: std::sync::OnceLock::new(),
             point_lookups: std::sync::atomic::AtomicU64::new(0),
+            range_deletes: std::sync::OnceLock::new(),
         })
     }
 
@@ -2077,12 +2110,16 @@ impl Segment {
     }
 
     /// §2.5 — every range delete in the segment, hoisted once so a scan does
-    /// not pay per row.
-    pub fn range_deletes(&self) -> Result<Vec<RangeDelete>> {
-        let mut out = Vec::new();
+    /// not pay per row, and kept (F-309): every read of the database asks.
+    pub fn range_deletes(&self) -> Result<&[RangeDelete]> {
         if !self.header.has_range_deletes() {
-            return Ok(out);
+            return Ok(&[]);
         }
+        if let Some((rds, _)) = self.range_deletes.get() {
+            return Ok(rds);
+        }
+        let mut out: Vec<RangeDelete> = Vec::new();
+        let mut reach: Vec<usize> = Vec::new();
         for rec in self.iter() {
             let rec = rec?;
             if rec.op() != op::RANGE_DELETE {
@@ -2095,8 +2132,25 @@ impl Segment {
                 end: decode_range_delete_payload(parsed.tree_id, &rec.value)?,
                 seq: parsed.seq,
             });
+            let i = out.len() - 1;
+            reach.push(reach.last().copied().filter(|&j| out[j].end >= out[i].end).unwrap_or(i));
         }
-        Ok(out)
+        // F-007: the page cache budgets the list with the pages.
+        let bytes: usize = out.iter().map(|r| std::mem::size_of::<RangeDelete>() + 8 + r.start.len() + r.end.len()).sum();
+        if self.range_deletes.set((out, reach)).is_ok() {
+            self.resident.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(&self.range_deletes.get().unwrap().0)
+    }
+
+    /// The range deletes that reach into `[lo, hi]` (user keys; no `hi`: to
+    /// the end). They are in start order: back from the last that starts in
+    /// time, until none before it ends late enough.
+    pub fn range_deletes_in<'a>(&'a self, lo: &'a [u8], hi: Option<&[u8]>) -> Result<impl Iterator<Item = &'a RangeDelete>> {
+        let rds = self.range_deletes()?;
+        let reach = self.range_deletes.get().map_or(&[][..], |(_, r)| r);
+        let n = hi.map_or(rds.len(), |h| rds.partition_point(|rd| rd.start[..] <= *h));
+        Ok((0..n).rev().take_while(move |&i| rds[reach[i]].end[..] > *lo).map(move |i| &rds[i]).filter(move |rd| rd.end[..] > *lo))
     }
 
     /// §8's `skip(n)` in O(height), via `subtree_entries`.

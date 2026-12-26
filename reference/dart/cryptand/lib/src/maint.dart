@@ -68,20 +68,13 @@ final class _CJob implements _Job {
 
   /// Range deletes in the inputs that condition 3 may apply (seq <=
   /// min_retained_seq), 04 §5.
-  late final List<RangeDelete> _rds = [
+  late final _rds = RangeSweep([
     if (levelled)
       for (final r in inputs)
         if (r.hasRangeDeletes)
           for (final rd in e.segment(r).rangeDeletes)
             if (rd.seq <= retained) rd
-  ];
-
-  bool _coveredByRd(Uint8List user, int seq) {
-    for (final rd in _rds) {
-      if (rd.seq > seq && rd.covers(user)) return true;
-    }
-    return false;
-  }
+  ]);
 
   @override
   bool done = false;
@@ -171,7 +164,7 @@ final class _CJob implements _Job {
                 flushed: true);
           }
         }
-      } else if (levelled && !isRd && _coveredByRd(user, rec.seq)) {
+      } else if (levelled && !isRd && _rds.seqAt(user) > rec.seq) {
         // range delete with seq <= min_retained_seq; its write moved the
         // counters (_removeRangeS).
         write = false;
@@ -817,7 +810,7 @@ extension _Maintain on Engine {
     }
     _memtable.clear();
     settleCounts();
-    _memtableRangeDeletes = 0;
+    _memtableRangeDeletes.clear();
     _memBytes = 0;
   }
 
@@ -836,7 +829,9 @@ extension _Maintain on Engine {
         Uint8List.fromList(r.cke)
     ];
     for (final k in keys) {
-      final rec = _winnerAt(userKeyPrefix(treeId, k), null, expiry: false);
+      // The scan already left out the keys a range delete hides.
+      final rec = _winnerAt(userKeyPrefix(treeId, k), null,
+          expiry: false, ranges: false);
       if (rec != null) yield (k, rec);
     }
   }

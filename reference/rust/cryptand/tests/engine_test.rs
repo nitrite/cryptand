@@ -309,6 +309,75 @@ fn compaction_does_not_resurrect_rows_hidden_by_a_range_delete() {
     assert_eq!(e.scan_tree(T, None, None, None, false).unwrap().len(), 81);
 }
 
+/// F-309: compaction and scans keep only the range deletes open at their
+/// position. Nested, overlapping and touching ranges in two trees, against a
+/// model; the range deletes go in the same pass, so a row kept in error shows.
+#[test]
+fn overlapping_range_deletes_match_the_model() {
+    let mut x = 309u64;
+    let mut rnd = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n) as i64
+    };
+    for round in 0..4 {
+        let (_t, mut e) = engine("rangedelete-model", Profile::Desktop);
+        let mut model = std::collections::BTreeMap::new();
+        let mut snap = None;
+        for i in 0..1500i64 {
+            let (tree, k) = (T + rnd(2) as u32, rnd(300));
+            if rnd(6) == 0 {
+                let hi = k + 1 + if rnd(4) == 0 { rnd(200) } else { rnd(12) };
+                e.remove_range(tree, &Value::NitriteId(k), &Value::NitriteId(hi)).unwrap();
+                model.retain(|&(t, m), _| t != tree || m < k || m >= hi);
+            } else {
+                e.put(tree, &Value::NitriteId(k), &i.to_le_bytes()).unwrap();
+                model.insert((tree, k), i);
+            }
+            if i % 400 == 399 {
+                e.flush().unwrap();
+            }
+            if i == 900 && round % 2 == 1 {
+                e.flush().unwrap(); // a snapshot sees committed writes
+                snap = Some((e.snapshot().unwrap(), model.clone()));
+            }
+        }
+        // Scans first: the compaction below drops the range deletes.
+        let cke = |k: i64| cryptand::cke::encode(&Value::NitriteId(k)).unwrap();
+        for tree in [T, T + 1] {
+            for (lo, hi) in [(0, 300), (40, 41), (90, 210)] {
+                let (l, h) = (cke(lo), cke(hi));
+                let rows = |m: &std::collections::BTreeMap<(u32, i64), i64>| -> Vec<_> {
+                    m.range((tree, lo)..(tree, hi)).map(|(&(_, k), v)| (cke(k), v.to_le_bytes().to_vec())).collect()
+                };
+                let got = e.scan_tree(tree, Some(&l), Some(&h), None, true).unwrap();
+                assert_eq!(got, rows(&model), "round {round}, tree {tree}, scan {lo}..{hi}");
+                if let Some((s, then)) = &snap {
+                    let got = e.scan_tree(tree, Some(&l), Some(&h), Some(s), true).unwrap();
+                    assert_eq!(got, rows(then), "round {round}, tree {tree}, scan {lo}..{hi}, snapshot");
+                }
+            }
+        }
+        for compacted in [false, true] {
+            if compacted {
+                e.flush().unwrap();
+                e.compact().unwrap();
+            }
+            for tree in [T, T + 1] {
+                for k in 0..300 {
+                    let want = |m: &std::collections::BTreeMap<(u32, i64), i64>| m.get(&(tree, k)).map(|v| v.to_le_bytes().to_vec());
+                    let key = Value::NitriteId(k);
+                    assert_eq!(e.get(tree, &key).unwrap(), want(&model), "round {round}, tree {tree}, key {k}");
+                    if let Some((s, then)) = &snap {
+                        assert_eq!(e.get_at(tree, &key, Some(s)).unwrap(), want(then), "round {round}, tree {tree}, key {k}, snapshot");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// F-018, second shape: the tombstone's range reaches past every point key of
 /// the compaction's inputs into a last-level segment the inputs do not
 /// overlap. That segment must join the compaction, or the tombstone is dropped

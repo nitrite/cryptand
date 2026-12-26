@@ -376,7 +376,7 @@ public final class Segment {
         return new Cursor();
     }
 
-    private List<RangeDelete> rangeDeletes;
+    private Ranges rangeDeletes;
 
     /**
      * The segment's range deletes, computed once and held in memory —
@@ -392,6 +392,40 @@ public final class Segment {
      * rare, so the summary is normally empty.
      */
     public List<RangeDelete> rangeDeletes() {
+        return ranges().all;
+    }
+
+    /**
+     * Those of {@code treeId} that reach into {@code [lo, hi]} (null: no bound). They are in start
+     * order: back from the last that starts in time, until none before it ends late enough (F-309).
+     */
+    List<RangeDelete> rangeDeletesIn(int treeId, byte[] lo, byte[] hi) {
+        Ranges r = ranges();
+        int n = 0;
+        for (int top = r.all.size(); n < top; ) {
+            int mid = (n + top) >>> 1;
+            RangeDelete rd = r.all.get(mid);
+            int c = Integer.compareUnsigned(rd.treeId(), treeId);
+            if (c < 0 || c == 0 && (hi == null || BtreePage.memcmp(rd.start(), hi) <= 0)) {
+                n = mid + 1;
+            } else {
+                top = mid;
+            }
+        }
+        List<RangeDelete> out = new ArrayList<>();
+        while (--n >= 0 && endsAfter(r.all.get(r.reach[n]), treeId, lo)) {
+            if (endsAfter(r.all.get(n), treeId, lo)) {
+                out.add(r.all.get(n));
+            }
+        }
+        return out;
+    }
+
+    private static boolean endsAfter(RangeDelete rd, int treeId, byte[] lo) {
+        return rd.treeId() == treeId && (lo == null || BtreePage.memcmp(rd.end(), lo) > 0);
+    }
+
+    private Ranges ranges() {
         if (rangeDeletes == null) {
             List<RangeDelete> out = new ArrayList<>();
             if (meta.hasRangeDeletes()) {
@@ -406,9 +440,24 @@ public final class Segment {
                     }
                 }
             }
-            rangeDeletes = List.copyOf(out);
+            rangeDeletes = new Ranges(out);
         }
         return rangeDeletes;
+    }
+
+    /** The range deletes in start order; {@code reach[i]} indexes the greatest end up to {@code i}. */
+    private static final class Ranges {
+        final List<RangeDelete> all;
+        final int[] reach;
+
+        Ranges(List<RangeDelete> rds) {
+            all = List.copyOf(rds);
+            reach = new int[all.size()];
+            for (int i = 1; i < reach.length; i++) {
+                RangeDelete rd = all.get(i);
+                reach[i] = endsAfter(all.get(reach[i - 1]), rd.treeId(), rd.end()) ? reach[i - 1] : i;
+            }
+        }
     }
 
     /**

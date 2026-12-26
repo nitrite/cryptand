@@ -1,6 +1,6 @@
 # HANDOFF — Cryptand 2 (one algorithm, WA 1.x)
 
-## State (2026-12-25)
+## State (2026-12-26)
 
 - N3 is done and merged into `dart-storage`: R 534e9a9, J 60c38ab, D 132f736. `tools/gate.sh quick` green on the merge
   (6c05836), interop, 3x3 multiproc and op-log hops included.
@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-307 only F-307 (P2 40 GB speed, WA, RSS) is open, and F-309; 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-307 only F-307 (P2 40 GB speed, WA, RSS) is open, and F-310 (`verify` slows as a file ages); 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -67,7 +67,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    Left: the 11 §6 aged scan (Java has no p8), RESULTS.md against G1-G4 with a finding per miss, full gate.
 2. N7's rungs are done 12-26, all exit 0 and sound: RESULTS.md §11, with the regressions past 1.0 and their reasons (scan, get p99 and
    load are not profiled). The 24 h soaks run since 12-26 04:26, R, J, D in turn (`~/n7-logs/STATUS`, `<lang>-soak.log`; `N7 HELD: ...`
-   says what stopped it); then add them to RESULTS.md. F-309 (range deletes make compaction quadratic, all three) is open.
+   says what stopped it); then add them to RESULTS.md. F-309 (range deletes) is fixed 12-26 in all three, after
+   the code the soaks run (d24eba6). Its crash tests wait for the soaks: remote `~/f309-crash.sh`, result `~/n7-logs/crash-f309/run.log`.
    Remote cleaned 12-26: old `~/bisect` checkouts and build output removed, their edits saved in `~/cryptand-patches/12-26`; logs kept.
 
 Carried to later milestones:
@@ -77,6 +78,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-26: F-309 fixed in R, J and D (range deletes no longer quadratic in scans, point reads, compaction); every quick-gate stage green. F-310 found.
 - 12-24: F-304..F-306 (writes that fail on a full disk) fixed. `gate.sh`, `fuzz.sh` and `torture.py` delete their temporary files.
   N5 done: full gate green, 3000 fault seeds and 1000 kills per language with 0 failures on 451cac8's code.
   Never run two `torture.py` on the same seeds at once: they share file names.
