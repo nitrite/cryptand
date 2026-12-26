@@ -72,8 +72,69 @@ pub trait EngineVerify {
     fn verify(&mut self) -> Result<VerifyReport>;
 }
 
+/// F-310: value-log pointers held back to be checked in file order. Updates
+/// scatter the values of neighbouring keys over the file, and one random read
+/// per scattered row took minutes on an aged file.
+#[derive(Default)]
+struct FileOrder {
+    /// Where the last pointer into each segment ended. One that starts at or
+    /// just after it is part of a run the disk reads ahead: checked at once.
+    ends: HashMap<u64, u64>,
+    /// `(segment, offset, len, raw_len, hash of the key)`.
+    held: Vec<(u32, u32, u32, u32, u64)>,
+}
+
+/// Pointers held before they are sorted and read: 12 MB.
+const HELD: usize = 1 << 19;
+/// Reading through a gap this small beats a second read.
+const GAP: u64 = 128 << 10;
+/// The most read at once (one record may be longer).
+const CHUNK: u64 = 1 << 20;
+
 impl EngineVerify for Engine {
     fn verify(&mut self) -> Result<VerifyReport> {
+        if let Some(r) = self.verify_walk(true)? {
+            return Ok(r);
+        }
+        // A held pointer failed: once more in key order, which names the cell.
+        Ok(self.verify_walk(false)?.expect("nothing is held in key order"))
+    }
+}
+
+impl Engine {
+    /// Checks and forgets every held pointer; false if one failed.
+    fn check_held(&mut self, o: &mut FileOrder) -> Result<bool> {
+        o.held.sort_unstable();
+        let mut i = 0;
+        while i < o.held.len() {
+            let (seg, from, ..) = o.held[i];
+            let (mut to, mut n) = (from as u64, i);
+            while let Some(&(s, at, len, ..)) = o.held.get(n) {
+                let end = at as u64 + len as u64;
+                if s != seg || at as u64 > to + GAP || (n > i && end > from as u64 + CHUNK) {
+                    break;
+                }
+                (to, n) = (to.max(end), n + 1);
+            }
+            let start = self.vlog_stats[&(seg as u64)].start_page * self.pager.page_size as u64;
+            let Ok(buf) = self.pager.read_at(start + from as u64, (to - from as u64) as usize) else { return Ok(false) };
+            for &(_, offset, len, raw_len, hash) in &o.held[i..n] {
+                let p = VlogPointer { segment_id: seg as u64, offset, len, raw_len };
+                let at = (offset - from) as usize;
+                match self.record_info_of(&p, &buf[at..at + len as usize]) {
+                    Ok(v) if crate::hash::cfh64(&v.key) == hash && v.raw == v.key.len() as u64 + raw_len as u64 => {}
+                    _ => return Ok(false),
+                }
+            }
+            i = n;
+        }
+        o.held.clear();
+        Ok(true)
+    }
+
+    /// `None`: a pointer checked in `file_order` failed.
+    fn verify_walk(&mut self, file_order: bool) -> Result<Option<VerifyReport>> {
+        let mut order = FileOrder::default();
         self.flush_reserved()?;
         let mut r = VerifyReport::default();
 
@@ -239,6 +300,15 @@ impl EngineVerify for Engine {
                         Some(s) => {
                             if let Err(e) = vlog::check_pointer_in_bounds(&p, &s, vlog::DATA_OFFSET) {
                                 r.add(Class::Corruption, e.to_string());
+                            } else if file_order && {
+                                let end = order.ends.insert(p.segment_id, p.offset as u64 + p.len as u64);
+                                !end.is_some_and(|e| (e..e + GAP).contains(&(p.offset as u64)))
+                            } {
+                                let hash = crate::hash::cfh64(&user_part(&rec.internal_key)[4..]);
+                                order.held.push((p.segment_id as u32, p.offset, p.len, p.raw_len, hash));
+                                if order.held.len() == HELD && !self.check_held(&mut order)? {
+                                    return Ok(None);
+                                }
                             } else {
                                 match self.record_info(&p) {
                                     Err(e) => r.add(Class::Corruption, e.to_string()),
@@ -297,6 +367,10 @@ impl EngineVerify for Engine {
                 ),
                 Some(range) => reachable.push((range.start, range.end, rf.segment_id)),
             }
+        }
+
+        if !self.check_held(&mut order)? {
+            return Ok(None);
         }
 
         // Step 3 and §3.1.1 — a levelled level's segments MUST NOT overlap **in
@@ -544,7 +618,7 @@ impl EngineVerify for Engine {
             r.add(Class::Warning, format!("used {used} B is over space_bound {bound} B with an eligible victim"));
         }
 
-        Ok(r)
+        Ok(Some(r))
     }
 }
 

@@ -705,10 +705,15 @@ public final class Vlog {
      * per page — the difference between {@code value_reads_per_scanned_row} of
      * 1.0 and of 0.1, which is the number §6 makes mandatory.
      *
+     * @param tails F-311: the page each read of the caller's last window ended
+     *         in, replaced by this window's. The next window goes on from there
+     *         in every key-sorted run of values, and an aged store has many.
      * @return the records in the order the pointers were given, and the number
      *         of physical reads issued
      */
-    public synchronized Resolved readMany(List<VlogPointer> pointers) {
+    public synchronized Resolved readMany(List<VlogPointer> pointers, java.util.Map<Long, byte[]> tails) {
+        java.util.Map<Long, byte[]> old = new java.util.HashMap<>(tails);
+        tails.clear();
         List<Integer> order = new ArrayList<>(pointers.size());
         for (int i = 0; i < pointers.size(); i++) {
             order.add(i);
@@ -745,12 +750,23 @@ public final class Vlog {
             // window up to a page read past the end of the file (F-026).
             to = Math.min(to, pager.file().size() - pager.offsetOf(seg.startPage));
             byte[] window = new byte[(int) (to - from)];
-            pager.file().readFully(pager.offsetOf(seg.startPage) + from, window, 0, window.length);
+            byte[] tail = old.get(tailKey(first.segmentId(), from / pageSize));
+            int have = tail == null ? 0 : Math.min(tail.length, window.length);
             // `reads` is §6's metric - one per physical read, however wide.
             // The pager's counter is pages, because that is what a scan's cost
             // is measured in and a window is not one page.
-            reads++;
-            pager.countReads(pagesSpanned(from, window.length));
+            if (have > 0) {
+                System.arraycopy(tail, 0, window, 0, have);
+            }
+            if (have < window.length) {
+                pager.file().readFully(pager.offsetOf(seg.startPage) + from + have, window, have,
+                        window.length - have);
+                reads++;
+                pager.countReads(pagesSpanned(from + have, window.length - have));
+            }
+            int last = (window.length - 1) / pageSize * pageSize;
+            tails.put(tailKey(first.segmentId(), (from + last) / pageSize),
+                    java.util.Arrays.copyOfRange(window, last, window.length));
             for (int i = at; i < end; i++) {
                 VlogPointer p = pointers.get(order.get(i));
                 int local = (int) (p.offset() - from);
@@ -760,6 +776,43 @@ public final class Vlog {
             at = end;
         }
         return new Resolved(java.util.Arrays.asList(out), reads);
+    }
+
+    private static long tailKey(long segmentId, long page) {
+        return segmentId << 32 | page; // both u32
+    }
+
+    /**
+     * F-310: the records of {@code run}, pointers into one segment sorted by
+     * offset, with one read over all of them.
+     */
+    public synchronized List<VlogSegment.Record> readRun(List<VlogPointer> run) {
+        List<VlogSegment.Record> out = new ArrayList<>(run.size());
+        long id = run.get(0).segmentId();
+        if (isOpen(id)) {
+            for (VlogPointer p : run) {
+                out.add(read(p));
+            }
+            return out;
+        }
+        VlogSegment seg = segment(id);
+        long from = run.get(0).offset();
+        long to = from;
+        for (VlogPointer p : run) {
+            to = Math.max(to, p.offset() + p.len());
+        }
+        if (to > seg.dataOffset + durableBytesOf(id)) {
+            throw new CorruptionException("a value-log pointer to segment " + id + " ends past the durable watermark");
+        }
+        byte[] buf = new byte[(int) (to - from)];
+        pager.file().readFully(pager.offsetOf(seg.startPage) + from, buf, 0, buf.length);
+        pager.countReads(pagesSpanned(from, buf.length));
+        for (VlogPointer p : run) {
+            int at = (int) (p.offset() - from);
+            byte[] rec = java.util.Arrays.copyOfRange(buf, at, at + (int) p.len());
+            out.add(checked(p, decodeAt(seg, rec, p.offset())));
+        }
+        return out;
     }
 
     /** Records in the order asked for, and the number of physical reads it took. */

@@ -459,6 +459,29 @@ final class VlogSegment {
     return rec;
   }
 
+  /// F-310: reads every record of [run], pointers into this segment sorted by
+  /// offset, with one read over all of them; throws if one is damaged.
+  void checkRun(List<VlogPointer> run, {VlogCrypto? crypto}) {
+    final from = run.first.offset;
+    var to = from;
+    for (final p in run) {
+      if (p.offset + p.len > to) to = p.offset + p.len;
+    }
+    if (from < dataOffset || to > dataOffset + bytes) {
+      throw CorruptionException(
+          'a VLOG pointer into segment $id resolves past the durable watermark');
+    }
+    final buf = store.readAt(_base + from, to - from);
+    for (final p in run) {
+      final at = p.offset - from;
+      final rec = _decode(p, Uint8List.sublistView(buf, at, at + p.len), crypto);
+      if (rec.value.length != p.rawLen) { // 04 §6.4
+        throw CorruptionException('VLOG pointer $p says ${p.rawLen} value '
+            'bytes, the record holds ${rec.value.length}');
+      }
+    }
+  }
+
   /// Nonce counter, tree_id, seq, rflags, tag and crc32c around no plaintext.
   static const minEncryptedRecordLen = 8 + 4 + 8 + 1 + 16 + 4;
 

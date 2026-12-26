@@ -262,7 +262,7 @@ public final class Verify {
     public static Report run(Engine engine) {
         engine.lockStructure();
         try {
-            return new Verify(engine).go();
+            return runLocked(engine);
         } finally {
             engine.unlockStructure();
         }
@@ -270,14 +270,99 @@ public final class Verify {
 
     /** As {@link #run}, for a caller that already holds the structure lock. */
     public static Report runLocked(Engine engine) {
-        return new Verify(engine).go();
+        return runRestored(engine, null);
     }
 
     /** As {@link #runLocked}, after a restore: gives {@code live_key_bytes} instead of checking it. */
     public static Report runRestored(Engine engine, java.util.function.LongConsumer liveKeyBytes) {
         Verify v = new Verify(engine);
         v.recounted = liveKeyBytes;
-        return v.go();
+        v.held = new ArrayList<>();
+        Report r = v.go();
+        if (r == null) { // a held pointer failed: once more in key order, which names the cell
+            v = new Verify(engine);
+            v.recounted = liveKeyBytes;
+            r = v.go();
+        }
+        return r;
+    }
+
+    /**
+     * F-310: value-log pointers held back to be read in file order; null to
+     * read each at its cell. Updates scatter the values of neighbouring keys
+     * over the file, and one random read per scattered row took minutes on an
+     * aged file.
+     */
+    private List<Held> held;
+    private boolean heldFailed;
+    /** Where the last pointer into each segment ended: one at or just after it is read ahead by the disk. */
+    private final Map<Long, Long> ends = new HashMap<>();
+    private final Map<Long, Boolean> exists = new HashMap<>();
+
+    private static final class Held {
+        final VlogPointer p;
+        final long keyHash;
+
+        Held(VlogPointer p, long keyHash) {
+            this.p = p;
+            this.keyHash = keyHash;
+        }
+    }
+
+    private static final int HELD = 1 << 18;
+    /** Reading through a gap this small beats a second read. */
+    private static final long GAP = 128 << 10;
+    /** The most read at once (one record may be longer). */
+    private static final long CHUNK = 1 << 20;
+
+    private boolean hold(VlogPointer p, BtreePage.Leaf cell) {
+        if (held == null || !exists.computeIfAbsent(p.segmentId(), engine.vlog()::exists)) {
+            return false;
+        }
+        Long end = ends.put(p.segmentId(), p.offset() + p.len());
+        if (end != null && p.offset() >= end && p.offset() < end + GAP) {
+            return false;
+        }
+        held.add(new Held(p, org.dizitart.cryptand.util.Cfh64.hash(Ikey.ckeOf(cell.key()))));
+        if (held.size() == HELD) {
+            checkHeld();
+        }
+        return true;
+    }
+
+    /** Checks and forgets every held pointer. */
+    private void checkHeld() {
+        if (held == null || heldFailed) {
+            return;
+        }
+        held.sort(java.util.Comparator.comparingLong((Held h) -> h.p.segmentId())
+                .thenComparingLong(h -> h.p.offset()));
+        try {
+            for (int i = 0; i < held.size();) {
+                VlogPointer first = held.get(i).p;
+                List<VlogPointer> run = new ArrayList<>();
+                long to = first.offset();
+                for (int n = i; n < held.size(); n++) {
+                    VlogPointer p = held.get(n).p;
+                    long end = p.offset() + p.len();
+                    if (p.segmentId() != first.segmentId() || p.offset() > to + GAP
+                            || n > i && end > first.offset() + CHUNK) {
+                        break;
+                    }
+                    run.add(p);
+                    to = Math.max(to, end);
+                }
+                for (VlogSegment.Record rec : engine.vlog().readRun(run)) {
+                    if (org.dizitart.cryptand.util.Cfh64.hash(rec.key()) != held.get(i++).keyHash) {
+                        heldFailed = true;
+                        return;
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            heldFailed = true;
+        }
+        held.clear();
     }
 
     /** 04 §6.7: Σ over current entries of key plus inline value bytes. */
@@ -337,6 +422,13 @@ public final class Verify {
         List<SegmentMeta> segments = engine.manifest().all();
         for (SegmentMeta m : segments) {
             verifySegment(m);
+            if (heldFailed) {
+                return null;
+            }
+        }
+        checkHeld();
+        if (heldFailed) {
+            return null;
         }
         verifyDisjointness(segments);
         verifyInternalTrees(sb);
@@ -606,6 +698,9 @@ public final class Verify {
                 // F-285, 01 §2.2 rule 4: only pointers into new bytes. A dead
                 // record may name a segment collected since; U does not name it.
                 if (sCommit >= 0 && !engine.vlog().exists(p.segmentId())) {
+                    break;
+                }
+                if (hold(p, cell)) {
                     break;
                 }
                 try {

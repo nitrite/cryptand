@@ -346,6 +346,49 @@ fn verify_counts_live_records_in_one_merge() {
     }
 }
 
+/// F-310, F-311, F-312: values in eight interleaved key-sorted runs, as ageing
+/// leaves them. A scan reads each page about once, and verify reads the values
+/// in file order and still names a damaged one.
+#[test]
+fn a_scan_and_verify_of_scattered_values_read_each_page_about_once() {
+    let mut x = 311u64;
+    let (t, mut e) = engine("scattered", Profile::Desktop);
+    for i in 0..8 * 500i64 {
+        let v: Vec<u8> = (0..600)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        e.put(T, &Value::NitriteId(i / 500 + i % 500 * 8), &v).unwrap();
+    }
+    e.flush().unwrap();
+    e.compact().unwrap();
+    let size = e.pager.page_size as u64;
+    let values: u64 = e.vlog_stats.values().map(|s| s.bytes / size + 1).sum();
+    let index: u64 = e.all_refs().unwrap().iter().map(|r| r.pages as u64).sum();
+    e.close(true).unwrap();
+    drop(e);
+
+    let mut e = Engine::open(&t.path, None).unwrap();
+    let reads = e.pager.reads();
+    assert_eq!(e.scan_tree(T, None, None, None, true).unwrap().len(), 4000);
+    let (reads, most) = (e.pager.reads() - reads, (values + index) * 23 / 20);
+    assert!(reads <= most, "{reads} page reads for {values} value and {index} index pages");
+
+    let calls = e.pager.read_calls;
+    assert!(e.verify().unwrap().findings.is_empty());
+    let calls = e.pager.read_calls - calls;
+    assert!(calls < 1000, "verify made {calls} reads for 4000 scattered values");
+
+    let at = e.vlog_stats.values().next().unwrap().start_page * size + 50 * size;
+    let byte = e.pager.read_at(at, 1).unwrap()[0];
+    e.pager.write_at(at, &[byte ^ 1]).unwrap();
+    assert_eq!(e.verify().unwrap().of(Class::Corruption).len(), 1);
+}
+
 #[test]
 fn overlapping_range_deletes_match_the_model() {
     let mut x = 309u64;

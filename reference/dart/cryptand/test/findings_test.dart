@@ -183,6 +183,23 @@ void main() {
     }
   });
 
+  test('F-310: verify reads scattered values in file order and names a damaged one', () async {
+    final rnd = Random(311);
+    final e = Engine();
+    for (var i = 0; i < 8 * 500; i++) {
+      final v = Uint8List.fromList([for (var j = 0; j < 600; j++) rnd.nextInt(256)]);
+      await e.put(t, CNitriteId(i ~/ 500 + i % 500 * 8), v);
+    }
+    await e.flush();
+    final calls = e.store.readCalls;
+    expect(e.verifyStructure().findings, isEmpty);
+    expect(e.store.readCalls - calls, lessThan(1000));
+
+    final at = (e.vlog.segments.values.first.startPage + 50) * e.pageSize;
+    e.store.writeAt(at, b([e.store.readAt(at, 1).single ^ 1]));
+    expect(e.verifyStructure().of(FindingClass.corruption), hasLength(1));
+  });
+
   test('F-309: overlapping range deletes match the model, scans and compaction', () async {
     // Nested, overlapping and touching ranges in two trees; the range deletes
     // go in the same pass, so a row kept in error shows.

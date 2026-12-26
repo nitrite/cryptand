@@ -123,6 +123,67 @@ class RangeDeleteCompactionTest {
         }
     }
 
+    /**
+     * F-310, F-311: values in eight interleaved key-sorted runs, as ageing
+     * leaves them. A scan reads each page about once, and verify still names a
+     * damaged value it read in file order.
+     */
+    @Test
+    void scatteredValuesAreReadOnceAndVerified(@TempDir Path dir) throws Exception {
+        Random rnd = new Random(311);
+        Path f = dir.resolve("scattered.cryptand");
+        Engine.Options o = new Engine.Options();
+        try (Engine e = Engine.create(f, o)) {
+            for (int run = 0; run < 8; run++) {
+                Engine.Batch b = e.batch();
+                for (int i = 0; i < 500; i++) {
+                    byte[] v = new byte[600];
+                    rnd.nextBytes(v);
+                    b.put(T, key(run + i * 8), v);
+                }
+                b.commit();
+            }
+            e.commitNow(true);
+            e.compact();
+        }
+        o.readOnly = true;
+        long at;
+        try (Engine e = Engine.open(f, o)) {
+            int size = e.pager().pageSize();
+            long pages = 0;
+            for (VlogStats s : e.vlog().allStats()) {
+                pages += s.bytes / size + 1;
+            }
+            for (SegmentMeta m : e.manifest().all()) {
+                pages += m.pages;
+            }
+            at = (e.vlog().allStats().get(0).startPage + 50) * size;
+            long reads = e.pager().pageReads();
+            int n = 0;
+            try (Engine.Cursor c = e.scan(T, null, null, false)) {
+                while (c.next()) {
+                    assertEquals(600, c.row().value().length);
+                    n++;
+                }
+            }
+            reads = e.pager().pageReads() - reads;
+            assertEquals(4000, n);
+            org.junit.jupiter.api.Assertions.assertTrue(reads <= pages * 23 / 20, reads + " page reads for " + pages + " pages");
+            assertEquals(List.of(), Verify.run(e).findings());
+        }
+        try (java.io.RandomAccessFile raw = new java.io.RandomAccessFile(f.toFile(), "rw")) {
+            raw.seek(at);
+            int b = raw.read();
+            raw.seek(at);
+            raw.write(b ^ 1);
+        }
+        try (Engine e = Engine.open(f, o)) {
+            List<Verify.Finding> found = Verify.run(e).findings();
+            assertEquals(1, found.stream().filter(x -> x.message().startsWith("VLOG pointer in segment")).count(),
+                    found.toString());
+        }
+    }
+
     private static List<String> rows(TreeMap<Integer, Integer> m, int[] bounds, boolean reverse) {
         List<String> out = new ArrayList<>();
         var part = m.subMap(bounds[0], true, bounds[1], true);

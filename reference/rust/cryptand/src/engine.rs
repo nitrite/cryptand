@@ -1877,23 +1877,28 @@ impl Engine {
     pub fn read_vlog(&mut self, p: &VlogPointer) -> Result<Vec<u8>> {
         self.counters.value_reads += 1;
         self.pager.page_reads += 1;
-        self.read_vlog_uncounted(p)
+        let at = self.vlog_extent(p)?.0 + p.offset as u64;
+        let raw = self.pager.read_at(at, p.len as usize)?;
+        self.vlog_value(p, &raw)
     }
 
-    /// The same read without the metric, for the coalescing path that counts
-    /// I/Os rather than dereferences.
-    pub fn read_vlog_uncounted(&mut self, p: &VlogPointer) -> Result<Vec<u8>> {
-        let Some(stats) = self.vlog_stats.get(&p.segment_id).cloned() else {
+    /// Where the segment `p` names starts in the file and how many of its
+    /// bytes are written, with `p` checked to lie inside them.
+    fn vlog_extent(&self, p: &VlogPointer) -> Result<(u64, u64)> {
+        let Some(stats) = self.vlog_stats.get(&p.segment_id) else {
             return corrupt(format!("VLOG pointer names unknown segment {}", p.segment_id));
         };
-        vlog::check_pointer_in_bounds(p, &stats, DATA_OFFSET)?;
-        let at = stats.start_page * self.pager.page_size as u64 + p.offset as u64;
-        let raw = self.pager.read_at(at, p.len as usize)?;
+        vlog::check_pointer_in_bounds(p, stats, DATA_OFFSET)?;
+        Ok((stats.start_page * self.pager.page_size as u64, DATA_OFFSET as u64 + stats.bytes))
+    }
+
+    /// The value in `raw`, the record `p` names.
+    fn vlog_value(&mut self, p: &VlogPointer, raw: &[u8]) -> Result<Vec<u8>> {
         let encrypted = self.vlog_encrypted(p.segment_id)?;
-        let rec = vlog::decode_record(self.vlog_seed_of(p.segment_id)?, &raw, encrypted)?;
+        let rec = vlog::decode_record(self.vlog_seed_of(p.segment_id)?, raw, encrypted)?;
         let value = if encrypted {
             let open = |ring: &KeyRing| {
-                ring.decrypt_vlog(p.segment_id, p.offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), &raw)
+                ring.decrypt_vlog(p.segment_id, p.offset as u64, rec.tree_id, rec.nonce.unwrap_or(0), raw)
             };
             // Re-encrypted after a decrypt that a snapshot outlived: the
             // segment may be sealed under a retained ring. The tag decides,
@@ -2973,6 +2978,7 @@ impl Engine {
             sources,
             last_uk: None,
             ready: Default::default(),
+            tails: Default::default(),
         })
     }
 
@@ -2981,24 +2987,37 @@ impl Engine {
     /// `value_reads_per_scanned_row` measures: over a SURVIVOR segment
     /// the scattered reads become strictly sequential, and the metric falls
     /// from ~1 per row to ~1 per page of rows.
+    ///
+    /// F-311: `tails` keeps the page each record of the window ended in. The
+    /// next window goes on from there in every key-sorted run of values, and an
+    /// aged store has many.
     fn drain_readahead(
         &mut self,
         pending: &mut Vec<(usize, VlogPointer)>,
         rows: &mut [(Vec<u8>, Option<Vec<u8>>)],
+        tails: &mut VlogTails,
     ) -> Result<()> {
         pending.sort_by_key(|(_, p)| (p.segment_id, p.offset));
         let page_size = self.pager.page_size as u64;
-        let mut last: Option<(u64, u64)> = None; // (segment, page index in extent)
+        let mut old = std::mem::take(tails);
         for (i, p) in pending.drain(..) {
-            let page = p.offset as u64 / page_size;
-            let same_page = last == Some((p.segment_id, page));
-            let v = self.read_vlog_uncounted(&p)?;
-            if !same_page {
+            let (start, written) = self.vlog_extent(&p)?;
+            let (from, to) = (p.offset as u64, p.offset as u64 + p.len as u64);
+            let (first, last) = (from / page_size, to.max(1).div_ceil(page_size) - 1);
+            let key = (p.segment_id, first);
+            // Whole pages from the record's first one, as far as they are known.
+            let mut buf = tails.remove(&key).or_else(|| old.remove(&key)).unwrap_or_default();
+            let have = first * page_size + buf.len() as u64;
+            if have < to {
+                let end = ((last + 1) * page_size).min(written);
+                buf.extend(self.pager.read_at(start + have, (end - have) as usize)?);
                 self.counters.value_reads += 1;
-                self.pager.page_reads += 1;
-                last = Some((p.segment_id, page));
+                self.pager.page_reads += last + 1 - have / page_size;
             }
-            rows[i].1 = Some(v);
+            let at = (from - first * page_size) as usize;
+            rows[i].1 = Some(self.vlog_value(&p, &buf[at..at + p.len as usize])?);
+            buf.drain(..((last - first) * page_size) as usize);
+            tails.insert((p.segment_id, last), buf);
         }
         Ok(())
     }
@@ -4528,7 +4547,11 @@ pub struct ScanCursor {
     /// The user key last decided: older versions of it are skipped.
     last_uk: Option<Vec<u8>>,
     ready: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
+    tails: VlogTails,
 }
+
+/// `(value-log segment, page of its extent)` to the page's written bytes.
+type VlogTails = std::collections::HashMap<(u64, u64), Vec<u8>>;
 
 
 /// `01-container.md` §2.1 steps 1-3: the valid superblock slot with the
@@ -4671,9 +4694,9 @@ impl ScanCursor {
             s.buf.push_back(rec);
             cur.next()?;
         }
-        drop(cur);
+        let path = cur.path_pages();
         if let Some(ScanSeg::Owned(seg)) = &mut s.seg {
-            seg.release_pages();
+            seg.release_pages(&path);
         }
         e.scan_examined += examined;
         Ok(())
@@ -4748,7 +4771,7 @@ impl ScanCursor {
                 rows.push((cke_key, Some(rec.value)));
             }
         }
-        e.drain_readahead(&mut pending, &mut rows)?;
+        e.drain_readahead(&mut pending, &mut rows, &mut self.tails)?;
         self.ready.extend(rows.into_iter().map(|(k, v)| (k, v.unwrap_or_default())));
         Ok(())
     }

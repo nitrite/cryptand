@@ -1641,14 +1641,15 @@ impl Segment {
     }
 
     /// F-170: drops every loaded page of a lazy segment this caller owns, so a
-    /// long walk re-reads its path instead of pinning every page it passed.
-    pub fn release_pages(&mut self) {
+    /// long walk does not pin every page it passed. F-312: except `keep`, the
+    /// path it stands on, which the next step would read again.
+    pub fn release_pages(&mut self, keep: &[u64]) {
         if self.loader.is_none() {
             return;
         }
-        self.leaves.get_mut().unwrap().clear();
-        for slot in &mut self.pages {
-            if slot.take().is_some() {
+        self.leaves.get_mut().unwrap().retain(|i| keep.contains(&(*i as u64)));
+        for (i, slot) in self.pages.iter_mut().enumerate() {
+            if !keep.contains(&(i as u64)) && slot.take().is_some() {
                 *self.resident.get_mut() -= self.page_size as u64;
             }
         }
@@ -2331,6 +2332,12 @@ impl<'a> SegmentCursor<'a> {
 
     pub fn valid(&self) -> bool {
         self.valid
+    }
+
+    /// The pages from the root to the cell the cursor stands on.
+    pub(crate) fn path_pages(&self) -> Vec<u64> {
+        let p = &self.path;
+        p.inline[..p.len.min(p.inline.len())].iter().chain(&p.spill).map(|&(page, _)| page).collect()
     }
 
     /// `(page, cell)` the cursor stands on, for callers that read the cell in

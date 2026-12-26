@@ -2741,6 +2741,7 @@ public final class Engine implements AutoCloseable {
         private final RangeSweep rangeDeletes;
         private final List<Row> window = new ArrayList<>();
         private int windowPos;
+        private final java.util.Map<Long, byte[]> tails = new java.util.HashMap<>();
         private Row current;
         private boolean closed;
         private final long pinnedCommit;
@@ -2894,7 +2895,7 @@ public final class Engine implements AutoCloseable {
                 }
                 window.add(new Row(treeId, cke, best));
             }
-            readAhead(window);
+            readAhead(window, tails);
         }
 
         /** Whether {@code rd} reaches into the scan's bounds. */
@@ -2951,7 +2952,7 @@ public final class Engine implements AutoCloseable {
      * conforming-but-slow implementation here is indistinguishable from a broken
      * one to the user, and the effect grows with data age.
      */
-    private void readAhead(List<Row> rows) {
+    private void readAhead(List<Row> rows, java.util.Map<Long, byte[]> tails) {
         List<Row> separated = new ArrayList<>();
         List<VlogPointer> pointers = new ArrayList<>();
         for (Row r : rows) {
@@ -2963,7 +2964,7 @@ public final class Engine implements AutoCloseable {
         if (separated.isEmpty()) {
             return;
         }
-        Vlog.Resolved resolved = vlog.readMany(pointers);
+        Vlog.Resolved resolved = vlog.readMany(pointers, tails);
         for (int i = 0; i < separated.size(); i++) {
             separated.get(i).preload(resolved.records().get(i).value());
         }

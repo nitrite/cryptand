@@ -404,7 +404,8 @@ Regressions past 1.0, and why:
   every row, and decodes the value-log records. Confirmed for Rust by a profile at 2x10^6; Java and Dart do the same lookups in code.
   F-310 (12-26, after this run; the table is not rerun) replaced the lookups with one merge. On a 32.2 GB file aged by three soak cycles:
   Rust 4,450 to 117 s, Java 371 s (old code unfinished at 32 min), Dart 269 s (old code not measured).
-  It still grows with age: 90 to 417 s over the first six cycles of the new Rust soak, now in random value reads.
+  It still grew with age, now in random value reads: 90 to 780 s over the first nine cycles of that code's Rust soak. Reading them in file
+  order takes 125 s on a 34 GB clone from cycle 8 (cycle 7 took 554 s).
 - Scan (all three) and get p99 (Java, Dart): not profiled. Expected from separation at 64 bytes (12 §2.5): each value is now a
   second read, from the value log, and is decompressed.
 - Load (Rust -24 %, Java -21 %): not profiled. Each value is now compressed and written to the value log.
@@ -433,7 +434,16 @@ time; run on f57c575 beside the N7 soak. Limits under review: 1.5x and 0.3.
 | Dart | 2x10^4, 10^5 | 0.98x | 0.061 |
 | Dart | 10^6 | 0.97x | 0.061 |
 
-The misses are F-311 (R, J) and F-312 (R). Dart is not like for like: it reads through a 256-page cache, compacts after every N updates,
+After F-311 and F-312 (12-26, same machine, beside the soak):
+
+| | N | aged/fresh | value reads per row |
+|---|---|---|---|
+| Rust | 3x10^5 | 1.05x | 0.077 |
+| Rust | 10^6 | 1.08x | 0.080 |
+| Java | 3x10^5 | 1.05x | 0.033 |
+| Java | 10^6 | 1.05x | 0.058 |
+
+The misses were F-311 (R, J) and F-312 (R). Dart is not like for like: it reads through a 256-page cache, compacts after every N updates,
 and its documents compress to about 280 bytes. Not run at 40 GB: Rust's and Dart's benches hold every row in memory.
 
 ## Running it

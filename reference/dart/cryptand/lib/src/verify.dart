@@ -113,6 +113,74 @@ final class VerifyReport {
           '${findings.join("\n")}';
 }
 
+/// F-310: value-log pointers held back to be read in file order. Updates
+/// scatter the values of neighbouring keys over the file, and one random read
+/// per scattered row took minutes on an aged file.
+final class _FileOrder {
+  _FileOrder(this.vlog);
+
+  final ValueLog vlog;
+  final _held = <VlogPointer>[];
+
+  /// Where the last pointer into each segment ended: one at or just after it
+  /// is read ahead by the disk.
+  final _ends = <int, int>{};
+
+  static const _most = 1 << 18;
+
+  /// Reading through a gap this small beats a second read.
+  static const _gap = 128 << 10;
+
+  /// The most read at once (one record may be longer).
+  static const _chunk = 1 << 20;
+
+  /// Holds [p] back, or returns false for the caller to read it now.
+  bool hold(VlogPointer p) {
+    if (!vlog.segments.containsKey(p.segmentId)) return false;
+    final end = _ends[p.segmentId];
+    _ends[p.segmentId] = p.offset + p.len;
+    if (end != null && p.offset >= end && p.offset < end + _gap) return false;
+    _held.add(p);
+    if (_held.length == _most) check();
+    return true;
+  }
+
+  /// Reads and forgets every held pointer; throws [_HeldFailed] on a bad one.
+  void check() {
+    _held.sort((a, b) => a.segmentId != b.segmentId
+        ? a.segmentId.compareTo(b.segmentId)
+        : a.offset.compareTo(b.offset));
+    var i = 0;
+    while (i < _held.length) {
+      final first = _held[i];
+      var to = first.offset, n = i;
+      while (n < _held.length) {
+        final p = _held[n];
+        final end = p.offset + p.len;
+        if (p.segmentId != first.segmentId ||
+            p.offset > to + _gap ||
+            (n > i && end > first.offset + _chunk)) {
+          break;
+        }
+        if (end > to) to = end;
+        n++;
+      }
+      try {
+        vlog.segments[first.segmentId]!
+            .checkRun(_held.sublist(i, n), crypto: vlog.crypto);
+      } on Exception {
+        throw const _HeldFailed();
+      }
+      i = n;
+    }
+    _held.clear();
+  }
+}
+
+final class _HeldFailed implements Exception {
+  const _HeldFailed();
+}
+
 /// Runs `spec/04-segments.md` §11 over an engine's live segments.
 extension EngineVerify on Engine {
   /// Verifies structure. [deep] also walks every entry of every segment,
@@ -124,6 +192,16 @@ extension EngineVerify on Engine {
       {bool deep = true,
       List<(int start, int pages, String what)> claims = const [],
       List<(int start, int end)>? leaks}) {
+    try {
+      return _verifyStructure(deep, claims, leaks, _FileOrder(vlog));
+    } on _HeldFailed {
+      // Once more in key order, which names the entry.
+      return _verifyStructure(deep, claims, leaks, null);
+    }
+  }
+
+  VerifyReport _verifyStructure(bool deep, List<(int, int, String)> claims,
+      List<(int, int)>? leaks, _FileOrder? order) {
     flushOuter(); // F-211
     final f = <Finding>[];
     var segs = 0;
@@ -157,9 +235,10 @@ extension EngineVerify on Engine {
         }
 
         _checkHeaderAgainstManifest(f, ref, seg, entry.key);
-        if (deep) entries += _checkContents(f, ref, seg);
+        if (deep) entries += _checkContents(f, ref, seg, order);
       }
     }
+    order?.check();
 
     if (deep) _checkLive(f);
     _checkDisjointness(f, byLevel);
@@ -421,7 +500,8 @@ extension EngineVerify on Engine {
   }
 
   /// Invariants 1, 3, 4, 5 and 7 over a segment's entries.
-  int _checkContents(List<Finding> f, SegmentRef ref, Segment seg) {
+  int _checkContents(
+      List<Finding> f, SegmentRef ref, Segment seg, _FileOrder? order) {
     final h = seg.header;
     Uint8List? prev;
     var n = 0;
@@ -471,7 +551,10 @@ extension EngineVerify on Engine {
       // because the key side is intact.
       if (rec.valueKind == ValueKind.vlog) {
         try {
-          vlog.readValue(VlogPointer.decode(rec.value));
+          final ptr = VlogPointer.decode(rec.value);
+          if (!(order?.hold(ptr) ?? false)) vlog.readValue(ptr);
+        } on _HeldFailed {
+          rethrow;
         } on Exception catch (e) {
           // F-238 (Rust's F-048): collection frees a segment once no reader
           // resolves into it (04 §6.8), so a superseded, deleted or expired

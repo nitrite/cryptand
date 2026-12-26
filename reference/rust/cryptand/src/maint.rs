@@ -151,7 +151,7 @@ impl Engine {
     }
 
     /// [`Self::record_info`] of a record whose bytes are already read.
-    fn record_info_of(&mut self, p: &VlogPointer, raw: &[u8]) -> Result<RecordInfo> {
+    pub(crate) fn record_info_of(&mut self, p: &VlogPointer, raw: &[u8]) -> Result<RecordInfo> {
         let encrypted = self.vlog_encrypted(p.segment_id)?;
         let rec = vlog::decode_record(self.vlog_seed_of(p.segment_id)?, raw, encrypted)?;
         let (key, stored) = if encrypted {
