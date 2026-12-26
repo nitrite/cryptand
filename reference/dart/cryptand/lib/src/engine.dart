@@ -2568,6 +2568,45 @@ final class Engine {
   /// entry for a user key wins, and a `DELETE` hides it.
   Iterable<({Uint8List cke, Uint8List value})> scanTree(int treeId,
       {KeyRange? range, Snapshot? at, bool keysOnly = false}) sync* {
+    final rows = _scanRows(treeId, range, at, keysOnly);
+    if (keysOnly) {
+      yield* rows.map((r) => (cke: r.cke, value: r.value));
+      return;
+    }
+    // F-313, 04 §8.1: value-log reads sorted and coalesced over a window.
+    final tails = <(int, int), Uint8List>{};
+    final it = rows.iterator;
+    for (var more = true; more;) {
+      final window = <({Uint8List cke, int kind, Uint8List value})>[];
+      do {
+        more = it.moveNext();
+        if (more) window.add(it.current);
+      } while (more && window.length < readaheadWindow);
+      _checkSlot();
+      final values = vlog.readWindow([
+        for (final r in window)
+          if (r.kind == ValueKind.vlog) VlogPointer.decode(r.value),
+      ], tails);
+      var v = 0;
+      for (final r in window) {
+        _checkSlot();
+        yield (
+          cke: r.cke,
+          value: r.kind == ValueKind.vlog
+              ? values[v++]
+              : _resolveKind(r.kind, r.value),
+        );
+      }
+    }
+  }
+
+  void _checkSlot() => multiproc
+    ?..beatIfDue()
+    ..checkSlot();
+
+  /// [scanTree]'s rows with their values as the index holds them.
+  Iterable<({Uint8List cke, int kind, Uint8List value})> _scanRows(
+      int treeId, KeyRange? range, Snapshot? at, bool keysOnly) sync* {
     _checkReader();
     final ceiling = at?.seq;
     final lower = userKeyPrefix(treeId, range?.lower ?? Uint8List(0));
@@ -2680,16 +2719,18 @@ final class Engine {
       if (rangeDeletes.seqAt(userKey) > entrySeq) continue;
       if (keysOnly) {
         // 04 §6.7 range-delete accounting: expired entries still count.
-        yield (cke: Uint8List.sublistView(userKey, 4), value: Uint8List(0));
+        yield (
+          cke: Uint8List.sublistView(userKey, 4),
+          kind: ValueKind.inline,
+          value: Uint8List(0),
+        );
         continue;
       }
       if (expiry != null && expiry <= nowMs) continue;
-      multiproc
-        ?..beatIfDue()
-        ..checkSlot();
       yield (
         cke: Uint8List.sublistView(userKey, 4),
-        value: _resolveKind(valueKind, value),
+        kind: valueKind,
+        value: value,
       );
     }
   }

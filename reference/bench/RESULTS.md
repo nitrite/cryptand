@@ -442,6 +442,10 @@ After F-311 and F-312 (12-26, same machine, beside the soak):
 | Rust | 10^6 | 1.08x | 0.080 |
 | Java | 3x10^5 | 1.05x | 0.033 |
 | Java | 10^6 | 1.05x | 0.058 |
+| Java | 3x10^6 | 1.09x | 0.079 |
+
+Dart's query scan (`scanTree`, not the bench's `scanDocuments`) after F-313, same 600-byte workload, value pages only: 1.01x at 2x10^4,
+1.03x at 10^5.
 
 The misses were F-311 (R, J) and F-312 (R). Dart is not like for like: it reads through a 256-page cache, compacts after every N updates,
 and its documents compress to about 280 bytes. Not run at 40 GB: Rust's and Dart's benches hold every row in memory.

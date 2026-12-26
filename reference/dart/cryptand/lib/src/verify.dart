@@ -30,6 +30,7 @@ import 'cow.dart';
 import 'errors.dart';
 import 'security.dart';
 import 'engine.dart';
+import 'filter.dart';
 import 'manifest.dart';
 import 'segment.dart';
 import 'vlog.dart';
@@ -120,7 +121,7 @@ final class _FileOrder {
   _FileOrder(this.vlog);
 
   final ValueLog vlog;
-  final _held = <VlogPointer>[];
+  final _held = <(VlogPointer, int keyHash)>[];
 
   /// Where the last pointer into each segment ended: one at or just after it
   /// is read ahead by the disk.
@@ -134,28 +135,29 @@ final class _FileOrder {
   /// The most read at once (one record may be longer).
   static const _chunk = 1 << 20;
 
-  /// Holds [p] back, or returns false for the caller to read it now.
-  bool hold(VlogPointer p) {
+  /// Holds the pointer of [key] back, or returns false for the caller to read
+  /// it now.
+  bool hold(VlogPointer p, Uint8List key) {
     if (!vlog.segments.containsKey(p.segmentId)) return false;
     final end = _ends[p.segmentId];
     _ends[p.segmentId] = p.offset + p.len;
     if (end != null && p.offset >= end && p.offset < end + _gap) return false;
-    _held.add(p);
+    _held.add((p, cfh64(key)));
     if (_held.length == _most) check();
     return true;
   }
 
   /// Reads and forgets every held pointer; throws [_HeldFailed] on a bad one.
   void check() {
-    _held.sort((a, b) => a.segmentId != b.segmentId
-        ? a.segmentId.compareTo(b.segmentId)
-        : a.offset.compareTo(b.offset));
+    _held.sort((a, b) => a.$1.segmentId != b.$1.segmentId
+        ? a.$1.segmentId.compareTo(b.$1.segmentId)
+        : a.$1.offset.compareTo(b.$1.offset));
     var i = 0;
     while (i < _held.length) {
-      final first = _held[i];
+      final first = _held[i].$1;
       var to = first.offset, n = i;
       while (n < _held.length) {
-        final p = _held[n];
+        final p = _held[n].$1;
         final end = p.offset + p.len;
         if (p.segmentId != first.segmentId ||
             p.offset > to + _gap ||
@@ -166,12 +168,15 @@ final class _FileOrder {
         n++;
       }
       try {
-        vlog.segments[first.segmentId]!
-            .checkRun(_held.sublist(i, n), crypto: vlog.crypto);
+        final recs = vlog.segments[first.segmentId]!.readRun(
+            [for (var j = i; j < n; j++) _held[j].$1],
+            crypto: vlog.crypto);
+        for (final rec in recs) {
+          if (cfh64(rec.key) != _held[i++].$2) throw const _HeldFailed();
+        }
       } on Exception {
         throw const _HeldFailed();
       }
-      i = n;
     }
     _held.clear();
   }
@@ -552,7 +557,14 @@ extension EngineVerify on Engine {
       if (rec.valueKind == ValueKind.vlog) {
         try {
           final ptr = VlogPointer.decode(rec.value);
-          if (!(order?.hold(ptr) ?? false)) vlog.readValue(ptr);
+          final key = Uint8List.sublistView(k, 4, k.length - 9);
+          if (!(order?.hold(ptr, key) ?? false) &&
+              compareKeys(vlog.readRecord(ptr).key, key) != 0 &&
+              vlog.segments.containsKey(ptr.segmentId)) {
+            f.add(Finding('11.8', // F-314
+                'VLOG record at $ptr stores a different key than entry $n',
+                segmentId: ref.segmentId));
+          }
         } on _HeldFailed {
           rethrow;
         } on Exception catch (e) {

@@ -200,6 +200,48 @@ void main() {
     expect(e.verifyStructure().of(FindingClass.corruption), hasLength(1));
   });
 
+  test('F-313: a scan reads values in sorted windows, each page about once', () async {
+    final rnd = Random(313);
+    final e = Engine();
+    final want = <int, Uint8List>{};
+    for (var i = 0; i < 8 * 500; i++) {
+      final k = i ~/ 500 + i % 500 * 8;
+      // Every tenth value stays in the index; the last run in the memtable.
+      want[k] = Uint8List.fromList(
+          [for (var j = 0; j < (i % 10 == 0 ? 9 : 600); j++) rnd.nextInt(256)]);
+      await e.put(t, CNitriteId(k), want[k]!);
+      if (i == 3499) await e.flush();
+    }
+    final pages = e.vlog.segments.values
+        .fold(0, (a, s) => a + s.bytes ~/ e.pageSize + 1);
+    e.vlog.resetCounters();
+    var n = 0;
+    for (final r in e.scanTree(t)) {
+      expect(r.value, want[n++]);
+    }
+    expect(n, 4000);
+    expect(e.vlog.valuePageReads, lessThanOrEqualTo(pages * 23 ~/ 20));
+  });
+
+  test('F-314: verify names a value-log record that stores another key', () async {
+    final e = Engine();
+    // Backwards, so verify holds the pointers for file order.
+    for (var i = 0; i < 1000; i++) {
+      await e.put(t, CNitriteId(999 - i), big(i & 255));
+    }
+    await e.flush();
+    expect(e.verifyStructure().findings, isEmpty);
+    // A whole valid record over its neighbour of the same length.
+    final seg = e.vlog.segments.values.first;
+    final (p, _) = seg.recordAt(VlogSegment.dataOffset);
+    final (q, _) = seg.recordAt(p.offset + p.len);
+    expect(q.len, p.len);
+    final base = seg.startPage * e.pageSize;
+    e.store.writeAt(base + q.offset, e.store.readAt(base + p.offset, p.len));
+    expect(e.verifyStructure().findings.map((f) => f.message),
+        contains(contains('stores a different key')));
+  });
+
   test('F-309: overlapping range deletes match the model, scans and compaction', () async {
     // Nested, overlapping and touching ranges in two trees; the range deletes
     // go in the same pass, so a row kept in error shows.

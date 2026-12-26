@@ -459,9 +459,41 @@ final class VlogSegment {
     return rec;
   }
 
+  /// The value at [ptr], which spans pages [first] to [last], given what is
+  /// known of the first one; with the pages read and the last one's bytes.
+  (Uint8List, int, Uint8List) _readPages(VlogPointer ptr, int first, int last,
+      Uint8List? tail, VlogCrypto? crypto) {
+    final written = dataOffset + bytes, to = ptr.offset + ptr.len;
+    if (ptr.offset < dataOffset || to > written) {
+      throw CorruptionException(
+          'VLOG pointer $ptr resolves past the durable watermark');
+    }
+    final start = first * pageSize;
+    var buf = tail ?? Uint8List(0);
+    var pages = 0;
+    if (start + buf.length < to) {
+      final have = start + buf.length;
+      final whole = (last + 1) * pageSize;
+      final end = whole < written ? whole : written;
+      buf = (BytesBuilder(copy: false)
+            ..add(buf)
+            ..add(store.readAt(_base + have, end - have)))
+          .takeBytes();
+      pages = last + 1 - have ~/ pageSize;
+    }
+    final at = ptr.offset - start;
+    final rec =
+        _decode(ptr, Uint8List.sublistView(buf, at, at + ptr.len), crypto);
+    if (rec.value.length != ptr.rawLen) { // 04 §6.4
+      throw CorruptionException('VLOG pointer $ptr says ${ptr.rawLen} value '
+          'bytes, the record holds ${rec.value.length}');
+    }
+    return (rec.value, pages, buf.sublist((last - first) * pageSize));
+  }
+
   /// F-310: reads every record of [run], pointers into this segment sorted by
   /// offset, with one read over all of them; throws if one is damaged.
-  void checkRun(List<VlogPointer> run, {VlogCrypto? crypto}) {
+  List<VlogRecord> readRun(List<VlogPointer> run, {VlogCrypto? crypto}) {
     final from = run.first.offset;
     var to = from;
     for (final p in run) {
@@ -472,6 +504,7 @@ final class VlogSegment {
           'a VLOG pointer into segment $id resolves past the durable watermark');
     }
     final buf = store.readAt(_base + from, to - from);
+    final out = <VlogRecord>[];
     for (final p in run) {
       final at = p.offset - from;
       final rec = _decode(p, Uint8List.sublistView(buf, at, at + p.len), crypto);
@@ -479,7 +512,9 @@ final class VlogSegment {
         throw CorruptionException('VLOG pointer $p says ${p.rawLen} value '
             'bytes, the record holds ${rec.value.length}');
       }
+      out.add(rec);
     }
+    return out;
   }
 
   /// Nonce counter, tree_id, seq, rflags, tag and crc32c around no plaintext.
@@ -885,13 +920,17 @@ final class ValueLog {
   /// in value order, so sorting a window is a no-op and disabling it changed
   /// nothing: `no readahead` measured exactly the same 0.100 v/row as
   /// `all three on`. A control that cannot fail measures nothing.
-  Uint8List readValue(VlogPointer ptr, {bool coalesce = true}) {
+  Uint8List readValue(VlogPointer ptr, {bool coalesce = true}) =>
+      readRecord(ptr, coalesce: coalesce).value;
+
+  /// [readValue] with the key stored beside the value.
+  VlogRecord readRecord(VlogPointer ptr, {bool coalesce = true}) {
     valueReads++;
     final seg = segments[ptr.segmentId] ?? retired[ptr.segmentId]?.$1;
     if (seg == null) {
       throw CorruptionException('no value-log segment ${ptr.segmentId}');
     }
-    final (treeId: _, seq: _, key: _, :value) = seg.read(ptr, (page) {
+    return seg.read(ptr, (page) {
       if (!coalesce) {
         valuePageReads++;
         return;
@@ -899,7 +938,38 @@ final class ValueLog {
       final key = ptr.segmentId * 1000000 + page;
       if (!_cache.touch(key, cachePages)) valuePageReads++;
     }, crypto: crypto);
-    return value;
+  }
+
+  /// 04 §8.1: the values of [ptrs], in their order, read sorted by
+  /// `(segment, offset)` with records of one page sharing a read.
+  ///
+  /// [tails] keeps the page each record ended in, `(segment, page)` to its
+  /// written bytes, for the caller's next window (F-311).
+  List<Uint8List> readWindow(
+      List<VlogPointer> ptrs, Map<(int, int), Uint8List> tails) {
+    final order = List.generate(ptrs.length, (i) => i)
+      ..sort((a, b) => ptrs[a].segmentId != ptrs[b].segmentId
+          ? ptrs[a].segmentId.compareTo(ptrs[b].segmentId)
+          : ptrs[a].offset.compareTo(ptrs[b].offset));
+    final old = {...tails};
+    tails.clear();
+    final out = List.filled(ptrs.length, Uint8List(0));
+    for (final i in order) {
+      final p = ptrs[i];
+      final seg = segments[p.segmentId] ?? retired[p.segmentId]?.$1;
+      if (seg == null) {
+        throw CorruptionException('no value-log segment ${p.segmentId}');
+      }
+      final first = p.offset ~/ pageSize;
+      final last = (p.offset + p.len - 1) ~/ pageSize;
+      final tail = tails.remove((p.segmentId, first)) ?? old[(p.segmentId, first)];
+      final (value, pages, end) = seg._readPages(p, first, last, tail, crypto);
+      valueReads++;
+      valuePageReads += pages;
+      out[i] = value;
+      tails[(p.segmentId, last)] = end;
+    }
+    return out;
   }
 
   /// Live segments, the number a key-ordered scan interleaves.
