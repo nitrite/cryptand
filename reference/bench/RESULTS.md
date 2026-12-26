@@ -414,6 +414,27 @@ Patho at 10^6, 8 workloads, `bad=0`, all sound. Total wall, 1.0 (72e7823) to now
 (Rust 47 to 4.5 s, Java 2.4 to 8.9 s, Dart 112 to 5.2 s), so the reason for Rust's and Java's slower totals is not established.
 Peak footprint over all 8 in one process: Rust 680 MB, Java 649 MB (`-Xmx512m`, was 4.4 GB), Dart 422 MB.
 
+## 12. Aged scan (11 §6, PLAN N6), 12-26
+
+N documents of 600 random bytes (Dart: the bench's own documents), a full scan, 10xN random updates, the scan again. Pages read, not
+time; run on f57c575 beside the N7 soak. Limits under review: 1.5x and 0.3.
+
+| | N | aged/fresh | value reads per row |
+|---|---|---|---|
+| Rust | 2x10^4 | 1.33x | 0.084 |
+| Rust | 10^5 | 1.42x | 0.101 |
+| Rust | 3x10^5 | **1.52x** | 0.109 |
+| Rust | 10^6 | **1.72x** | 0.130 |
+| Java | 2x10^4 | 1.09x | 0.008 |
+| Java | 3x10^5 | 1.41x | 0.035 |
+| Java | 10^6 | **1.77x** | 0.066 |
+| Java | 3x10^6 | **3.19x** | 0.186 |
+| Dart | 2x10^4, 10^5 | 0.98x | 0.061 |
+| Dart | 10^6 | 0.97x | 0.061 |
+
+The misses are F-311 (R, J) and F-312 (R). Dart is not like for like: it reads through a 256-page cache, compacts after every N updates,
+and its documents compress to about 280 bytes. Not run at 40 GB: Rust's and Dart's benches hold every row in memory.
+
 ## Running it
 
 ```bash
