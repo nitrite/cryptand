@@ -191,9 +191,9 @@ project's own history of flaky timing guards.
   density figure in §6 is costed against. A smaller document would flatter the
   name dictionary and understate decode work; a larger one would do the
   reverse.
-- **The same profile in all three**: `desktop`, so `vlog_min` is 256 B and
-  values are separated. `mobile` inlines them and measures a different engine;
-  it is a separate run, not a footnote.
+- **The same profile in all three**: `desktop`. Every profile separates values
+  over 64 bytes, but `mobile`'s page, cache and segment sizes differ enough to
+  need a run of their own.
 
 ## A companion, for a cost this suite is the wrong shape to see
 

@@ -80,13 +80,13 @@ write-ahead log.
 ```
   many writer threads → sharded memtables
         │                              │
-        │ keys + 16-byte pointers      │ values ≥ vlog_min, written ONCE,
+        │ keys + 16-byte pointers      │ values > 64 B, compressed,
         ▼                              ▼ straight to the device
    L0  [seg][seg][seg][seg]        ┌──────────────────┐
    L1  [seg]…[seg]   TIERED        │   VALUE LOG      │
    L2  [seg]…[seg]   TIERED        │  append-only,    │
-   Lmax [seg][seg]   LEVELLED      │  heat-grouped,   │
-                     DISJOINT      │  liveness-GC'd   │
+   Lmax [seg][seg]   LEVELLED      │  two streams,    │
+                     DISJOINT      │  space-budgeted  │
                                    └──────────────────┘
                                      compaction NEVER rewrites a value
 ```
@@ -95,22 +95,19 @@ Seven decisions, in `design/architecture.md`:
 
 0. **One engine, four device profiles.** `mobile`, `tablet`, `desktop`,
    `server` — a named set of superblock constants that changes how a writer
-   behaves and nothing about how a file is read. On `mobile`, `vlog_min` sits at
-   its ceiling (a quarter page, 1024 B) so documents stay inline and a point read
-   is one I/O, because write amplification is a server problem and 400 µs of UFS
-   latency is a phone problem. A file moves between profiles by ordinary
-   compaction.
-1. **Values are written once and never re-merged.** Everything at or above
-   `vlog_min` — 256 B on `desktop`, 1024 B on `mobile`, and never more than a
-   quarter page — goes to an append-only value log; the tree holds a 16-byte
-   pointer. Compaction rewrites ~6 % of the data, not 100 %.
+   behaves and nothing about how a file is read. A file moves between profiles by
+   ordinary compaction.
+1. **Compaction never rewrites a value.** Every value over 64 bytes goes to an
+   append-only value log, compressed unless the file is encrypted; the tree holds
+   a 16-byte pointer. Only collection moves a value, to keep the file within
+   1.75× the live data.
 2. **There is no write-ahead log.** The value-log record *is* the durability
    record. Conventional LSMs write every record twice before it is even
    queryable — Fjall's own accounting is three writes per item.
 3. **Lazy levelling.** Tiered upper levels for cheap writes; a disjoint levelled
    last level for cheap scans and bounded space.
-4. **Writers do not share an append stream.** *N* writers drive *N* independent
-   append streams. The only global serialization point is one `fetch_add`.
+4. **Writers share no buffer, lock or log.** Each reserves its own byte range
+   with one `fetch_add` and writes into it; a commit group shares one barrier.
 5. **Everything is immutable.** Segments are bulk-built and written once, so
    there are no page latches, snapshots are free, and no crash at any durability
    setting can produce an unopenable file.
@@ -153,7 +150,8 @@ RocksDB and PalDB; Dart against Hive; and the three implementations against each
 other. Run them with [`reference/bench/run_compare.sh`](reference/bench/run_compare.sh)
 and [`reference/bench/run_xlang_crud.sh`](reference/bench/run_xlang_crud.sh).
 
-The short answer, at 20 000 documents on one machine:
+The short answer, at 20 000 documents on one machine. This table is from
+September, on the 1.x engine, and was not repeated on Cryptand 2:
 
 | | leads | loses |
 |---|---|---|
@@ -165,39 +163,38 @@ The short answer, at 20 000 documents on one machine:
 On file size, Rust and Java end the same workload at the same byte count after
 `shrink()`, and Dart within 32 pages of them.
 
-### The predictions this replaces
+### Sustained random overwrites, 40 GB
 
-`design/performance-model.md` does the arithmetic. These were written before any
-of the above was measured, and are kept because a prediction that is never
-checked against a number is worth nothing:
+Measured on an M1 with 16 GB, 1000-byte random values, three times the dataset in
+overwrites ([`RESULTS.md`](reference/bench/RESULTS.md) §9, §13):
 
-| | claim |
-|---|---|
-| **Sustained random writes ≫ RAM** | **1.4–1.6× fewer device bytes than Fjall; 4–9× fewer than RocksDB as `nitrite-rocksdb-adapter` configures it.** Write amplification ≈ 2.2× against Fjall's ≈ 3.3× and RocksDB's ≈ 20×. The margin over Fjall is almost exactly the write-ahead log it writes and Cryptand does not. |
-| **Write concurrency** | **≥ 2× RocksDB and ≥ 3× Fjall at 16 writer threads.** Fjall as `nitrite-rust` uses it is literally single-writer; RocksDB funnels every writer through one WAL. |
-| Paged scans | Rust's measured 40.4× penalty collapses to ~1.0×, because the cause — re-descending from the root per row — is fixed by requiring cursors |
-| Projected reads | ≥ 3× MVStore, ≥ 2× Fjall; ≥ 5× on key-only index scans, which never touch the value log |
-| File size | ≤ 0.6× MVStore, ≤ 0.8× Fjall |
-| Memory | bounded by a configured budget; Hive's grows linearly with key count |
+| | bytes written per logical byte | file at the end | wall |
+|---|---:|---:|---:|
+| Cryptand, Rust | 2.06 | 69.5 GB | 3 504 s |
+| Cryptand, Java | 1.88 | 69.4 GB | 8 684 s |
+| Cryptand, Dart | 1.98 | 69.3 GB | 10 660 s |
+| RocksDB | 5.45 | 93 GB | **1 602 s** |
+
+So Cryptand writes 2.6 to 2.9 times fewer bytes and keeps a smaller file, and
+RocksDB is at least twice as fast. Fjall did not complete the run. The earlier
+predictions, and which of them held, are in
+[`design/performance-model.md`](design/performance-model.md) §11.
 
 ### And what it costs
 
-Stated up front rather than buried, after two rounds of attacking them:
-
 | | |
 |---|---|
-| **Space amplification** | ~1.5× on desktop against leveled RocksDB's ~1.2× (~1.2× on `mobile`). Bounded and tunable; the real remaining cost. |
-| Opening an encrypted database | ~250 ms on a phone, ~500 ms on a desktop, once — Argon2id, deliberately. Throughput is unaffected: XChaCha20 outruns every storage device Nitrite runs on. |
-| **Implementation complexity** | The largest genuine cost, and it is paid three times. Mitigated by reduced write profiles, but it does not go away. |
-| Point read of a whole document | 2 I/Os on desktop/server, **1 on mobile and tablet** |
+| **Speed under sustained overwriting** | 2.2× (Rust) to 6.7× (Dart) RocksDB's time, above. |
+| **Space amplification** | Up to 1.75× the live data, a rule the engine enforces. |
+| **Memory** | 191–197 MB in Rust, 234–263 in Dart, 354–380 in Java for the run above; the goal is 160. |
+| Opening an encrypted database | Argon2id, once, deliberately: 405 ms with the phone's parameters and 2.2 s with the desktop's, in pure Dart on a laptop. |
+| **Implementation complexity** | The largest genuine cost, and it is paid three times. |
+| Point read of a whole document | 2 I/Os, in every profile. |
 | Write p99 | compaction exists; paced, and bounded by a specified backpressure curve |
-| Scan of documents | **structurally clustered**, enforced by a mandatory aged-scan test |
+| Scan of documents after heavy updating | at most 1.09× the reads of a fresh scan, up to 3×10⁶ documents |
 
-The full accounting — every property the design touched, the **eight
-mis-specifications** the two analysis rounds uncovered, and the **fourteen
-specification defects** a third, independent review pass found in the written
-chapters — is [`design/tradeoff-analysis.md`](design/tradeoff-analysis.md)
-(§8 and §8.1).
+The full accounting is [`design/tradeoff-analysis.md`](design/tradeoff-analysis.md);
+its §8 is the history of the defects found on the way.
 
 ## Documents
 
@@ -272,7 +269,8 @@ landed and is in all three implementations, with the conformance corpus
 regenerated: the authenticated `CONVERTING` flag (F-127, 14 §8.3), child
 pages bound to the nonce their parent records (F-128, 14 §5.5), and every
 encrypted segment page carrying its head's `commit_id` (F-188, 04 §2.1). The
-format is still **CFF v1.0**.
+format is now **CFF 2.0**, with one value log held to a space budget and values
+compressed by default; no 1.x file was ever published.
 
 The round-trip gate of `spec/11-conformance.md` §6,
 [`reference/conformance/interop/run.sh`](reference/conformance/interop/run.sh),
@@ -292,7 +290,7 @@ the security pass in [`reference/HARDENING.md`](reference/HARDENING.md).
 
 | | predicted | measured |
 |---|---|---|
-| **P8** aged scan | ≤ 1.5×, v/row < 0.3 | **1.00×** / 0.100 at 2×10⁴ and 2×10⁵ documents, **1.04×** / 0.104 at **10⁶** — after adding cold-tier collection, then after fixing when it is triggered |
+| **P8** aged scan | ≤ 1.5×, v/row < 0.3 | at most **1.09×** / 0.080, up to 10⁶ documents in Rust, 3×10⁶ in Java and 10⁵ in Dart |
 | **P10** read tail | p99 ≤ 2, p99.9 ≤ 3 | **p99 1, p99.9 1–2** from 10⁴ to 2×10⁵ documents — but only with §4's early exit, and it is the *filter* rather than range partitioning that delivers it |
 | **P5** paged scan | 1.0–1.2× | **1.07×**, with the `nitrite-rust` defect reproduced at 15.7× |
 | **P1** height ≤ 4 below | 613 M docs | **619 M**, interior 1.88 MiB per 10⁷ |
@@ -301,10 +299,7 @@ the security pass in [`reference/HARDENING.md`](reference/HARDENING.md).
 | **P4** mechanism | ~10× for a projection | **11.1×** one field, 6.5× two |
 | **P3** write concurrency | near-linear to 8–16 threads | **14.8×** at 32 writer threads with p50 flat — but **only in a durable mode**; without the barrier it peaks at two threads, and that number measures the host's write path, not this design |
 
-**P2, partly measured** (write amplification on 40 GB of random overwrites,
-`reference/bench/RESULTS.md` §9): with 4 KB values in the value log Cryptand
-writes **2.32×** the logical bytes, as predicted, but the fjall and RocksDB runs
-for that row did not finish. With 1000 B values, which stay inline, it
-**misses**: 9.56× against RocksDB's 5.45×. Every other figure in `design/`
-remains an analytic prediction, labelled as such, with the measurement that
-would confirm or refute it.
+**P2, measured** (write amplification on 40 GB of random overwrites, above): the
+predicted 4–9× fewer bytes than RocksDB came out as 2.6–2.9×, and the prediction
+that speed would follow is refuted. Every figure in `design/` that cites no
+measurement is an analytic prediction.

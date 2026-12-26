@@ -1,7 +1,9 @@
 # Cryptand — engine architecture
 
 Non-normative. The binding contract is `spec/`. This document explains *why* the
-format looks the way it does, and how an implementation is expected to run.
+format looks the way it does, and how an implementation is expected to run. It
+describes CFF 2.0; the 1.x design (value-log tiers, promotion, heat classes,
+locality debt) is in git history and in `design/tradeoff-analysis.md` §8.
 
 ---
 
@@ -15,16 +17,17 @@ format looks the way it does, and how an implementation is expected to run.
    │  memtable shard 0 … shard S-1   (sharded, concurrent)          │
    └──────────────────────────────────────────────────┘
         │                                    │
-        │ keys + 16-byte pointers            │ values ≥ vlog_min, written ONCE,
-        │                                    │ straight to the device
-        ▼ flush: bulk-build a segment        ▼
+        │ keys + 16-byte pointers            │ values > inline_max (64 B),
+        │                                    │ compressed, straight to the device
+        ▼ flush: bulk-build one segment      ▼
    L0  [seg][seg][seg][seg]  overlapping   ┌────────────────────────┐
    ───────────────────────────────────     │  VALUE LOG             │
-   L1  [seg]…[seg]           TIERED        │  append-only segments  │
-   L2  [seg]…[seg]           TIERED        │  grouped by heat class │
-   …                                       │  GC'd by liveness      │
-   Lmax [seg][seg][seg][seg] LEVELLED,     └────────────────────────┘
-                             DISJOINT               ▲
+   L1  [seg]…[seg]           TIERED        │  WRITE stream          │
+   L2  [seg]…[seg]           TIERED        │  SURVIVOR stream       │
+   …                                       │  collected to a space  │
+   Lmax [seg][seg][seg][seg] LEVELLED,     │  budget                │
+                             DISJOINT      └────────────────────────┘
+                                                    ▲
                                                     └── compaction NEVER
                                                         rewrites a value
 
@@ -35,7 +38,7 @@ format looks the way it does, and how an implementation is expected to run.
    is the database. That is the entire recovery procedure.
 ```
 
-## 2. The seven decisions
+## 2. The decisions
 
 ### 2.0 One engine, four profiles
 
@@ -49,50 +52,40 @@ the profile name.
 | | `mobile` | `tablet` | `desktop` | `server` |
 |---|---|---|---|---|
 | `page_size` | 4 KiB | 4 KiB | 8 KiB | 16 KiB |
-| `vlog_min` (≤ `page_size`/4) | **1024** | 1024 | 256 | 256 |
+| `inline_max` | 64 | 64 | 64 | 64 |
+| file size bound, % of live | 175 | 175 | 175 | 175 |
 | memtable shards | 1 | 2 | 8 | 32 |
 | `overlap_bound` | 1 | 2 | 2 | 3 |
 | compaction | idle / charging only | idle-preferred | continuous, paced | continuous, paced |
 | foreground stall budget | **8 ms** | 8 ms | 25 ms | 100 ms |
 
-The `mobile` choice is the interesting one. Key–value separation buys write
-amplification, and write amplification is a server problem: a phone-scale
-database writes single-digit megabytes a day. Spending an extra 400 µs of UFS
-random read on every document fetch to save traffic nobody notices is the wrong
-trade, so on `mobile` `vlog_min` sits at its ceiling — a quarter page, 1024 B at
-4 KiB pages — documents stay **inline**, and a point read is one I/O.
+Every profile separates values over 64 bytes. CFF 1.x kept documents inline on
+`mobile` to save one random read per fetch. CFF 2.0 gives that read up for lower
+write amplification and a bounded file, which on a phone also means less flash
+wear (`spec/12-profiles.md` §2.1, §2.5). The format still allows any
+`inline_max` up to a quarter page.
 
 A file moves between profiles by ordinary compaction — a Flutter app writes a
 `mobile` database, a desktop tool calls `set_profile(desktop)`, and it
 reorganises itself for the machine it is now on. No export, no import, no moment
 where the data is unreadable.
 
-### 2.1 Values are written once and never re-merged
+### 2.1 Compaction never rewrites a value
 
-Every value at or above `vlog_min` goes straight into an append-only **value
-log** and the tree stores a 16-byte pointer; compaction merges keys and pointers
-only. `vlog_min` is 256 B on `desktop` and `server`, and 1024 B — the largest a
-leaf cell can hold at a 4 KiB page — on `mobile` and `tablet`, where the point of
-the setting is the opposite one: keep documents *in* the tree so a point read is
-one I/O (§2.0).
+Every value longer than `inline_max` (64 B) goes straight into an append-only
+**value log**, LZ4-compressed unless the file is encrypted, and the tree stores a
+16-byte pointer. Compaction merges keys and pointers only. A value is written
+again only if collection (§2.4) moves it.
 
-This is the largest lever on sustained random-write cost, and it is worth being
-precise about why. For a 500-byte document, the merged footprint is ~24 bytes of
-key and pointer against 524 bytes of logical record — **4.6 %**. Whatever write
-amplification the sorted structure has, the value does not pay it. A leveled LSM
-that merges values at amplification 20 writes 10 KB to store that document; here
-the value is written once, and the key index pays 20 × 24 B = 480 B.
+This is the largest lever on sustained random-write cost. An index entry is
+about 33 bytes, whatever the document's size, so the merged bytes follow the
+**key** size and not the record size. Measured at 40 GB of random 1000-byte
+values (`reference/bench/RESULTS.md` §13): user values cost 1.02x the logical
+bytes, collection 0.45x, the key index 0.45x and the internal trees 0.12x, 2.06x
+in all. The same workload with the values inline cost 9.56x in 1.x (§9 there).
 
-Fjall separates values too, but *above a threshold*, which is tuned for large
-blobs. On `desktop` and `server` Cryptand separates far more aggressively —
-almost every document — because the point is not to keep big values out of the
-tree, it is to keep the merged bytes proportional to the **key** size rather than
-the record size. On `mobile` it deliberately does the opposite; §2.0 is where
-that argument is made, and the point of putting `vlog_min` in the superblock is
-that the same format serves both.
-
-The bill comes due as scan locality and garbage collection, which is what §2.4
-is about.
+The bill comes due as garbage collection, a second read per document, and scan
+locality. §2.4 and §3 are about those.
 
 ### 2.2 There is no write-ahead log
 
@@ -114,77 +107,73 @@ one. O(1) in database size.
 
 | level | policy | why |
 |---|---|---|
-| L0 | overlapping | one segment per memtable-shard flush; no merge work at all |
+| L0 | overlapping | one segment per memtable flush; no merge work at all |
 | L1 … Lmax−1 | **tiered** | write amplification proportional to the *number of levels*, not to the fanout |
-| Lmax | **levelled, disjoint** | ~90 % of the data lives here; levelling recovers bounded space amplification and a scan that touches one segment per level |
+| Lmax | **levelled, disjoint** | most of the data lives here; levelling recovers bounded space amplification and a scan that touches one segment per level |
 
 Pure levelling costs ≈ `fanout × levels` in write amplification. Pure tiering
-costs ≈ `levels` but wrecks point lookups, scans and space. Lazy levelling —
-tiering everywhere except the biggest level — takes tiering's write cost and
-levelling's read and space cost, because the biggest level is where both the data
-and the read cost actually are.
+costs ≈ `levels` but wrecks point lookups, scans and space. Lazy levelling takes
+tiering's write cost and levelling's read and space cost, because the biggest
+level is where both the data and the read cost actually are.
 
-With `fanout = 8` and four levels: **key-index write amplification ≈ 12**, against
-a leveled LSM's 30–40. Multiply by the 4.6 % key ratio from §2.1 and it
-contributes ≈ **0.55×** of the logical data. That number is the whole argument.
+Which compaction runs next is normative in CFF 2.0 (`spec/04-segments.md` §5.4),
+so the same operations give the same levels in every implementation.
 
-### 2.4 Two value-log tiers, and clustering for free
+### 2.4 One value log, two streams, one space budget
 
-Key–value separation has one serious weakness: **scan locality**. Values
-adjacent in key order end up scattered on disk, and a full scan degrades as data
-ages — silently, over months. Making a background pass "SHOULD re-sort them" is
-a weak answer to that.
+| stream | written by | order within a segment |
+|---|---|---|
+| **WRITE** | the write path | commit order |
+| **SURVIVOR** | collection | key order, per collection job |
 
-The value log is therefore built in two tiers:
+A record that survives a collection is probably long-lived. Writing survivors
+apart keeps short-lived and long-lived data out of each other's segments, which
+makes collection cheaper under skew, and leaves key-ordered runs for scans.
 
-| tier | written by | ordered by | liveness |
-|---|---|---|---|
-| **HOT** | the write path, grouped by heat class | insertion | low — most records die or are promoted |
-| **COLD** | last-level compaction, bulk writers, cold GC | **key** | high |
+**Collection keeps the whole file under a budget**: 1.75x the live uncompressed
+bytes plus three value-log segments, a MUST. It picks the segment with the best
+return for its age, copies its live records out in key order, and frees it. The
+counters it picks by are exact: a write that replaces a record subtracts it in
+the same commit, and `verify` recomputes them.
 
-**Promotion happens during last-level compaction, which already walks keys in
-sorted order.** Appending each surviving value as the merge passes over it
-therefore produces a key-clustered cold log **by construction, at no extra
-cost** — the sort had to happen anyway. Since the last level holds most of the
-data, most scanned bytes are clustered and a scan's value reads are sequential.
+**The budget is the knob between space and writes.** In P2 at 4 GB, 150 % costs
+2.27x write amplification, 175 % 1.70x and 200 % 1.48x.
 
-Three things make it enforceable rather than hopeful: promotion is a MUST;
-`locality_debt` — live bytes in unclustered segments — is a **bounded** MUST
-(20 %); and cursors MUST read ahead in pointer order. An aged-scan conformance
-test enforces all three.
+**Scans stay local without a rule of their own.** 1.x bounded locality with a
+second tier, promotion and a debt limit, and many of its bugs were there
+(F-235 to F-251). In 2.0 locality follows from key-ordered survivors, plus
+cursors that MUST read values in file order within a window. After 10x random
+updates a scan reads at most 1.09x the pages of a fresh one (RESULTS §12).
 
-GC gets cheaper as a side effect. Hot segments die almost entirely and are cheap
-to reclaim; cold segments run at high liveness and rarely need collecting at
-all. Total value-side cost works out slightly *below* a single mixed log — and
-clustered.
-
-### 2.5 Writers do not share an append stream
-
-This is the write-concurrency answer, and it is structural rather than a tuning
-knob.
+### 2.5 Writers share no buffer, lock or log
 
 A conventional LSM funnels every writer through one WAL file. Writers contend on
-that file's offset and on the group-commit leader, so throughput plateaus a few
-threads in and a single append stream cannot saturate a modern NVMe device.
+that file's offset and on the group-commit leader.
 
-Cryptand has no WAL, so there is nothing central to funnel through:
+Cryptand has no WAL. What writers do share is cheap:
 
 | shared thing | cost |
 |---|---|
-| `next_seq` | one `fetch_add`, ~20 ns even at 64 threads |
-| the writer's *own* value-log segment tail | one `fetch_add`; different writers, different segments, zero sharing |
+| `next_seq` | one `fetch_add`: 11 ns at one thread, 60 ns at 64 |
+| the WRITE stream's tail | one `fetch_add` to reserve a byte range, then a `pwrite` to it; no two writers touch the same bytes |
 | memtable shard | independent per shard, chosen by key hash |
-| manifest publish | a microsecond-scale critical section, once per flush or compaction — not per write |
+| committer | one thread, amortized over a commit group |
 
-*N* writers therefore drive *N* independent append streams into the device.
-Atomicity does not suffer: a batch becomes visible when `visible_seq` in the
-superblock passes its sequence range, and the committer advances that watermark
-only when every byte of the batch — across every value-log segment and every
-memtable shard it touched — is durable. There is no commit record and no
-two-phase protocol. The watermark *is* the commit.
+A batch becomes visible when `visible_seq` in the superblock passes its sequence
+range, and the committer advances that watermark only when every byte of the
+batch is durable. There is no commit record and no two-phase protocol. The
+watermark *is* the commit.
 
-Compaction is likewise parallel: jobs on disjoint key ranges run concurrently,
-because segments are immutable and outputs are new extents.
+**What this buys is group commit, not parallel device writes.** With `sync`, one
+barrier covers the whole group: 14.8x from 1 to 32 threads in the write-protocol
+prototype, about 8x at 16 threads in Java. Without a barrier, macOS/APFS does not
+get faster with more threads, whatever the file layout
+(`spec/10-transactions.md` §2.1, RESULTS §6).
+
+**Maintenance is one loop.** Flush, compaction and collection run in bounded
+steps inside a commit, paid for by the bytes written, with the same picks in all
+three implementations (`spec/10-transactions.md` §6.2). Threads may do a job's
+I/O early but never change what is published or when.
 
 ### 2.6 Immutability everywhere
 
@@ -210,8 +199,8 @@ operation in the format decomposes into bounded, abandonable steps — because
 every long operation writes immutable output, and a partial output is just a
 prefix nobody can see.
 
-`max_foreground_stall_ms` (8 ms on `mobile`) binds compaction steps, GC passes,
-clustering, `compact()` and segment builds. Backpressure follows a specified
+`max_foreground_stall_ms` (8 ms on `mobile`) binds compaction and collection
+steps, `compact()` and segment builds. Backpressure follows a specified
 quadratic curve rather than a cliff, compaction I/O is paced against the
 foreground write rate, and the host can say `idle`, `charging` or
 `thermal_pressure` so that the largest discretionary consumer of battery in an
@@ -277,9 +266,12 @@ Two prunes carry it. Key-range pruning from the manifest removes most segments
 with no I/O at all; the filter removes almost all of the rest.
 
 Reads are where key–value separation costs something: a value read is one extra
-positional read. Three things pay it back:
+positional read, for every document over 64 bytes, in every profile. At 10⁸
+documents a uniform-random `get` still has a lower p50 than 1.x's in all three
+implementations, 146 to 188 µs, but a higher p99 in Java and Dart (RESULTS §11).
+Three things pay for the read:
 
-- The **key index is tiny** — 4.6 % of the data. A database whose full working
+- The **key index is small**: about 33 bytes per document. A database whose full working
   set would never fit in cache has a *key index* that often does, so the descent
   is usually pure CPU.
 - **Key-only reads never touch the value log at all.** Index scans, counts,
@@ -333,10 +325,14 @@ id.
 | page cache | profile budget: 4 MiB mobile, 16 MiB tablet, 64 MiB desktop, 512 MiB server |
 | memtables | configured budget; exceeding it triggers a flush, then backpressure |
 | segment filters | demand-loaded — a blocked-Bloom probe reads one 64-byte block, so none need be resident |
-| value-log write buffers | **none** — writers reserve a byte range and `pwrite` directly, so open segments are bounded by heat class, not by writer count |
+| value-log write buffers | **none** — writers reserve a byte range and `pwrite` directly, so open segments are bounded by the two streams, not by writer count |
 | manifest | one small tree, fully cached |
 | name dictionaries | per open tree, small |
 | cursors | O(levels × height) per cursor |
+
+Measured in P2 at 40 GB on `desktop`, peak RSS is 191 to 197 MB in Rust, 234 to
+263 in Dart and 354 to 380 in Java. The goal is 160, so all three miss it
+(F-315); in Java the JVM alone takes 141 to 247 MB.
 
 Nothing scales with the number of keys in the database. That is the structural
 win over Hive, which holds every key of every open box in RAM, and over RocksDB,
@@ -400,15 +396,16 @@ Stated here so it is not discovered later.
 - **Not multi-process in 1.0.** One writing process; unlimited threads inside it.
   `MULTIPROC` is a reserved feature bit.
 - **Reads pay one indirection for separated values.** A cold whole-document read
-  is ~2 I/Os where an inline-value engine does 1 — on `desktop` and `server`.
-  The `mobile` and `tablet` profiles inline documents and pay 1.
-- **Scans returning documents depend on value-log locality.** Clustered
-  promotion makes that structural rather than scheduled, and a bounded
-  `locality_debt` plus a mandatory aged-scan test enforce it — but an
-  implementation that ignores all three still ships a database whose scans decay
-  with age.
-- **Space amplification is higher than a pure B+tree**, bounded at ~1.5× by the
-  value-log target.
+  is ~2 I/Os where an inline-value engine does 1, in every profile.
+- **Scans returning documents depend on collection and readahead.** Nothing
+  bounds locality directly. The mandatory aged-scan test is what would catch an
+  implementation whose scans decay with age.
+- **Space amplification is higher than a pure B+tree**: up to 1.75x the live
+  uncompressed bytes. Under steady random overwriting the file sits near that
+  bound, compressible data included, because collection waits for it.
+- **Sustained overwriting is slower than RocksDB.** P2 at 40 GB and 1000 B takes
+  2.2x RocksDB's time in Rust, 5.4x in Java and 6.7x in Dart (F-307), for 2.6 to
+  2.9 times fewer bytes written.
 - **Tail latency is worse on write**: compaction exists. It is paced, bounded by
   a specified backpressure curve and capped by a foreground stall budget, but a
   copy-on-write B+tree has gentler tails and always will.

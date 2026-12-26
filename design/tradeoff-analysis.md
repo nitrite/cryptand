@@ -1,42 +1,33 @@
 # The full accounting: what every choice costs
 
-The engine was shaped to win on **sustained random writes past RAM** and **write
-concurrency**. This document is the complete accounting of what that costs every
-other property, what has been done to claw each cost back, and what remains
-genuinely worse.
+The engine is shaped to write few bytes under **sustained random writes past
+RAM** and to keep the file bounded. This document is the accounting of what that
+costs every other property.
 
-It has been through two rounds. Round one identified the costs; round two
-attacked them. Both are recorded, because the fixes only make sense against the
-problems they solve.
+It describes CFF 2.0. Numbers are measured where they cite
+`reference/bench/RESULTS.md`, and predictions otherwise. The 1.x design went
+through two rounds of this analysis and then 24 phases of implementation; §8 is
+that history, kept because specs, tests and reports cite its defects by number.
 
-**Where it stands now.** Two of the three serious regressions are gone —
-scan locality is now structural rather than a background chore, and the read
-tail is bounded by construction. The point-read cost is gone on phones and
-tablets, where it hurt most, and remains on desktop and server, where it is
-cheap. Space amplification and implementation complexity remain genuinely worse
-and are not going to stop being worse.
-
-**Eight defects were found across the two rounds.** All are fixed; §8 lists
-them. A **third round** — an independent review of the written specification
-rather than of the design — found fourteen more, this time defects in the
-*documents*: an unsound read-resolution order, an under-specified Bloom filter, a
-mutable field inside a write-once page, a `vlog_min` above the inline limit, and
-a set of chapter-to-chapter contradictions. Those are §8.1. They are the reason
-the arithmetic in `performance-model.md` is now written next to its conclusions
-rather than only summarized.
+**Where it stands.** Write amplification and file size meet their goals in all
+three languages at 40 GB. The costs that remain are wall time under sustained
+overwriting, a second read per document, memory above its goal, file size
+against live data, and the work of implementing it three times.
 
 ---
 
-## 0. The changes under examination
+## 0. The choices under examination
 
-| | change |
+| | choice |
 |---|---|
-| **A** | Key–value separation into an append-only value log |
+| **A** | Key–value separation: every value over 64 bytes goes to an append-only value log |
 | **B** | No write-ahead log — the value-log record *is* the durability record |
 | **C** | Lazy-levelled immutable segments with range-partitioned tiers |
-| **D** | Multi-writer: sharded memtables, per-record sequence numbers, no central append stream |
-| **E** | *(round two)* Two-tier value log with clustered promotion |
-| **F** | *(round two)* Device profiles — `mobile` / `tablet` / `desktop` / `server` |
+| **D** | Sharded memtables, per-record sequence numbers, no shared write buffer |
+| **E** | *(2.0)* One value log with a write stream and a survivor stream, collected to a space budget |
+| **F** | *(2.0)* Value compression on by default, except in encrypted files |
+| **G** | *(2.0)* One normative maintenance schedule, the same in every implementation |
+| **H** | Device profiles — `mobile` / `tablet` / `desktop` / `server` |
 
 ---
 
@@ -44,105 +35,57 @@ rather than only summarized.
 
 ### 1.1 Point read of a whole document
 
-**Round one's problem.** Separation puts the value at an unrelated offset:
-
 | | I/Os on a cold read |
 |---|---|
 | A copy-on-write B+tree with values inline | **1** — interior pages are cached, the leaf carries the document |
 | Key–value separation | **2** — one leaf read, one value-log read |
 
-This should not be dressed up: it doubles the I/O count on Nitrite's single most
-common operation. On NVMe (~80 µs random) it is small. On the UFS/eMMC flash in
-a mid-range phone (200–500 µs random) it is felt.
+This doubles the I/O count on Nitrite's most common operation. On NVMe (~80 µs
+random) it is small. On the flash in a mid-range phone (200–500 µs) it is felt.
 
-**Round two's fix: the answer is different per device, so make it different per
-device.** The whole justification for separation is write amplification — and
-write amplification is a *server* problem. A phone-scale Nitrite database writes
-single-digit megabytes a day; saving 30 MB/day of device traffic on a 128 GB
-phone buys nothing a user can perceive, while spending an extra 400 µs on every
-document read buys a visible regression.
+CFF 1.x avoided it on phones by keeping documents inline there. CFF 2.0 does not:
+all profiles separate at 64 bytes, because values kept inline are rewritten by
+every compaction (9.56x at 40 GB, against 2.06x now). `inline_max` is a
+superblock field and may go up to a quarter page, so a read-heavy phone
+application can still choose one read. No measurement on a phone backs either
+choice yet.
 
-So `vlog_min` is now profile-dependent (`spec/12-profiles.md`):
+**Measured at 10⁸ documents:** p50 is lower than 1.x's in all three languages,
+p99 is higher in Java and Dart (RESULTS §11).
 
-| profile | `page_size` | `vlog_min` | point read | why |
-|---|---|---|---|---|
-| `mobile` | 4 KiB | **1024** | **1 I/O** | documents stay inline; only genuine attachments separate |
-| `tablet` | 4 KiB | 1024 | 1 I/O for most documents | |
-| `desktop` | 8 KiB | 256 | 2 I/Os | large datasets, ~80 µs reads, write amplification is the binding constraint |
-| `server` | 16 KiB | 256 | 2 I/Os | |
-
-`vlog_min` MUST be ≤ `page_size / 4` (`spec/00-conventions.md` §8), the largest
-value a leaf cell can hold. That is why the phone number is 1024 and not the
-4096 an earlier draft quoted: 4096 named values that could not be inlined at a
-4 KiB page and would have gone to an overflow chain — two I/Os, which is the
-cost the whole profile exists to avoid.
-
-**Net: resolved on the devices where it hurt, deliberate where it does not.**
-The cost is that the `mobile` profile carries a higher write amplification
-(~7× against desktop's ~2.2×) — which is the correct trade at phone write
-volumes, and is stated plainly rather than hidden.
-
-Because `value_kind` is per cell and `vlog_min` is a superblock field, a database
-moves between these settings by ordinary compaction, with no format change and
-no export (`spec/12-profiles.md` §6).
-
-### 1.2 Range scan returning whole documents — round one's worst regression
-
-Scanning *N* documents in key order:
+### 1.2 Range scan returning whole documents
 
 | | reads |
 |---|---|
 | Values inline | ~*N*/8 leaf reads, sequential |
-| Separated, values key-clustered | ~*N*/127 key + ~*N*/8 value ≈ **1.06×** (`design/performance-model.md` §5.2) |
+| Separated, values in key order | ~*N*/127 key + ~*N*/8 value ≈ **1.06×** |
 | Separated, values scattered | ~*N*/127 + up to ***N*** random ≈ **8–16×** |
 
 Everything hinges on whether values adjacent in key order are adjacent on disk.
-Bulk-loaded data has that for free; random updates destroy it, gradually, so the
-symptom appears months later as "the database got slow" and is never traced.
+Random updates destroy that gradually, so the symptom would appear months later.
 
-Round one's answer was a *SHOULD* on a background clustering pass. That was a
-weak answer to a serious problem — an optional mechanism guarding a mandatory
-property.
+CFF 1.x guarded it with a second value-log tier, promotion during compaction and
+a bound on "locality debt". That worked, at the price of a second write for every
+surviving value and a long list of defects (F-235 to F-251). CFF 2.0 has two
+simpler parts: collection writes survivors in key order, and a cursor reads
+values in file order within a window. A mandatory aged-scan test checks the
+result.
 
-**Round two's fix: make clustering structural instead of scheduled.** The value
-log now has two tiers (`spec/04-segments.md` §6):
+**Measured:** 1.03x to 1.09x the pages of a fresh scan after 10x random updates,
+up to 3×10⁶ documents (RESULTS §12). It is not measured at 40 GB, and nothing
+bounds the number of key-ordered runs, so that size is the open risk. Scans
+themselves are slower than 1.x's at 10⁸: 0.93M against 3.08M rows/s in Rust,
+519k against 623k in Java, 383k against 436k in Dart.
 
-- a **HOT** tier written by the write path, where most records die;
-- a **COLD** tier that receives **surviving values during last-level
-  compaction** — which already walks keys in sorted order.
-
-So the cold log is **key-clustered by construction, at zero extra cost**: the
-sort had to happen anyway, and appending values as the merge passes over them is
-free. Since the last level holds the large majority of the data, the large
-majority of scanned bytes are clustered.
-
-Three supporting changes make it enforceable rather than hopeful:
-
-| | |
-|---|---|
-| **Promotion is a MUST** (§6.3) | last-level compaction must promote or re-inline every surviving HOT value |
-| **Locality debt is a bounded MUST** (§6.9) | `locality_debt` — live value bytes in **surplus runs** — MUST stay under `locality_debt_pct` (20 %). A *measurable outcome*, not a mechanism. The reference implementation had to redefine it: counting segments that merely *lack the clustered flag* reads 0 % on a database whose scans have already degraded 2.1× |
-| **Cold-tier collection is a MUST** (§6.8) | promotion clusters each generation of surviving values; only collection merges the generations. Added after the aged-scan test failed at 2.14× with promotion alone |
-| **Value readahead is a MUST** (§8.1) | a cursor dereferencing values must issue reads in non-decreasing `(segment, offset)` order over a window of ≥ `readahead_window`, coalescing same-page reads |
-
-And it is now tested: an **aged-scan conformance test is mandatory**
-(`spec/11-conformance.md` §6) — load, scan, apply 10× random updates, scan
-again; the second scan must cost ≤ 1.5× the first and
-`value_reads_per_scanned_row` must stay under 0.3.
-
-**Net: from "potentially catastrophic, mitigated by an optional behaviour" to
-"structurally handled, bounded by a MUST, and enforced by a mandatory test".**
-On `mobile` the problem does not arise at all, because documents are inline.
-
-### 1.3 Read tail — round one's slightly-worse
+### 1.3 Read tail
 
 | | candidates per point read |
 |---|---|
 | A tree plus ≤ 8 delta runs | ~9 |
-| Round one: L0 + 3 tiered levels × `tier_width` 8 + 1 | up to **29** |
-| **Round two** | **9**, and the expected extra descents are ~0.026 (measured filter rate) |
+| Plain tiering: L0 + 3 tiered levels × `tier_width` 8 + 1 | up to **29** |
+| **Cryptand** | **9**, and the expected extra descents are ~0.026 (measured filter rate) |
 
-Two fixes:
+Two mechanisms:
 
 - **Range-partitioned tiers** (`spec/04-segments.md` §3.1). Plain tiering lets
   every segment at a level overlap a key. Splitting each tiered level into
@@ -163,7 +106,7 @@ level survive their 16-bit filter at 0.33 % → **expected extra descents ≈
 wrote "3 levels × 2 = 10", counting the disjoint last level as though it were
 tiered.)
 
-**Net: better than round one and better than the design it replaced.**
+**Net: bounded.**
 
 ### 1.4 Index-only scans, counts, covering queries — **better**
 
@@ -175,7 +118,7 @@ Nitrite does a great deal of exactly this — every indexed `find`, every `count
 every existence check. **The largest read-side win, and it is untouched by every
 trade above.**
 
-Round two adds planner statistics (`spec/13-operations.md` §9): entry counts, a
+Planner statistics are kept (`spec/13-operations.md` §9): entry counts, a
 distinct-value estimate from a HyperLogLog sketch computed free during
 last-level compaction, null counts, key range and a 64-bucket equi-depth
 histogram. Nitrite's `FindPlan` currently chooses an index from static
@@ -200,9 +143,9 @@ write-ahead log removed a component whose whole job was making ordering obvious.
 | **Torn value-log tail** — concurrent incremental appends, so a crash can leave a partial record | per-record CRC plus a durable `byte_len` watermark; only records below it may be referenced |
 | **Reserved-but-unwritten holes** — a writer that reserves a range and dies leaves a gap *below* the tail | `byte_len` MUST advance only over a **contiguous prefix of completed reservations** (`spec/10-transactions.md` §2.3) |
 | **Dangling value pointers** — if a key's segment lands durably before its value record, the index points at bytes never written, and **no checksum catches it** | normative MUST: a superblock MUST NOT name a segment whose value-log records are not already durable |
-| **GC losing data** — nothing in a B+tree design could lose data through a logic bug; GC can | three explicit MUST invariants (`spec/04-segments.md` §6.8): exact `(segment_id, offset)` match for liveness, no free before the pointer-rewrite commit is durable, `live_bytes` conservative |
+| **GC losing data** — nothing in a B+tree design could lose data through a logic bug; GC can | three explicit MUST invariants (`spec/04-segments.md` §6.8): exact `(segment_id, offset, seq)` match for liveness, no free before the moves are published, and live counters equal to a recount, which `verify` checks |
 
-### 2.1 Round two: containment and repair
+### 2.1 Containment and repair
 
 Two additions that make the durability story better than what it replaced, not
 merely equal:
@@ -230,51 +173,38 @@ substantially better.**
 
 ## 3. File size and space
 
-### 3.1 Space amplification — **still worse, and still deliberate**
+### 3.1 Space amplification — **worse, and deliberate**
 
 | | allocated ÷ live |
 |---|---|
 | A copy-on-write B+tree with bounded runs | ~1.1 – 1.3× |
-| **Cryptand, `mobile`** | **~1.2×** — the value log is barely used, and `vlog_space_target_pct` is 120 |
-| **Cryptand, `desktop` / `server`** | **1.4 – 1.6×** |
-| RocksDB, leveled | 1.1 – 1.3× |
+| **Cryptand**, every profile | **≤ 1.75×** plus three value-log segments, a MUST; 1.68–1.72× measured at 40 GB under steady overwriting |
+| RocksDB, leveled | 1.1 – 1.3× predicted; 93 GB for 40 GB live measured in P2 |
 | Fjall | 1.2 – 1.8× |
 | Hive | unbounded until `compact()` |
 
-The value log accumulates garbage between passes, and lazy levelling keeps
-superseded versions alive longer. Both are the price of the write win. The
-`mobile` profile largely opts out of both, which is the right call where storage
-is shared with photos.
+This is a direct trade against write amplification. At 4 GB, 150 % costs 2.27x
+writes, 175 % 1.70x and 200 % 1.48x. The bound was 150 % until 12-24, when it
+cost 2.69x at 40 GB.
 
-Round two improves this in one real way: the **two-tier log runs at higher
-average liveness** than a single mixed log. Hot segments die almost entirely and
-are cheap to reclaim; cold segments are high-liveness and rarely need collecting
-at all. Total value-side write cost works out at ≈1.45× (1.0 initial + ~0.3
-promotion + ~0.15 collection) against ≈1.6× for a single-tier log — **slightly
-cheaper, and clustered for free**.
+The bound is on uncompressed bytes. Compression lowers the writes, but under
+steady overwriting the file still fills its budget. Without overwrites it does
+not: a compressible 1000 B load ends at 26.5 GB for 40.3 GB live.
 
 ### 3.2 Per-record framing
 
-Every separated value costs ~41 bytes: ~26 B of value-log record framing
-(including a duplicate key, which GC needs for liveness) plus ~15 B of tree-cell
-growth. As a fraction that is 64 % at a 64-byte value and 1 % at 4 KiB — which
-is why round one's `vlog_min` of 64 was a mis-specification, and why the
-threshold is now profile-scaled from 256 up to `page_size / 4` — 1024 B on a
-phone's 4 KiB pages.
+A separated value costs roughly 40 bytes: the record's framing (length, tree id,
+sequence, a copy of the key that collection needs, a checksum) and the cell in
+the key index. That is a large share at 64 bytes and 1 % at 4 KiB. 1.x moved its
+threshold up for this reason. 2.0 accepts it, because an inline value pays its
+own size again at every level.
 
-### 3.3 Absolute file size — **better than all four incumbents**
+### 3.3 Absolute file size
 
-Encoding density dominates and is untouched by any of this: CVE with a per-tree
-name dictionary is ~485 B for a 20-field document against ~900–1400 B for Java
-serialization.
-
-Round two adds **Zstd dictionaries** (`spec/01-container.md` §7) for the case
-this format sees most — many small, structurally similar documents, where a
-per-page codec has too little context. Typical gain is 2–3× beyond plain Zstd,
-which on a phone is the difference between a 200 MB and an 80 MB database.
-
-**Net: amplification ratio worse (much less so on mobile), absolute size
-comfortably ahead and now further ahead.**
+CVE with a per-tree name dictionary measured 388 B for the 20-field document,
+against 661 B as JSON, and records are LZ4-compressed on top. Encrypted files are
+not compressed, so that compressed lengths cannot leak content
+(`spec/14-security.md` §7).
 
 ---
 
@@ -285,48 +215,40 @@ comfortably ahead and now further ahead.**
 | filters | ≤ 8 runs, resident | up to ~10 segments, **demand-loaded** — a blocked-Bloom probe reads one 64-byte block, so nothing need be resident |
 | manifest, value-log stats | — | two small trees, resident |
 | memtables | one | `memtable_shards` — **1 on `mobile`** |
-| open value-log buffers | — | **none** — writers reserve a range and `pwrite` directly, so open segments are bounded by heat classes, not by writer count |
-| cursors | 1 path + 8 run positions | a path stack per candidate — now ~10, not ~29 |
+| open value-log buffers | — | **none** — writers reserve a range and `pwrite` directly; at most two segments are open |
+| collection job | — | keys and offsets of one victim segment, never its values |
+| cursors | 1 path + 8 run positions | a path stack per candidate, ~10 |
 
-Round one specified per-writer open value-log segments, which would have cost
-8 writers × 4 buffers × 1 MiB = **32 MiB of write buffers**, scaling with the
-very concurrency the design was chasing. (There are three heat classes, not
-four — `spec/04-segments.md` §6.6.) The reserve-and-`pwrite` protocol
-removes the buffers entirely and is *better* for concurrency as well — writers
-never share a buffer or a cache line.
-
-Cursor cost is bounded by the read-tail fix: ~10 candidates × ~4 levels of path
-≈ 40 pinned pages ≈ 160 KiB worst case, down from ~480 KiB.
-
-**Net: bounded everywhere, materially better than round one, and nothing scales
-with the number of keys** — which remains the structural advantage over Hive.
+**Nothing scales with the number of keys**, which is the structural advantage
+over Hive. The absolute figure misses its goal: 160 MB on `desktop`, measured at
+191–197 MB in Rust, 234–263 in Dart and 354–380 in Java (F-315).
 
 ---
 
 ## 5. Latency
 
-Round one's honest position was "throughput was bought with tail latency".
-Round two attacks that directly.
+Compaction and collection are background work that can land on a foreground
+write. Five rules bound it:
 
 | | |
 |---|---|
 | **Compaction pacing** (`spec/10-transactions.md` §6.1) | compaction and GC I/O MUST be rate-limited to a multiple of the trailing foreground write rate. Unpaced background I/O is the main cause of LSM write-latency spikes — and, on a phone, of unexplained battery drain |
 | **A normative backpressure curve** (§6) | `delay = max_delay × x²` over the worst normalized overshoot. Quadratic: imperceptible while merely busy, firm before trouble. An implementation MUST NOT stall at the hard threshold without having applied increasing delay first — a cliff turns a throughput problem into a hang, and that is what users report |
 | **Interruptible compaction** (`spec/04-segments.md` §5.2) | a compaction job MUST decompose into steps of ≤ `compaction_step_bytes` (256 KiB on `mobile`). Because output segments are built bottom-up and immutable, a partial output is just a prefix — abandoning it costs only the work done |
-| **A foreground stall budget** (`spec/12-profiles.md` §4) | **8 ms on `mobile`** — half a 60 Hz frame — binding on compaction, GC, clustering, `compact()` and flushes. On Flutter the database usually shares an isolate with the UI, and an engine that stalls 120 ms is indistinguishable from a janky app |
+| **A foreground stall budget** (`spec/12-profiles.md` §4) | **8 ms on `mobile`** — half a 60 Hz frame — binding on compaction, collection, `compact()` and flushes. On Flutter the database usually shares an isolate with the UI, and an engine that stalls 120 ms is indistinguishable from a janky app |
 | **Host hints** (§5) | `idle`, `charging`, `thermal_pressure`. Non-urgent maintenance defers on mobile. Compaction is the largest discretionary consumer of battery and thermal headroom in an embedded database, and only the host knows when spending it is acceptable |
 
-**Net: write p99 goes from "worse, mitigated by a vague SHOULD" to "bounded by a
-specified curve, a paced background, and a frame-budget MUST with a mandatory
-conformance test".** Read p99 is improved by §1.3. This is the area round two
-changed most.
+**Net: bounded by a specified curve, a paced background and a stall budget.** Write
+p99 under load has not been measured on 2.0, or on a phone at all (P9).
+
+**Throughput is a cost too.** P2 at 40 GB and 1000 B takes 3 504 s in Rust,
+8 684 in Java and 10 660 in Dart, against 1 602 for RocksDB (F-307). In Rust's
+steady phase, collection was about half the time when last profiled, and
+maintenance runs on the writer's thread.
 
 ---
 
 ## 5.5 Security
-
-Security was added as a first-class aspect after rounds one and two, so this is
-its first accounting.
 
 ### 5.5.1 What it buys
 
@@ -372,9 +294,9 @@ open rather than per operation.**
 
 ### 6.1 Complexity — **the one cost that only grew**
 
-Three more spec chapters (profiles, operations, security), a two-tier value log,
-promotion, locality accounting, checkpoints, backup, repair, containment,
-metrics, TTL, statistics — and now four cryptographic primitives, a keyslot
+Three more spec chapters (profiles, operations, security), a collected value log,
+exact liveness counters, checkpoints, backup, repair, containment, metrics, TTL,
+statistics — and four cryptographic primitives, a keyslot
 format, a nonce discipline and a conversion path. Three independent
 implementations must get all of it right, and the security additions are the
 part where "almost right" is indistinguishable from right until it is
@@ -386,7 +308,11 @@ random points, then assert no `(key, nonce)` pair occurs twice in the whole
 file. It is the only test that catches the defect the chapter's own §4.1
 describes, and no amount of code review reliably does.
 
-Three things keep it tractable:
+CFF 2.0 took some of it back. Tiers, promotion, heat classes and locality debt
+are gone, and so are three different schedulers: about 4,400 lines net, with one
+normative loop in their place, checked by shared trace vectors.
+
+Three things keep the rest tractable:
 
 - **No insertion path, no split algorithm, no rebalancing** anywhere in the
   format. Segments are bulk-built and immutable, which removes the category of
@@ -395,10 +321,7 @@ Three things keep it tractable:
 - **Reduced write profiles** (`spec/11-conformance.md` §1.2). An implementation
   may declare `no-vlog`, `no-compaction` or `single-writer` — it reads
   everything and writes a restricted subset. This is safe because `value_kind`
-  is per cell and liveness statistics may be stale-conservative, so a
-  reduced implementation never corrupts a database it does not fully manage. A
-  Dart phone SDK with `vlog_min` at its ceiling implements no value log on the
-  write path at all.
+  is per cell, so a reduced implementation's files stay readable by the others.
 - **Most of the operational surface is bookkeeping, not machinery.** Online
   backup, incremental backup and checkpoints are nearly free consequences of
   immutable, uniquely-identified segments — an incremental backup is a set
@@ -424,31 +347,34 @@ implement and no harder to agree on.**
 ### 6.3 What Dart pays
 
 No threads, so no concurrency win — declared as `single-writer` rather than
-hidden. But round two changes the balance considerably: on the `mobile` profile
-Dart writes everything inline, so it implements no value log, no promotion, no
-GC and no clustering on the write path. It reads them, because a desktop may
-have written them.
+hidden. Since 2.0 separates values in every profile, Dart runs the whole engine
+on a phone too, collection included, and it is the slowest of the three under
+sustained overwriting (6.7x RocksDB's time in P2).
 
 ---
 
-## 7. Was anything made worse by round two?
+## 7. What did 2.0 make worse?
 
-Honestly, three things:
+Against 1.x, four things:
 
-1. **Promotion adds a write.** A value that survives to the last level is written
-   twice (once hot, once cold) rather than once. Offset by much cheaper GC, and
-   avoided entirely by bulk writers that go straight to a clustered cold segment
-   (`spec/04-segments.md` §6.3).
-2. **Range-partitioned tiers occasionally force a segment split** that pure
-   tiering would not. Cheap, since segments are bulk-built, and it buys a bounded
-   read tail.
-3. **More spec.** Two chapters, several new trees, more conformance tests.
+1. **Point reads on phones** cost two I/Os where they cost one.
+2. **Loads are slower** in Rust and Java at 10⁸ documents, by 24 % and 21 %, and
+   scans in all three (RESULTS §11). Not profiled.
+3. **Every overwrite looks up the entry it replaces**, to keep the counters exact.
+4. **Scan locality is not bounded by a rule**, only checked by a test.
 
-None of these is close to what they bought.
+For that, total write amplification at 40 GB and 1000 B fell from 9.56x to 2.06x
+in Rust, and the file from 107 to 69.5 GB.
 
 ---
 
-## 8. The eight defects, and what changed
+## 8. History: the defects found while building 1.x
+
+**Everything in §8 describes CFF 1.x as it was at the time.** Its fixes that rely
+on tiers, promotion, heat classes, locality debt or inline documents on `mobile`
+were removed in 2.0. Later defects are in `FINDINGS.md`.
+
+### 8.0 The first eight, and what changed
 
 | | defect | fix |
 |---|---|---|
@@ -520,35 +446,6 @@ engine that was wrong, missing, or made twice differently — which is the failu
 mode a three-implementation byte contract is most exposed to, and the argument
 for the conformance vectors in `spec/11-conformance.md` §6 being written before
 any of the three SDKs is.
-
-## 9. Scorecard
-
-Against the copy-on-write B+tree design this replaced, and against the field.
-
-| aspect | direction | note |
-|---|---|---|
-| Sustained random writes ≫ RAM | **better** | 1.4–1.6× fewer device bytes than Fjall; 4–9× fewer than RocksDB as configured |
-| Write concurrency | **better** | no central append stream; ≥ 2× RocksDB, ≥ 3× Fjall at 16 threads |
-| Index-only scans, counts, covering queries | **better** | ~5×; leaves ~16× denser |
-| Bulk load | **better** | bulk-built segments; sorted batches skip L0 entirely |
-| Recovery / open | **better** | O(1) |
-| Backup, incremental backup, checkpoints | **better** | nearly free from immutability; nothing Nitrite has today |
-| Corruption containment, repair | **better** | partial availability; manifest rebuildable from segment headers |
-| Multi-process readers | **better** | one writer, many reader processes |
-| Observability | **better** | write-amp decomposition, locality debt, segments-probed — required, not optional |
-| Security | **better** | AEAD over pages and records, an authenticated superblock, a wrapped key, crypto-erase, and — encrypted or not — no host deserializer on file bytes. MVStore has none of this; RocksDB and Hive have none of it; Fjall has none of it |
-| Open latency, encrypted | **worse** | ~250–500 ms of Argon2id, once, deliberately |
-| TTL, change feed, planner statistics | **better** | new capability |
-| Mobile behaviour | **better** | frame-budget MUST, idle/charging scheduling, thermal hints, 1-I/O reads |
-| Absolute file size | **better** | name dictionary + Zstd dictionaries |
-| Read tail | **level** | round two brought it back under the old design |
-| Portability | **level** | encodings untouched |
-| Durability guarantee | **level** | as strong; harder to implement; better to recover |
-| Point read of a whole document | **level on mobile/tablet, worse on desktop/server** | 1 I/O vs 2 |
-| Scan returning documents | **level** | clustered by construction; enforced by test |
-| Write p99 | **slightly worse** | paced and bounded, but compaction still exists |
-| Space amplification | **worse** | ~1.2× mobile, ~1.5× desktop, against ~1.2× |
-| Implementation complexity | **much worse** | the real cost, paid three times |
 
 ### 8.2 Phase 3 of the reference implementation — five more
 
@@ -1434,23 +1331,44 @@ the time on a broken build. `11-conformance.md` §6 should say to run it
 repeatedly, and the honest reading of every previous "the gate passes" in this
 document is *"it passed the time we ran it"*.
 
+## 9. Scorecard
+
+Against a copy-on-write B+tree with inline values, and against the field.
+"Measured" cites RESULTS; the rest is argument.
+
+| aspect | direction | note |
+|---|---|---|
+| Device bytes, sustained random writes ≫ RAM | **better** | measured: 2.6–2.9× fewer than RocksDB as configured; Fjall has no complete run |
+| Wall time, sustained random writes ≫ RAM | **worse** | measured: 2.2× (R), 5.4× (J), 6.7× (D) RocksDB's time |
+| Index-only scans, counts, covering queries | **better** | leaves ~16× denser |
+| Recovery / open | **better** | O(1), no log replay |
+| Backup, incremental backup, checkpoints | **better** | follow from immutable segments |
+| Corruption containment, repair | **better** | partial availability; manifest rebuildable from segment headers |
+| Multi-process readers | **better** | one writer, many reader processes |
+| Observability | **better** | write amplification by source, segments probed — required, not optional |
+| Security | **better** | encrypted and authenticated pages and records, a wrapped key, crypto-erase, and no host deserializer on file bytes |
+| Open latency, encrypted | **worse** | Argon2id, once, deliberately; 0.4–2.2 s in pure Dart |
+| Write concurrency | **better in durable modes** | group commit; without a barrier it does not scale on macOS |
+| Read tail | **level** | bounded by range partitioning and filters |
+| Durability guarantee | **level** | as strong; harder to implement; better to recover |
+| Scan returning documents, after ageing | **level** | measured: ≤ 1.09× a fresh scan; not at 40 GB |
+| Point read of a whole document | **worse** | 2 I/Os against 1, every profile |
+| Write p99 | **probably worse** | paced and bounded, but not measured on 2.0 |
+| Memory | **bounded, over its goal** | measured: 191–380 MB against 160 |
+| Space amplification | **worse** | ≤ 1.75×, a MUST |
+| Implementation complexity | **much worse** | the real cost, paid three times |
+
 ## 10. Is the trade right?
 
-Yes, and round two removed the condition that round one had to attach.
+For bytes written and file size, yes: both goals are met at 40 GB in all three
+languages, and the second is a rule the engine enforces.
 
-Nitrite's workload is document CRUD with secondary-index maintenance, on a
-phone, a tablet or a desktop. Round one's answer was one engine tuned for the
-desktop case, with a documented regression on phones and a scan-decay risk
-guarded only by a SHOULD. Round two makes the phone case a first-class profile
-that avoids the regression entirely, and makes scan locality a structural
-property enforced by a mandatory test rather than a background chore.
+For speed, not yet. The first version of this document assumed that a
+device-bound workload would run faster in proportion to the bytes saved. It does
+not: RocksDB writes 2.6 times as much and finishes in under half of Rust's time.
+Closing that gap is F-307. Whether phones should pay a second read per document
+is a question for a measurement on a phone.
 
-What remains genuinely worse is **space amplification** — bounded, tunable, and
-much smaller on mobile — and **implementation complexity**, which is real and
-does not go away.
-
-The escape hatch still stands and is now a supported profile rather than a
-fallback: raise `vlog_min` and the engine inlines everything, degrading into a
-conventional lazy-levelled LSM with a bounded read tail. That is the `mobile`
-profile. **The design can move the whole way along its most aggressive axis
-without breaking a single file**, which is what makes it safe to build.
+The escape hatch still stands: raise `inline_max` toward a quarter page and the
+engine keeps small documents in the tree, as a conventional lazy-levelled LSM,
+without breaking a single file.

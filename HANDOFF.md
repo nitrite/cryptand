@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-314 only F-307 (P2 40 GB speed, WA, RSS) is open; 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-316 three are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-316 (R writes 28 GB more than J); 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -44,7 +44,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 - `tombstone_count` counts DELETE only (04 §2); after corruption, background maintenance stays stopped until reopen, fine for 1.0
   (F-283, 13 §4) (human 12-23).
-- 11 §6 aged-scan thresholds (1.5x, 0.3) stay "under review" until N6 measures CFF 2.0 (human 12-08).
+- 11 §6 aged-scan thresholds (1.5x, 0.3) stay "under review" until N6 measures CFF 2.0 (human 12-08); measured 12-26, see Next action.
 
 - Scope = three engine packages; Dart ships 1.0.0 (go 10-27). Freeze/tag dates
   (10-27/10-30) passed; schedule for 6.6–6.8, M7, M8 to be set by the human.
@@ -60,12 +60,10 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Next action
 
-1. N6's 40 GB rows are done in R, D and J, all exit 0 (numbers in F-307; logs `~/n6-logs`). G2 met in all 12; G3 missed in all 12;
-   G4 missed at 1000 B; RocksDB has no complete row (disk too small).
-   Crash tests on 29be2a9 clean 12-26: 3000 fault seeds and 1000 kills per language, 0 failures (`~/n6-logs/crash2`). The full gate last
-   ran on 3986054.
-   Aged scan (RESULTS §12) after F-311 and F-312: R 1.08x and J 1.05x at 10^6. Restating 11 §6's limits needs the human.
-   Left: that, RESULTS.md against G1-G4 with a finding per miss, full gate.
+1. N6: measured and written up in RESULTS §13. G1 and G2 met in all 12 rows and read p50 met; G3 (F-315) and P2 wall time (F-307) missed.
+   `design/`, `adoption/rollout.md` and README describe CFF 2.0. Crash tests on 29be2a9 clean 12-26 (`~/n6-logs/crash2`).
+   Left: the full gate on aa627e0's code (running 12-26; last green on 3986054), and 11 §6's aged-scan limits: measured at most 1.09x and
+   0.080, so 1.5x and 0.3 can stay and the "under review" note go. That is a MUST, so it needs the human.
 2. N7's rungs are done 12-26, all exit 0 and sound: RESULTS.md §11, with the regressions past 1.0 and their reasons (scan, get p99 and
    load are not profiled). The 24 h soaks were stopped 12-26 09:10 for F-310 and restarted from zero on its first fix, R, J, D in turn (about
    3 days; `~/n7-logs/STATUS`, `<lang>-soak.log` must end `exit 0`). Then add them to RESULTS.md against §8.
@@ -75,12 +73,12 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    Remote cleaned 12-26: old `~/bisect` checkouts and build output removed, their edits saved in `~/cryptand-patches/12-26`; logs kept.
 
 Carried to later milestones:
-- N6: `design/` and `adoption/rollout.md` still describe 1.x promotion and `locality_debt`; rewrite them with N6's numbers.
-- N6: G3 by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;
+- G3 is judged by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;
   J's whole-tree rewrites at 40 GB.
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-26: N6 written up: RESULTS §13, F-315, F-316; design docs, rollout and README rewritten for CFF 2.0.
 - 12-26: F-310 timed fairly, old and new in turn: R's slow periods gone, J a little faster, D a little slower in good periods (gap now 16 KB).
 - 12-26: F-310's value reads (R, J, D), F-311 (R, J) and F-312 (R) fixed; every quick-gate stage green. F-313 (Dart scans read values one
   at a time) and F-314 (Dart `verify` never compared keys) found and fixed.

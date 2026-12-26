@@ -1,12 +1,12 @@
 # Performance model
 
-**Every number in this document is a prediction derived from the format's
-structure. None of it is measured.** Nothing is implemented yet. Each section
-ends with the measurement that would confirm or refute it, and §8 is the
-benchmark plan that produces those measurements.
+What the format's structure predicts, and what was measured. A number here is a
+**prediction** unless it is marked measured or cites `reference/bench/RESULTS.md`.
+Predictions are kept when they miss, with the miss beside them. §11 has the list.
 
-The one thing here that *is* measured is the existing-Nitrite baseline in
-`research/nitrite-survey.md` §7.
+This describes CFF 2.0. Measurements marked **(1.x)** were taken on the earlier
+design, which kept values inline below a quarter page and clustered the value log
+by promotion; they were not repeated on 2.0.
 
 ---
 
@@ -15,19 +15,20 @@ The one thing here that *is* measured is the existing-Nitrite baseline in
 Assumed throughout, all from the spec's defaults.
 
 The `desktop` profile unless stated; `12-profiles.md` gives the others, and
-§10 covers how the numbers change on `mobile`.
+§10 covers `mobile`.
 
 | | |
 |---|---|
 | page size | 8192 B; payload 8160 B. §2's leaf arithmetic is quoted at 4096 B so it can be read against the `mobile` profile too; at 8 KiB every fanout below doubles and every height shrinks by one bucket |
-| `vlog_min` | 256 B — values at or above this go to the value log |
+| `inline_max` | 64 B; longer values go to the value log, in every profile |
+| `value_codec` | LZ4 per record; none when encrypted |
 | `blob_threshold` | 256 KiB |
 | `fanout` (T) | 4 (8 until F-231) |
 | levels (L) | 4 at 10⁷ documents |
 | `l0_trigger` | 4 |
 | `overlap_bound` | 2 |
 | filters | **16 bits/key above the last level** (≈0.33 % measured), 10 at the last level (≈1.7 % measured) — blocked-Bloom rates, `spec/04-segments.md` §2.4 |
-| `vlog_space_target_pct` | 150 |
+| `space_budget_pct` | 175: file ≤ 1.75× live uncompressed bytes + 3 value-log segments |
 | document shape | 20 fields, names averaging 12 B, values averaging 20 B |
 | id | snowflake `i64` — ids share a long common prefix |
 
@@ -99,34 +100,42 @@ rather than the prediction being relaxed.
 
 ## 3. Write amplification — the main claim
 
-Device bytes written per logical byte, at steady state, sustained random writes
-over a dataset much larger than RAM.
+Device bytes written per logical (uncompressed) byte, sustained random
+overwrites over a dataset much larger than RAM.
 
 ### 3.1 Cryptand
 
-| component | cost | derivation |
-|---|---|---|
-| value written once | **0.97×** | 500/516; there is no WAL, so this is the only time the value reaches the device |
-| promotion of survivors into the cold log | 0.29× | ~30 % of values reach the last level; the rest die in the hot tier and are never promoted |
-| key index: L0 flush | 0.06× | 1 × k |
-| key index: tiered levels L1…L3 | 0.19× | (L−1) × k = 3 × 0.064 |
-| key index: levelled last level | 0.51× | T × k = 8 × 0.064 |
-| value-log GC | 0.15 – 0.35× | the two-tier split collects a *low*-liveness hot log and rarely touches the high-liveness cold one, so the classic `f/(1−f)` term is small at both ends |
-| **total** | **2.18 – 2.38×** | the six rows, summed; midpoint **≈ 2.28×** |
+With `c` the stored size over the raw size (1.0 for incompressible or encrypted
+values, about 0.6 for JSON-like ones):
 
-The two-tier log costs a promotion write and saves more than that in collection,
-so the total is within noise of a single-tier log — and it delivers key
-clustering for free, which a single-tier log cannot (§5.2).
+| component | model, 1000 B random | measured, 4 GB | measured, 40 GB |
+|---|---:|---:|---:|
+| value written once, `c` | 1.0 | 1.02 | 1.02 |
+| collection | 0.38 `c` | 0.39 | 0.45 |
+| key index: flush and compaction | 0.2 | 0.25 | 0.45 |
+| internal trees | not modelled | 0.01 | 0.12 |
+| **total** | **1.6** | **1.70** | **2.06** |
 
-Key-index write amplification is **12×** (1 + 3 + 8) — but against the measured
-6.4 % of the data, so it contributes 0.77× overall. (At the 6.2 % the model
-assumed it would be 0.75×; the difference is inside every other term's
-uncertainty.)
+Measured: Rust, 175 % budget, load included, RESULTS §13. There is no WAL row,
+because the value-log record is the durability record.
+
+- **Collection matches the model** (`spec/04-segments.md` §6.10): moved plus user
+  bytes over user bytes is 1.37 at both sizes, against 1.38. Rust writes 20 % more
+  than the bytes it moves at 40 GB; Java does not (F-316).
+- **The key index does not match.** The model takes a fixed five rewrites per
+  entry. The real count is higher at 40 GB than at 4 GB, though both reach the same
+  deepest level; about 60 % of it is merging within level 2 and into the last
+  level. Why it grows was not looked into. At 4096 B the same index is spread over
+  four times the bytes and the total is 1.50.
+- **Compressible values cost about half**: totals of 1.03 at 1000 B and 0.58 at
+  4096 B.
+- **The budget sets the collection term**: 150 % gave a 2.27 total at 4 GB, 175 %
+  1.70, 200 % 1.48.
 
 ### 3.2 Fjall
 
 Fjall separates values above a threshold and quotes ~2–3× write amplification.
-Reconstructing it on the same workload with separation active:
+Predicted on the same workload with separation active:
 
 | component | cost |
 |---|---|
@@ -137,28 +146,16 @@ Reconstructing it on the same workload with separation active:
 | value-log GC | 0.25–1.00× |
 | **total** | **2.90 – 3.65×** |
 
-**The difference is almost exactly the journal.** Fjall writes every value
-twice before it is queryable — once to the WAL, once to the value log. Cryptand
-writes it once, because the value-log record *is* the durability record.
-
 If the value falls below Fjall's separation threshold, it is merged like a key
-and the figure goes to 12× or worse. Cryptand's threshold is 256 B on
-`desktop`, so almost no document lands in that regime; on `mobile` the threshold
-is 1024 B and most documents land in it *deliberately* — §10 is where that trade
-is accounted for.
+and the figure goes to 12× or worse. There is no complete measurement: at 1000 B
+a run had reached 7.07 at 77M of 158M operations when it was killed (RESULTS §9).
 
 ### 3.3 RocksDB, as `nitrite-rocksdb-adapter` uses it
 
-No key–value separation (BlobDB is not enabled), leveled compaction:
-
-| component | cost |
-|---|---|
-| WAL, full record | 1.00× |
-| flush, full record | 1.00× |
-| leveled compaction of full records, T×L | 10 – 30× |
-| **total** | **12 – 32×** |
-
-With BlobDB enabled it would land near Fjall, around 3×.
+No key–value separation (BlobDB is not enabled), leveled compaction. Predicted
+12 – 32×; **measured 5.45×** at 40 GB and 1000 B, so the model was far too
+pessimistic about RocksDB. At 4096 B it stood at 4.43 with 13.6M of 29.2M
+overwrites done when the disk filled.
 
 ### 3.4 MVStore and Hive
 
@@ -169,50 +166,29 @@ its 1× is an accounting artifact, not a property.
 
 ### 3.5 The claim
 
-| | write amplification | vs Cryptand |
-|---|---|---|
-| **Cryptand** | **≈ 2.3×** (§3.1 midpoint 2.26) | — |
-| Fjall | ≈ 3.3× (§3.2 midpoint 3.28) | **1.45× more** |
-| RocksDB (as used) | ≈ 20× | **9× more** |
-| RocksDB + BlobDB | ≈ 3× | 1.3× more |
+**P2, as first written:** 1.4–1.6× fewer device bytes than Fjall and 4–9× fewer
+than RocksDB, with throughput following the same ratios.
 
-**Prediction P2.** On sustained uniform-random writes over a dataset 8× the
-page-cache budget, under the `desktop` profile, Cryptand writes **1.4–1.6×
-fewer bytes to the device than Fjall** and **4–9× fewer than RocksDB as
-configured in `nitrite-rocksdb-adapter`**. (The ratio at the two midpoints is
-1.45; the range covers both engines' component uncertainty, and it is the same
-range quoted in §11, the README and `tradeoff-analysis.md` §9 — if any of them
-disagree again, this row is the one that is right, because it is the one with the
-arithmetic next to it.) Because that workload is
-device-bound, sustained throughput follows the same ratios.
+**What was measured, 40 GB, 1000 B random:**
 
-*Measure:* bytes written to the device — `/proc/self/io: write_bytes`,
-`fs_usage` on Darwin, or the device counter — not bytes written to the file.
-Run for at least 3× the dataset size so compaction and GC reach steady state; a
-short run measures the memtable, not the engine.
+| | total WA | vs Cryptand | wall |
+|---|---:|---:|---:|
+| Cryptand, R / J / D | 2.06 / 1.88 / 1.98 | | 3 504 / 8 684 / 10 660 s |
+| RocksDB (as used) | 5.45 | 2.6–2.9× more | 1 602 s |
+| Fjall | no complete run | | |
 
-**The risk has moved from the GC term to the promotion term.** If the fraction
-of values surviving to the last level is much higher than ~30 % — a write-once
-workload rather than an update-heavy one — promotion costs closer to 0.97× and
-the total approaches 3.0×, level with Fjall. The mitigation is in the format: a
-sorted bulk writer goes **straight to a clustered cold segment**, skipping the
-hot tier and the promotion write entirely (`spec/04-segments.md` §6.3, §10). So
-the bad case is the one the format has an explicit path around, and the
-benchmark must exercise both.
+- **Bytes: fewer, but by 2.6–2.9×, not 4–9×.** The Fjall half is not established.
+- **Throughput: refuted.** Fewer bytes did not make the run faster. RocksDB
+  finishes in under half of Rust's time (F-307).
 
-*Measured (12-03, `reference/bench/RESULTS.md` §9).* The model above holds only
-for values at or above `vlog_min` (2048 under `desktop`). With 4096 B values
-Cryptand measured 2.32× total, 2.49× steady, on the 2.3× midpoint. Smaller
-values stay inline in the key index, and every compaction level rewrites them.
-At 1000 B Cryptand measured **9.56× total** against RocksDB's 5.45×, so for
-inline values P2 is refuted rather than unmeasured. Comparisons with Fjall,
-and with RocksDB at 4096 B, are still open.
+*Measure:* bytes written to the device, not to the file, and at least 3× the
+dataset in overwrites, so that compaction and collection reach a steady state.
 
 ## 4. Write concurrency
 
 | engine | scaling limit |
 |---|---|
-| **Cryptand** | one `fetch_add` on `next_seq`; per-writer value-log segments; sharded memtables; off-thread committer. **N writers drive N independent append streams.** |
+| **Cryptand** | one `fetch_add` on `next_seq` and one on the value log's tail; sharded memtables; one committer. Writers share no buffer or file offset; a commit group shares one barrier |
 | Fjall (as used) | `SingleWriterTxDatabase` — **literally one writer**; its optimistic mode still shares one journal |
 | RocksDB | concurrent memtable insert, but one WAL file and a group-commit leader; plateaus a few threads in |
 | MVStore | one store-wide commit lock |
@@ -243,14 +219,14 @@ memtable-shard collisions show up.
 
 **Where P3 is fragile:** if the committer becomes the bottleneck (one thread
 building segments for many writers), scaling stops early. The mitigation is in
-the format — each memtable shard flushes its **own** L0 segment, so segment
-building parallelizes too — but an implementation has to actually do that.
+the format: segments are immutable, so building them can move off the committer.
+One flush now builds one segment from all shards (`spec/10-transactions.md`
+§2.1.1), so it is not split by shard.
 
 Measured, by injecting the per-batch cost a committer that builds segments would
 pay (1 versus 16 writers, `sync`): **9.23×** at zero, 8.72× at 25 µs per batch,
 6.68× at 100 µs, **3.49×** at 400 µs. So the fragility is real and it has a
-budget: segment building above roughly 100 µs per batch makes the parallel-flush
-mitigation mandatory rather than optional.
+budget: segment building above roughly 100 µs per batch costs scaling.
 
 ## 5. Read cost
 
@@ -281,8 +257,8 @@ away.
 
 | engine | predicted cold point read |
 |---|---|
-| **Cryptand**, value ≥ `vlog_min` | **2 I/Os + 1 field decode** |
-| **Cryptand**, value < `vlog_min` | **1 I/O + 1 field decode** |
+| **Cryptand**, value > `inline_max` | **2 I/Os + 1 field decode** |
+| **Cryptand**, value ≤ `inline_max` | **1 I/O + 1 field decode** |
 | MVStore | 1 I/O + full Java deserialization |
 | RocksDB (JNI) | 1–2 I/Os + JNI + full Kryo decode |
 | Hive | 1 I/O + full adapter decode, **after** the whole key index is already resident |
@@ -310,6 +286,11 @@ decode dominates. On key-only index scans: **≥ 5×**, because no value is read
 all. *Measure:* `find(eq(id))` cold and warm, with 1-field, 5-field and
 all-field projections, plus a covering index scan.
 
+*Measured, 10⁸ documents, uniform-random `get`* (RESULTS §11): p50 180 µs in
+Rust, 188 in Java and 146 in Dart, all below 1.x; p99 598, 1 900 and 2 410 µs,
+where Java and Dart are worse than 1.x. The engine-to-engine comparison at that
+size was not run.
+
 P4 is deliberately the least flattering prediction in this document. It is the
 one an implementation is most tempted to quote selectively.
 
@@ -332,92 +313,50 @@ exactly that.
 ### 5.2 Scans that return whole documents — the load-bearing one
 
 Everything above assumes values adjacent in key order are adjacent on disk.
-Bulk-loaded data has that for free; randomly updated data loses it.
+Data loaded in key order has that for free; randomly updated data loses it.
 
 Take an inline-value engine as the baseline: ~8 documents of 500 B per 4 KiB
 page, so `N/8` sequential page reads for *N* documents.
 
 | state of the value log | reads for *N* documents | ratio |
 |---|---|---|
-| key-clustered | `N/127` key + `N/8` value, both sequential | **≈ 1.06×** |
-| fully scattered | `N/127` key + up to `N` **random** value reads | **≈ 8×** in read count, and worse in time because the reads are random rather than sequential |
+| key-ordered | `N/127` key + `N/8` value, both sequential | **≈ 1.06×** |
+| fully scattered | `N/127` key + up to `N` **random** value reads | **≈ 8×** in read count, and worse in time |
 
-The clustered ratio is `1 + 8/127`. What the aged-scan test actually gates is
-the *per-row value read count* — `value_reads_per_scanned_row`, which is `1/8 =
-0.125` when clustering holds and approaches `1.0` when it does not
-(`spec/13-operations.md` §6). An earlier draft quoted "1.13×", which added that
-0.13 to 1 as though it were the ratio; it is not, and the two numbers measure
-different things.
+`value_reads_per_scanned_row` (`spec/13-operations.md` §6) is the metric: `1/8 =
+0.125` when order holds, near `1.0` when it does not.
 
-Three normative mechanisms close the gap, all MUSTs:
+Two mechanisms close the gap in CFF 2.0:
 
-- **Clustered promotion** (`spec/04-segments.md` §6.3) — surviving values are
-  promoted into the cold value-log tier *during last-level compaction, which
-  already runs in key order*, so the cold log is key-clustered by construction
-  at no extra cost. Most data lives at the last level, so most scanned bytes are
-  clustered.
-- **A bounded locality debt** (§6.9) — live bytes in unclustered segments MUST
-  stay under `locality_debt_pct` (20 %), catching the residue that never reaches
-  the last level.
-- **Pointer-sorted readahead** (§8.1) — a cursor dereferencing values MUST issue
-  reads in non-decreasing `(segment, offset)` order over a window of at least
-  `readahead_window`, coalescing same-page reads.
+- **Collection writes survivors in key order** (`spec/04-segments.md` §6.8), so
+  old data ends up in key-ordered runs, one per job.
+- **Pointer-sorted readahead** (§8.1 there, a MUST): a cursor reads values in
+  `(segment, offset)` order over a window of at least `readahead_window`, and
+  reads each page once. A page shared by two windows must be kept between them.
+  Without that the ratio grew with size, to 3.19× in Java (F-311).
 
-**Prediction P8 — CONFIRMED, after a mechanism was added.** On a database aged
-by 10× its size in random updates, a full scan returning whole documents costs
-**≤ 1.5×** the same scan on a freshly-loaded database, and
-`value_reads_per_scanned_row` stays **below 0.3** — with clustered promotion,
-cold-tier collection, the locality-debt bound and readahead in force; and
-**≥ 6×** with them disabled.
+**Prediction P8 — CONFIRMED on 2.0, at the sizes tried.** After random updates of
+10× the database's size, a full scan costs **≤ 1.5×** the same scan on a fresh
+database, and `value_reads_per_scanned_row` stays **below 0.3**.
 
-*Measured* (`reference/dart/cryptand/bench/p8_aged_scan.dart`, 20 000 documents
-then 200 000 random updates, values in the value log at `vlog_min` 256 B, laid
-out over 4 KiB pages and read through a bounded LRU):
+*Measured* in pages read (RESULTS §12):
 
-| mechanisms | live runs | aged / fresh | `value_reads_per_scanned_row` | value-log space |
-|---|---|---|---|---|
-| all four on | 2 | **1.00×** | **0.100** | 1.00× |
-| promotion but no collection | 19 | 2.14× | 0.224 | 5.82× |
-| none | 19 | **9.62×** | 1.038 | 5.82× |
+| | documents | aged / fresh | value reads per row |
+|---|---:|---:|---:|
+| Rust | 10⁶ | 1.08× | 0.080 |
+| Java | 3×10⁶ | 1.09× | 0.079 |
+| Dart, query scan | 10⁵ | 1.03× | 0.08 |
 
-Both halves of the prediction hold — comfortably at the top, and 9.62× against
-a predicted "≥ 6×" at the bottom.
-
-**It did not hold on the first attempt, and what was missing is worth stating.**
-The design named three mechanisms: promotion, the locality-debt bound, and
-readahead. Implementing exactly those produced **2.14×**, a failure. The cause
-was that promotion clusters each *generation* of surviving values into its own
-run, so ten rounds of compaction left nineteen runs — each perfectly sorted,
-which is why the original `locality_debt` (defined over the *clustered flag*)
-read 0 % throughout. `spec/04-segments.md` §6.9 now defines the debt over
-**surplus runs**, §6.8 makes collection a trigger on it, and §6.3 no longer
-claims a value is written "at most twice".
-
-**What it costs.** Holding the debt under 20 % cost **2.12×** value-side write
-amplification against **1.76×** with no collection — 20 % more value writes, in
-exchange for an aged scan at 1.00× instead of 2.14× and a value log at 1.00× its
-live size instead of 5.82×. Collection pays for itself twice over on space
-alone.
-
-**Readahead made no measurable difference** in either direction, and that is the
-design working: once promotion and collection leave one key-ordered run,
-sorting a window of pointers that are already in order is a no-op. §8.1 remains
-a MUST because it is what bounds the *unclustered* case, which is exactly when
-the other mechanisms have not caught up yet.
-
-**The promotion term of §3.1 is workload-sensitive, as §3.1 itself warns.** That
-section costs promotion at 0.29×, assuming ~30 % of values reach the last level,
-and adds: "If the fraction of values surviving to the last level is much higher
-than ~30 % … promotion costs closer to 0.97×." P8's harness is deliberately that
-workload — every compaction promotes every surviving value — and promotion
-measured **1.06×**. The caveat was right; the headline number is for a different
-workload, and P2 must be measured on its own.
+Not measured at 40 GB. Each job orders only its own victim, so the number of runs
+grows with the database; the window has to stay ahead of it.
 
 P8 is the failure mode that would otherwise be found by a user a year in,
 reported as "the database got slow", and never traced. It is a **mandatory
-conformance test** (`spec/11-conformance.md` §6), not merely a benchmark — and
-the reason to have written it that way is that it caught a missing mechanism in
-the design it was written to defend.
+conformance test** (`spec/11-conformance.md` §6), not merely a benchmark.
+
+The 1.x design got this from promotion into a clustered tier and a bound on
+"locality debt". It measured 1.00×, at the cost of a second write for every
+surviving value. 2.0 removed both.
 
 ### 5.3 Latency, not just throughput
 
@@ -457,7 +396,7 @@ reads after random-order inserts plus updates over half the key space, at
 | 100 000 | 1 | 1 | 1 | 1 | 1.00 | L3 7 |
 | 200 000 | 1 | 1 | 1 | 1 | 1.00 | L3 13 |
 
-(Re-measured in phase 9 after compaction became stepwise. The benchmark now
+(All of this is 1.x; not repeated on 2.0. Re-measured in phase 9 after compaction became stepwise. The benchmark now
 drains the level policy explicitly before probing — a `flush` does only
 `compaction_step_bytes` of the cascade on the caller's thread, so the settled
 shape has to be asked for. Draining is *not* `compact()`: it runs the level
@@ -502,7 +441,7 @@ read-tail test therefore specifies the write load, not just the read load.
 | Kryo (registered) | ~500–600 B | — |
 | **CVE, every name inline** | ~730 B | **639 B** |
 | **CVE with a per-tree name dictionary** | **~485 B** | **388 B** |
-| **CVE + LZ4** | **~330 B** | not implemented |
+| **CVE + LZ4** | **~330 B** | on by default in 2.0; not measured on this document |
 
 The win is that `"customerAddressLine1"` is stored once per *tree*, not once per
 *document*: the dictionary alone recovers 251 B of a 639 B document, 39 %.
@@ -520,15 +459,16 @@ deliberately not best in class:
 | engine | predicted |
 |---|---|
 | RocksDB, leveled | 1.1 – 1.3× |
-| **Cryptand, `mobile`** | **~1.2×** — the value log is barely used and the target is 120 % |
-| **Cryptand, `desktop`** | **1.4 – 1.6×** — the value log's target is 150 % |
+| **Cryptand**, every profile | **up to 1.75×** live uncompressed bytes, plus three value-log segments. Measured 1.68–1.72× at 40 GB under steady overwriting |
 | Fjall | 1.2 – 1.8× |
 | MVStore | 1.3 – 2.0× |
 | Hive | **unbounded** until `compact()` |
 
-That is the price of the write path, and it is a knob: lowering
-`vlog_space_target_pct` toward 120 buys space back with more GC — i.e. it trades
-directly against P2.
+That is the price of the write path, and it is a knob: a lower
+`space_budget_pct` buys space back with more collection, so it trades directly
+against P2 (§3.1). The bound is on uncompressed bytes. Compression therefore
+lowers writes first; under steady overwriting a compressible database still
+fills its budget (68.8 GB for 40.3 GB live, RESULTS §13).
 
 **Prediction P6.** Absolute file size for 10⁶ documents with 3 indexes:
 **≤ 0.6× MVStore, ≤ 0.8× Fjall, ≤ 0.5× Hive after growth** — because the
@@ -548,7 +488,7 @@ Predictions, like everything else here.
 | open latency | **+250 ms** (`mobile`) / **+500 ms** (`desktop`), once, from Argon2id at `spec/12-profiles.md`'s parameters. Dominates opening an encrypted database and is meant to |
 | peak RSS at open | **+64 MiB** (`mobile`) / **+256 MiB** (`desktop`), transient. Note this is 16× `mobile`'s entire steady-state page-cache budget — it is the one moment an encrypted phone database is memory-hungry |
 | sustained throughput | **~0 %** on any device whose storage is slower than 1–3 GB/s per core, which is every phone and every SATA SSD. On fast NVMe, expect single-digit percent |
-| file size | **+0.4 %** from per-page tags; **+24 B** per separated value-log record (16-byte tag + 8-byte clear nonce), so ~5 % on a 500 B separated value and under 1 % where values are inline — i.e. nearly free on `mobile` |
+| file size | **+0.4 %** from per-page tags; **+24 B** per separated value-log record (16-byte tag + 8-byte clear nonce), so ~5 % on a 500 B value. An encrypted file also stores values uncompressed (`spec/14-security.md` §7) |
 | point read | unchanged in I/O count; one page decrypt added, ~1 µs at 4 KiB |
 | filter probe on a cache miss | **a page decrypt instead of a 64-byte read** — the one place encryption changes an algorithmic property rather than adding a constant |
 | vector search | zero-copy `mmap` unavailable; resident memory becomes the implementation's to bound (`spec/09-vector.md` §2) |
@@ -608,6 +548,10 @@ count. *Measure:* RSS after opening and after a full scan, at 10⁴/10⁵/10⁶
 documents. This is the prediction most likely to be a landslide, and the one
 that matters most on a phone.
 
+*Measured, P2 at 40 GB, `desktop`* (budget 64 MiB cache + 32 MiB memtable): peak
+RSS 191–197 MB in Rust, 234–263 in Dart, 354–380 in Java. It does not grow with
+the database, but it misses the 160 MB goal in all three (F-315).
+
 ## 8. Benchmark plan
 
 Existing harnesses, extended rather than replaced:
@@ -638,13 +582,11 @@ Two workloads exist specifically to test the claims added for sustained writes:
   This is P2, and a short run will not show it.
 - **`write-scale`** — 1…32 writer threads at a fixed dataset size. This is P3.
 - **`aged-scan`** — load, scan, apply 10× random updates, scan again, with
-  clustered promotion / locality-debt enforcement / readahead toggled
-  independently. This is P8, and it is also a mandatory conformance test.
+  readahead on and off. This is P8, and it is also a mandatory conformance test.
 - **`latency-under-compaction`** — a fixed offered load with compaction forced,
   reporting a full latency histogram and every foreground stall over 8 ms. This
   is P9.
-- **`write-once-bulk`** — a sorted bulk load, to exercise the direct-to-cold
-  path that protects P2's promotion term.
+- **`write-once-bulk`** — a sorted bulk load, which never needs collection.
 
 Recorded per run: wall time, **bytes written to the device**, peak RSS, final
 file size, space amplification, CPU seconds, and — for Cryptand — write
@@ -666,65 +608,38 @@ Shorter than it was, but not empty.
 
 | workload | winner | why |
 |---|---|---|
-| Cold random reads of whole documents, **`desktop`/`server` profile** | MVStore / Hive | they inline values; Cryptand pays ~2 I/Os to their 1. **Not true on `mobile`/`tablet`**, which inline documents. |
-| Space amplification | RocksDB leveled | 1.1–1.3× against Cryptand's 1.5× on desktop (~1.2× on mobile). Absolute size still favours Cryptand (§6), but the ratio does not. |
+| Sustained random overwrites, wall time | RocksDB | 1 602 s against 3 504 (R), 8 684 (J) and 10 660 (D) at 40 GB, though it writes 2.6–2.9× the bytes (F-307) |
+| Cold random reads of whole documents | MVStore / Hive | they inline values; Cryptand pays ~2 I/Os to their 1, in every profile |
+| Space amplification | RocksDB leveled | 1.1–1.3× predicted against Cryptand's 1.75× bound. In P2 its file was still the larger one at the end, 93 GB against 69.5 |
 | Write p99 under sustained load | MVStore | compaction exists; paced and bounded, but a copy-on-write B+tree has gentler tails |
 | Multi-process **writing** | RocksDB / SQLite | not in 1.0; multi-process *reading* is supported (`spec/13-operations.md` §8) |
 | Raw single-threaded point-get on a hot cache, C++ vs JVM/Dart | RocksDB | language, not format |
 
-## 10. The `mobile` profile changes the answers
+## 10. The `mobile` profile
 
-Every number above is the `desktop` profile. On `mobile`
-(`spec/12-profiles.md`), `vlog_min = 1024` — the maximum a 4 KiB page allows —
-inlines documents, and the shape of the engine changes with it:
+`mobile` runs the same engine with smaller constants (`spec/12-profiles.md`): a
+4 KiB page, 4 MiB of cache, a 2 MiB memtable, one shard, 4 MiB value-log
+segments, `overlap_bound` 1, and compaction only when idle or charging. Its
+read, write and space shape is the one above, two reads per document included.
+CFF 1.x inlined documents there, at one read each and ~7× write amplification.
 
-| | `mobile` | `desktop` |
-|---|---|---|
-| point read of a document | **1 I/O** | 2 I/Os |
-| scan locality | not applicable — values are inline | clustered by promotion |
-| write amplification | **~7×** on full records | ~2.3× |
-| space amplification | **~1.2×** | ~1.5× |
-| read tail (`overlap_bound`) | 1 segment per level | 2 |
-| memory | 4 MiB cache, 1 memtable shard, no value-log buffers | 64 MiB, 8 shards |
-
-**The high write amplification is the point, not an oversight.** A phone-scale
-Nitrite database writes single-digit megabytes a day; 7× of that is tens of
-megabytes, invisible against a 128 GB device's endurance. What a user *does*
-notice is 400 µs of UFS random read on every document fetch, and paying one
-instead of two is worth far more than the traffic it costs.
-
-If a mobile application is genuinely write-heavy, `vlog_min` is a superblock
-field — lower it, and the engine converts by ordinary compaction with no format
-change (`spec/12-profiles.md` §6). It cannot be raised above `page_size / 4`
-(`spec/00-conventions.md` §8), which is why 1024 and not 4096 is the phone
-number; an application that wants a higher ceiling chooses a larger `page_size`
-at creation.
-
-The full accounting of what the write-path design cost every other property —
-reads, durability, space, memory, latency, complexity — is
-`design/tradeoff-analysis.md`. Writing it turned up four mis-specifications,
-which are fixed and listed there in §7.
-
-Note what is **no longer** on this list: sustained random writes past RAM, and
-write concurrency. Those were the two losses in the earlier design, and §3 and
-§4 are the changes that address them — unconditional key–value separation, no
-write-ahead log, lazy levelling, and per-writer append streams.
+P2, P4 and P9 have not been measured on a phone.
 
 ## 11. Summary of predictions
 
 | | claim | confidence |
 |---|---|---|
 | P1 | segment height ≤ 4 below 613 M docs; key-index interior ≤ 2 MiB per 10⁷ docs | high — arithmetic |
-| P2 | **1.4–1.6× fewer device bytes than Fjall, 4–9× fewer than RocksDB, on sustained random writes ≫ RAM** | medium-high — the missing WAL is structural; the GC term is the risk. Measured 12-03: holds at 4096 B (2.32×), refuted for inline values (1000 B: 9.56× vs RocksDB 5.45×), §3.5 |
-| P3 | **≥ 2× RocksDB and ≥ 3× Fjall at 16 writer threads** | medium-high — Fjall as used is single-writer; RocksDB has one WAL |
+| P2 | **1.4–1.6× fewer device bytes than Fjall, 4–9× fewer than RocksDB, on sustained random writes ≫ RAM** | **measured: 2.6–2.9× fewer than RocksDB**, so the range is missed; Fjall has no complete run; the throughput half is refuted, §3.5 |
+| P3 | **≥ 2× RocksDB and ≥ 3× Fjall at 16 writer threads** | own scaling measured in durable modes only (§4); the comparison is not |
 | P4 | reads at parity on whole documents, ≥ 3× MVStore on projections, ≥ 5× on key-only scans | medium-high |
 | P5 | paged scan ~1.0–1.2× full scan; Rust's 40.4× collapses | **high** — cause known, directly fixed |
 | P6 | ≤ 0.6× MVStore file size | high — the name dictionary alone accounts for it |
-| P7 | RSS bounded by the cache budget; Hive linear in keys | **high** — Hive's behaviour is documented |
+| P7 | RSS bounded by the cache budget; Hive linear in keys | bounded, yes; within 25 % of the budget, no: 2× in Rust, up to 4× in Java at 40 GB (§7) |
 | P9 | write p99 within 5× p50; no mobile foreground stall over 8 ms | medium — the mechanisms are specified, the constants are guesses |
-| P10 | `segments_probed_per_lookup` p99 ≤ 2 | **CONFIRMED** at p99 1 / p99.9 2, 10⁴–2×10⁵ docs — but only with §4's early exit, and it is the filter rather than range partitioning that delivers it |
+| P10 | `segments_probed_per_lookup` p99 ≤ 2 | **CONFIRMED** at p99 1 / p99.9 2, 10⁴–2×10⁵ docs (1.x) — but only with §4's early exit, and it is the filter rather than range partitioning that delivers it |
 | P11 | encryption costs ≤ 5 % throughput on phone/SATA, ≤ 15 % on NVMe; the real cost is a ~250–500 ms open | throughput half still unmeasured (needs real storage); **open half measured and MISSED** — 405 ms `mobile` / 2183 ms `desktop` in pure Dart, because the targets assumed a native KDF with parallel lanes |
-| **P8** | **aged full scans ≤ 1.5× fresh, `value_reads_per_scanned_row` < 0.3; ≥ 6× with the mechanisms disabled** | medium-high — clustering is now structural rather than scheduled, so the mechanism runs whether or not anyone remembers to trigger it |
+| **P8** | **aged full scans ≤ 1.5× fresh, `value_reads_per_scanned_row` < 0.3** | **CONFIRMED** on 2.0: at most 1.09× and 0.080, up to 3×10⁶ documents (§5.2) |
 | — | space amplification worse than leveled RocksDB | high, and deliberate |
 | — | ~2 I/Os instead of 1 on cold whole-document reads | high, and deliberate |
 | — | worse write and read p99 | high, and deliberate |
