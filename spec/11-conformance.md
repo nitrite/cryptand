@@ -320,11 +320,9 @@ Rules:
 - **An aged-scan test is mandatory.** Load a dataset, scan it, apply 10× its
   size in random updates, then scan again. The second scan MUST cost no more
   than **1.5×** the first, and `value_reads_per_scanned_row` MUST stay below
-  **0.3**. **CFF 2.0: both thresholds are under review** (N1 approval, 12-08):
-  they were measured with promotion and the locality-debt bound, both removed;
-  scan locality now comes only from collection's key-sorted survivor runs and
-  from readahead (`04-segments.md` §8.1). PLAN N6 measures the aged scan under
-  CFF 2.0 and the numbers here are restated from that measurement.
+  **0.3**. Scan locality comes from collection's key-sorted survivor runs and
+  from readahead (`04-segments.md` §8.1). Measured on CFF 2.0 at up to 3×10⁶
+  documents, the worst of the three implementations was 1.09× and 0.080.
 
   **The fixture MUST use values longer than `inline_max`**, or nothing this
   test exists to enforce engages.

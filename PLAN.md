@@ -75,7 +75,7 @@ walks (F-240..F-251), so the three no longer run the same algorithm.
 | N3 | Implement in R, J, D from the spec | done (12-23) |
 | N4 | Delete the old machinery | done (12-23) |
 | N5 | Correctness: vectors, interop, fuzz, crash torture | done (12-24) |
-| N6 | Measure G1–G4 at 40 GB, tune | measured (12-26, RESULTS §13); left: 11 §6 limits [H] |
+| N6 | Measure G1–G4 at 40 GB, tune | done (12-26, RESULTS §13); G3 and P2 wall time missed: F-315, F-307 |
 | N7 | Re-run scale and soak rungs | todo |
 
 ### N0 — Baseline and divergence map

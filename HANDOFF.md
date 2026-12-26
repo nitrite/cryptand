@@ -44,7 +44,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 - `tombstone_count` counts DELETE only (04 §2); after corruption, background maintenance stays stopped until reopen, fine for 1.0
   (F-283, 13 §4) (human 12-23).
-- 11 §6 aged-scan thresholds (1.5x, 0.3) stay "under review" until N6 measures CFF 2.0 (human 12-08); measured 12-26, see Next action.
+- 11 §6 aged-scan limits stay 1.5x and 0.3, no longer under review (human 12-26).
 
 - Scope = three engine packages; Dart ships 1.0.0 (go 10-27). Freeze/tag dates
   (10-27/10-30) passed; schedule for 6.6–6.8, M7, M8 to be set by the human.
@@ -63,8 +63,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 1. N6: measured and written up in RESULTS §13. G1 and G2 met in all 12 rows and read p50 met; G3 (F-315) and P2 wall time (F-307) missed.
    `design/`, `adoption/rollout.md` and README describe CFF 2.0. Crash tests on 29be2a9 clean 12-26 (`~/n6-logs/crash2`).
    The full gate on aa627e0 found F-317 (Dart), fixed; every other stage was green, 200 kills per language included.
-   Left: 11 §6's aged-scan limits: measured at most 1.09x and
-   0.080, so 1.5x and 0.3 can stay and the "under review" note go. That is a MUST, so it needs the human.
+   N6 done: 11 §6 keeps 1.5x and 0.3 (human 12-26).
 2. N7's rungs are done 12-26, all exit 0 and sound: RESULTS.md §11, with the regressions past 1.0 and their reasons (scan, get p99 and
    load are not profiled). The 24 h soaks were stopped 12-26 09:10 for F-310 and restarted from zero on its first fix, R, J, D in turn (about
    3 days; `~/n7-logs/STATUS`, `<lang>-soak.log` must end `exit 0`). Then add them to RESULTS.md against §8.
