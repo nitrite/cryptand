@@ -120,8 +120,10 @@ Measured: Rust, 175 % budget, load included, RESULTS §13. There is no WAL row,
 because the value-log record is the durability record.
 
 - **Collection matches the model** (`spec/04-segments.md` §6.10): moved plus user
-  bytes over user bytes is 1.37 at both sizes, against 1.38. Rust writes 20 % more
-  than the bytes it moves at 40 GB; Java does not (F-316).
+  bytes over user bytes is 1.37 at both sizes, against 1.38. The
+  measured column also holds 0.08 of internal-tree pages at 40 GB, written by the
+  commits that end a move. Those pages came from writing one small tree many times
+  per commit, fixed after this run (F-316).
 - **The key index does not match.** The model takes a fixed five rewrites per
   entry. The real count is higher at 40 GB than at 4 GB, though both reach the same
   deepest level; about 60 % of it is merging within level 2 and into the last

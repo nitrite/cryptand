@@ -227,6 +227,7 @@ impl Checkpoints for Engine {
         self.vector_indexes.clear();
         self.catalog.tree.discard_pending();
         self.attributes.tree.discard_pending();
+        self.vlog_stats_tree.discard_pending();
         for (t, root, nonce) in [
             (&mut self.catalog.tree, c.catalog_root, c.root_nonces[0]),
             (&mut self.attributes.tree, c.attributes_root, c.root_nonces[2]),

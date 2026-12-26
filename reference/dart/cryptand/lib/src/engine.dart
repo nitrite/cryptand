@@ -339,7 +339,7 @@ final class Engine {
   void writeVlogStats() {
     if (_memtable.isEmpty) settleCounts();
     final stats = outerTrees['tree 7'] ??=
-        CowTree(store, treeId: TreeId.vlogStats);
+        (CowTree(store, treeId: TreeId.vlogStats)..deferred = true);
     for (final id in vlogWritten.keys.toList()) {
       if (!vlog.segments.containsKey(id)) {
         stats.remove(encodeKey(CInt.of(NumType.u64, id)));
@@ -353,6 +353,9 @@ final class Engine {
       stats.put(encodeKey(CInt.of(NumType.u64, v.id)), rec);
       vlogWritten[v.id] = rec;
     }
+    // F-316: at once; a flush changes nearly every entry, and a path copy
+    // each wrote the tree many times over.
+    stats.flush();
   }
 
   /// Rebuilds the value log from tree 7. [restored]: a checkpoint's. A segment

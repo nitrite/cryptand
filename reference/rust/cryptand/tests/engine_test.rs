@@ -1001,3 +1001,37 @@ fn levels_grow_with_the_last_level_and_survive_reopen() {
         assert_eq!(e.get(T, &Value::NitriteId(i)).unwrap().as_deref(), Some(&v[..]));
     }
 }
+
+/// F-316: overwrites touch the counters of nearly every value-log segment, and
+/// a path copy per segment wrote tree 7 many times over in one commit.
+#[test]
+fn a_commit_writes_the_value_log_stats_tree_at_most_once() {
+    let (_t, mut e) = engine("f316", Profile::Desktop);
+    e.sb.vlog_segment_bytes = 64 << 10;
+    let mut x = 1u64;
+    let mut big = || -> Vec<u8> {
+        (0..2000)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (x >> 56) as u8
+            })
+            .collect()
+    };
+    for i in 0..5000 {
+        e.put(T, &Value::NitriteId(i), &big()).unwrap();
+    }
+    e.flush().unwrap();
+    e.commit(Durability::Os).unwrap();
+    let segments = e.vlog_stats.len() as u64;
+    assert!(segments > 100, "{segments}");
+    for i in (0..5000).step_by(10) {
+        e.put(T, &Value::NitriteId(i), &big()).unwrap();
+    }
+    e.flush().unwrap();
+    let before = e.vlog_stats_tree.pages_copied;
+    e.commit(Durability::Os).unwrap();
+    let written = e.vlog_stats_tree.pages_copied - before;
+    let mut pages = Vec::new();
+    e.vlog_stats_tree.reachable(&mut e.pager, &mut pages).unwrap();
+    assert!(written <= 3 * pages.len() as u64, "{written} pages written for a tree of {}", pages.len());
+}

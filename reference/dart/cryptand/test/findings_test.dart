@@ -242,6 +242,25 @@ void main() {
         contains(contains('stores a different key')));
   });
 
+  test('F-316: value-log stats are written at once, not a path copy each', () async {
+    final e = Engine(valueCodec: 0, vlogSegmentBytes: 64 << 10);
+    final v = Uint8List(2000);
+    for (var i = 0; i < 5000; i++) {
+      await e.put(t, CNitriteId(i), v);
+    }
+    await e.flush();
+    e.writeVlogStats();
+    expect(e.vlog.segments.length, greaterThan(100));
+    for (var i = 0; i < 5000; i += 10) {
+      await e.put(t, CNitriteId(i), v);
+    }
+    await e.flush();
+    final before = e.store.pageWrites;
+    e.writeVlogStats();
+    final pages = e.outerTrees['tree 7']!.reachablePages().length;
+    expect(e.store.pageWrites - before, lessThanOrEqualTo(2 * pages));
+  });
+
   test('F-317: verify reports a damaged record of a superseded version', () async {
     final e = Engine();
     await e.put(t, CNitriteId(1), big(1));

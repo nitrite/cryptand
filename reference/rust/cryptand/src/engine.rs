@@ -586,7 +586,7 @@ impl Engine {
             catalog: Catalog::new((0, 0), tree_id::FIRST_USER_TREE as u64),
             attributes: Attributes::new((0, 0)),
             freelist: CowTree::new(tree_id::FREE_SPACE, 0, 0),
-            vlog_stats_tree: CowTree::new(tree_id::VLOG_STATS, 0, 0),
+            vlog_stats_tree: CowTree { deferred: true, ..CowTree::new(tree_id::VLOG_STATS, 0, 0) },
             checkpoints: CowTree::new(tree_id::CHECKPOINTS, 0, 0),
             changefeed: CowTree::new(tree_id::CHANGE_FEED, 0, 0),
             memtable: (0..shards).map(|_| Default::default()).collect(),
@@ -820,7 +820,7 @@ impl Engine {
             catalog: Catalog::new((sb.catalog_root, sb.root_nonces[0]), sb.next_tree_id),
             attributes: Attributes::new((sb.attributes_root, sb.root_nonces[2])),
             freelist: CowTree::new(tree_id::FREE_SPACE, sb.freelist_root, sb.root_nonces[1]),
-            vlog_stats_tree: CowTree::new(tree_id::VLOG_STATS, sb.vlog_stats_root, sb.root_nonces[4]),
+            vlog_stats_tree: CowTree { deferred: true, ..CowTree::new(tree_id::VLOG_STATS, sb.vlog_stats_root, sb.root_nonces[4]) },
             checkpoints: CowTree::new(tree_id::CHECKPOINTS, sb.checkpoint_root, sb.root_nonces[5]),
             changefeed: CowTree::new(tree_id::CHANGE_FEED, sb.changefeed_root, sb.root_nonces[6]),
             memtable: (0..shards).map(|_| Default::default()).collect(),
@@ -967,13 +967,13 @@ impl Engine {
         Ok(())
     }
 
-    /// F-211: writes the catalog, tree index and attributes edits held in
-    /// memory, stamped with this commit (01 §3; F-221: they carried 0).
+    /// F-211: writes the catalog, tree index, attributes and (F-316: a flush
+    /// dirties nearly every entry) value-log stats edits held in memory, stamped with this commit (01 §3; F-221: they carried 0).
     /// Runs before anything reads those trees' pages or roots.
     pub(crate) fn flush_reserved(&mut self) -> Result<()> {
         // 01 §3: the commit that publishes it (§2.2 needs S < commit_id).
         let c = self.sb.commit_id + 1;
-        for t in [&mut self.catalog.tree, &mut self.catalog.by_id, &mut self.attributes.tree] {
+        for t in [&mut self.catalog.tree, &mut self.catalog.by_id, &mut self.attributes.tree, &mut self.vlog_stats_tree] {
             t.commit_id = c;
             t.flush(&mut self.pager)?;
         }

@@ -506,7 +506,8 @@ Where the bytes go (R, 1000 B random, GB written):
 - The key index does not: 71.2 GB is 0.45x the logical bytes, 0.56x with the internal trees, where the model says about 0.2. At 4 GB it is
   0.25x. Both sizes reach level 3; why the larger one merges more was not looked into.
 - Rust writes 28.4 GB more than Java for the same 60.1 GB of moved records: 16.4 GB more internal-tree pages (18.4 against 2.0) and
-  12.2 GB more in collection (F-316).
+  12.2 GB more in collection (F-316). Both are pages of tree 7, written once per changed segment and
+  commit; fixed after these runs (12-27), which have not been repeated.
 
 Aged scan (section 12), after F-311 to F-313: at most 1.09x fresh and 0.080 value reads per row, up to 10^6 documents in R, 3x10^6 in J
 and 10^5 in D. The 1.5x and 0.3 of 11 §6 hold with room.

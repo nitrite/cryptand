@@ -1446,7 +1446,8 @@ abstract final class DatabaseFile {
       e.outerTrees['tree 7'] = CowTree(store,
           treeId: TreeId.vlogStats,
           root: sb.vlogStatsRoot,
-          rootNonce: sb.rootNonces[4]);
+          rootNonce: sb.rootNonces[4])
+        ..deferred = true;
       e.loadVlogStats();
       // F-045: ids are "globally unique, never reused" (04 §2.1). A collected
       // segment has no tree-7 entry, so the highest adopted id can be below the
