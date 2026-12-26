@@ -547,13 +547,15 @@ final class Engine {
   int _evictedPageReads = 0;
 
   /// The segment [r] names: resident, or read from its extent and admitted.
-  Segment segment(SegmentRef r) {
+  /// [check] false leaves the budget check on a hit to the caller: a lookup
+  /// that asks many segments checks once after the last (F-310).
+  Segment segment(SegmentRef r, {bool check = true}) {
     final hit = extents.remove(r.segmentId);
     if (hit != null) {
       cacheHits++;
       extents[r.segmentId] = hit;
       // F-151: a lazy segment grows after it is admitted.
-      _evict(hit);
+      if (check) _evict(hit);
       return hit;
     }
     cacheMisses++;
@@ -722,22 +724,71 @@ final class Engine {
   /// The Rust implementation carries the same list for the same reason.
   final List<RangeDelete> _memtableRangeDeletes = [];
 
-  /// For `verify`: the value-log pointers of unflushed entries, by internal key.
+  /// For tests: the value-log pointers of unflushed entries, by internal key.
   List<(Uint8List, VlogPointer)> get memtablePointers => [
         for (final e in _memtable.entries())
           if (e.valueKind == ValueKind.vlog)
             (e.internalKey, VlogPointer.decode(e.value))
       ];
 
-  /// For `verify`: every memtable entry as (internal key, value kind, value).
-  Iterable<(Uint8List, int, Uint8List)> get memtableEntriesNow =>
-      _memtable.entries().map((p) => (p.internalKey, p.valueKind, p.value));
-
   /// A restore put older roots back: the next `verify` sets [liveKeyBytes].
   bool recountKeyBytes = false;
 
-  /// For `verify`: the seq of [user]'s current entry, expired or not.
-  int? currentSeq(Uint8List user) => _winnerAt(user, null, expiry: false)?.seq;
+  /// 04 §6.7, from the index: every value-log segment's live (bytes, raw,
+  /// records), and `live_key_bytes`. F-310: one merge of every run and the
+  /// memtable, newest version of a key first. Looking each row up asked every
+  /// L0 segment, and an aged file has hundreds.
+  (Map<int, (int, int, int)>, int) liveTotals() {
+    final refs = [for (var l = 0; l <= lastLevel; l++) ...refsAt(l)];
+    final rds = RangeSweep([
+      ..._memtableRangeDeletes,
+      for (final r in refs)
+        if (r.hasRangeDeletes) ...segment(r).rangeDeletes
+    ]);
+    final runs = [
+      _memtable.entries().map(
+          (p) => SegRecord(p.internalKey, p.valueKind, p.value, p.expiryMs)),
+      for (final c in RunCursor.of(this, refs)) _drain(c),
+    ].map((r) => r.iterator).toList();
+    final heads = SplayTreeSet<(SegRecord, int)>((a, b) {
+      final c = compareKeys(a.$1.internalKey, b.$1.internalKey);
+      return c != 0 ? c : a.$2.compareTo(b.$2);
+    });
+    for (var i = 0; i < runs.length; i++) {
+      if (runs[i].moveNext()) heads.add((runs[i].current, i));
+    }
+    final live = <int, (int, int, int)>{};
+    var keyBytes = 0;
+    Uint8List? last;
+    while (heads.isNotEmpty) {
+      final head = heads.first;
+      heads.remove(head);
+      final (rec, i) = head;
+      if (runs[i].moveNext()) heads.add((runs[i].current, i));
+      // 04 §5: a RANGE_DELETE is not a version of its start key.
+      if (rec.op == Op.rangeDelete) continue;
+      final ik = rec.internalKey;
+      final user = Uint8List.sublistView(ik, 0, ik.length - 9);
+      if (last != null && compareKeys(last, user) == 0) continue;
+      last = user;
+      if (rec.op != Op.put || rds.seqAt(user) > rec.seq) continue;
+      final cke = user.length - 4;
+      keyBytes +=
+          cke + (rec.valueKind == ValueKind.inline ? rec.value.length : 0);
+      if (rec.valueKind == ValueKind.vlog) {
+        final p = VlogPointer.decode(rec.value);
+        final (b, r, n) = live[p.segmentId] ?? (0, 0, 0);
+        live[p.segmentId] = (b + p.len, r + cke + p.rawLen, n + 1);
+      }
+    }
+    return (live, keyBytes);
+  }
+
+  static Iterable<SegRecord> _drain(RunCursor c) sync* {
+    for (; c.isValid; c.next()) {
+      yield c.record();
+    }
+  }
 
   final Memtable _memtable = Memtable();
 
@@ -2361,12 +2412,13 @@ final class Engine {
     // segment_id is not newest-first across groups: finish the level first.
     // L0 is flush-ordered, so its first hit is its newest.
     int? hitLevel;
+    Segment? asked;
     for (final ref in memHit ? const <SegmentRef>[] : _candidateRefs()) {
       if (hitLevel != null && (hitLevel == 0 || ref.level > hitLevel)) {
         stop = true;
       }
       if (!ref.covers(prefix)) continue;
-      final s = segment(ref);
+      final s = asked = segment(ref, check: false);
       final f = s.hasFilter;
       // §4: a segment that may hold a covering range delete MUST NOT be
       // pruned by its filter, which contains point keys only.
@@ -2385,6 +2437,7 @@ final class Engine {
       if (best == null || rec.seq > best.seq) best = rec;
       if (earlyExit) hitLevel ??= ref.level;
     }
+    if (asked != null) _evict(asked);
     segmentsProbed.add(probed);
 
     // §4: `rd` is the greatest RANGE_DELETE seq covering this key at or below

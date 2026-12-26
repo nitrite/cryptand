@@ -190,7 +190,7 @@ impl EngineRepair for Engine {
         }
         // 04 §6.7: exact. An index this damaged leaves the overstatement, which
         // only keeps dead records longer.
-        if let Ok(live) = self.live_sums() {
+        if let Ok((live, _)) = self.live_totals() {
             for (id, s) in self.vlog_stats.iter_mut().filter(|(_, s)| !s.retired()) {
                 (s.live_bytes, s.live_raw, s.live_records) = live.get(id).copied().unwrap_or_default();
             }

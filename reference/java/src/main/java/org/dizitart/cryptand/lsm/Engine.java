@@ -1136,15 +1136,41 @@ public final class Engine implements AutoCloseable {
         }
     }
 
-    /** For {@code Verify}: every memtable entry. */
-    public Iterable<BtreePage.Leaf> memtableEntries() {
-        List<BtreePage.Leaf> out = new ArrayList<>();
+    /**
+     * For {@code Verify}, which holds the structure lock: every key's current entry (04 §6.7),
+     * expired or not. F-310: one merge of every segment and the memtable, newest version of a key
+     * first. Looking each row up asked every L0 segment, and an aged file has hundreds.
+     */
+    public void eachCurrent(java.util.function.Consumer<BtreePage.Leaf> to) {
+        List<RangeDelete> rds = new ArrayList<>(pendingRangeDeletes);
+        java.util.TreeMap<byte[], BtreePage.Leaf> resident = new java.util.TreeMap<>(BtreePage::memcmp);
         for (var shard : shards) {
             for (Memtable.Cursor c = shard.from(null, Long.MAX_VALUE); c.isValid(); c.next()) {
-                out.add(c.entry());
+                resident.put(c.key(), c.entry());
             }
         }
-        return out;
+        List<EntrySource> sources = new ArrayList<>();
+        sources.add(new EntrySource.OfMap(resident));
+        for (SegmentMeta m : manifest.all()) {
+            Segment seg = Segment.open(pager, m);
+            rds.addAll(seg.rangeDeletes());
+            sources.add(new EntrySource.OfSegment(seg));
+        }
+        rds.replaceAll(rd -> new RangeDelete(rd.treeId(), Ikey.userKey(rd.treeId(), rd.start()),
+                Ikey.userKey(rd.treeId(), rd.end()), rd.seq()));
+        RangeSweep sweep = new RangeSweep(rds, false);
+        byte[] last = null;
+        for (EntrySource.Merge merge = new EntrySource.Merge(sources); merge.isValid(); merge.next()) {
+            byte[] ik = merge.key();
+            // 04 §5: a RANGE_DELETE is not a version of its start key.
+            if (Ikey.opOf(ik) == BtreePage.Op.RANGE_DELETE || last != null && Ikey.hasUserKey(ik, last)) {
+                continue;
+            }
+            last = Ikey.userKeyOf(ik);
+            if (Ikey.opOf(ik) == BtreePage.Op.PUT && sweep.seqAt(last) <= Ikey.seqOf(ik)) {
+                to.accept(merge.entry());
+            }
+        }
     }
 
     /** Step 3 of {@link #commitBatch}: every value to its final location. */

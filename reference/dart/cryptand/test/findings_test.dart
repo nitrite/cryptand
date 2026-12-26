@@ -161,6 +161,28 @@ void main() {
     expect(e.scanTree(t).length, 81);
   });
 
+  test('F-310: verify counts the live records in one merge, not a lookup per row', () async {
+    final rnd = Random(310);
+    final e = Engine();
+    for (var i = 0; i < 3000; i++) {
+      final tr = t + rnd.nextInt(2), k = rnd.nextInt(400);
+      final n = rnd.nextInt(10);
+      if (n == 0) {
+        await e.remove(tr, CNitriteId(k));
+      } else if (n == 1) {
+        await e.removeRange(tr, CNitriteId(k), CNitriteId(k + 1 + rnd.nextInt(20)));
+      } else {
+        await e.put(tr, CNitriteId(k), big(i & 255, n < 6 ? 2000 : 8));
+      }
+      if (i % 100 == 60) await e.flush();
+      if (i % 500 == 499) {
+        final hits = e.cacheHits;
+        expect(e.verifyStructure().findings, isEmpty, reason: 'write $i');
+        expect(e.cacheHits - hits, lessThan(100), reason: 'verify looks rows up one by one');
+      }
+    }
+  });
+
   test('F-309: overlapping range deletes match the model, scans and compaction', () async {
     // Nested, overlapping and touching ranges in two trees; the range deletes
     // go in the same pass, so a row kept in error shows.

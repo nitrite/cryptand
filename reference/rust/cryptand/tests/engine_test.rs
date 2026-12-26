@@ -312,6 +312,40 @@ fn compaction_does_not_resurrect_rows_hidden_by_a_range_delete() {
 /// F-309: compaction and scans keep only the range deletes open at their
 /// position. Nested, overlapping and touching ranges in two trees, against a
 /// model; the range deletes go in the same pass, so a row kept in error shows.
+/// F-310: `verify` counts the live records in one merge, not a lookup per row,
+/// and agrees with the counters the writes kept.
+#[test]
+fn verify_counts_live_records_in_one_merge() {
+    let mut x = 310u64;
+    let mut rnd = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n) as i64
+    };
+    let (_t, mut e) = engine("verify-merge", Profile::Desktop);
+    for i in 0..3000i64 {
+        let (tree, k) = (T + rnd(2) as u32, rnd(400));
+        match rnd(10) {
+            0 => { e.remove(tree, &Value::NitriteId(k)).unwrap(); }
+            1 => { e.remove_range(tree, &Value::NitriteId(k), &Value::NitriteId(k + 1 + rnd(20))).unwrap(); }
+            n => {
+                let len = if n < 6 { 2000 } else { 8 };
+                e.put(tree, &Value::NitriteId(k), &vec![i as u8; len]).unwrap();
+            }
+        }
+        if i % 100 == 60 {
+            e.flush().unwrap();
+        }
+        if i % 500 == 499 {
+            let hits = e.counters.page_cache_hits;
+            let r = e.verify().unwrap();
+            assert!(r.findings.is_empty(), "{:?}", r.findings);
+            assert!(e.counters.page_cache_hits - hits < 100, "verify looks rows up one by one");
+        }
+    }
+}
+
 #[test]
 fn overlapping_range_deletes_match_the_model() {
     let mut x = 309u64;

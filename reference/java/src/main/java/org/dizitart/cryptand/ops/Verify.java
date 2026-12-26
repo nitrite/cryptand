@@ -286,16 +286,29 @@ public final class Verify {
     /** {@link Engine#quietSeq} at the start: a write during the walk changes what the counters count. */
     private long quiet;
 
-    private void tallyKey(BtreePage.Leaf cell) {
-        byte[] ik = cell.key();
-        if (Ikey.opOf(ik) != BtreePage.Op.PUT) {
+    /** 04 §6.7: each value-log segment's live (bytes, raw, records); null when damage hides entries. */
+    private Map<Long, long[]> live;
+
+    private boolean sound() {
+        return findings.stream().allMatch(f -> f.kind() == Kind.LEAK || f.kind() == Kind.WARNING);
+    }
+
+    private void tallyLive() {
+        if (!sound()) {
             return;
         }
-        byte[] cke = Ikey.ckeOf(ik);
-        BtreePage.Leaf now = engine.newestVersion(Ikey.treeIdOf(ik), cke, Long.MAX_VALUE);
-        if (now != null && Ikey.seqOf(now.key()) == Ikey.seqOf(ik)) {
-            keyBytes += cke.length + (cell.kind() == BtreePage.Kind.INLINE ? cell.value().length : 0);
-        }
+        live = new HashMap<>();
+        engine.eachCurrent(cell -> {
+            int cke = Ikey.ckeOf(cell.key()).length;
+            keyBytes += cke + (cell.kind() == BtreePage.Kind.INLINE ? cell.value().length : 0);
+            if (cell.kind() == BtreePage.Kind.VLOG) {
+                VlogPointer p = VlogPointer.decode(cell.value());
+                long[] t = live.computeIfAbsent(p.segmentId(), k -> new long[3]);
+                t[0] += p.len();
+                t[1] += cke + p.rawLen();
+                t[2]++;
+            }
+        });
     }
 
     private boolean quiet() {
@@ -303,11 +316,8 @@ public final class Verify {
     }
 
     private void checkKeyBytes() {
-        for (BtreePage.Leaf cell : engine.memtableEntries()) {
-            tallyKey(cell);
-        }
         long have = engine.liveKeyBytes();
-        if (!quiet() || findings.stream().anyMatch(f -> f.kind() != Kind.LEAK && f.kind() != Kind.WARNING)) {
+        if (live == null || !quiet() || !sound()) {
             return; // damage hides entries
         }
         if (recounted != null) {
@@ -330,6 +340,7 @@ public final class Verify {
         }
         verifyDisjointness(segments);
         verifyInternalTrees(sb);
+        tallyLive();
         verifyValueLog();
         checkKeyBytes();
         verifyFreeSpace(sb);
@@ -418,7 +429,6 @@ public final class Verify {
                     break;
                 }
                 verifyValuePointer(m, cell);
-                tallyKey(cell);
                 if (!c.next()) {
                     break;
                 }
@@ -678,13 +688,11 @@ public final class Verify {
                         + ", created " + head.createdSeq + ") tree7(" + s.segmentId + ", stream "
                         + s.stream + ", created " + s.createdSeq + ")"));
             }
-            long trueLive = 0, trueRaw = 0, trueRecords = 0;
-            boolean walked = true;
             long offset = head.dataOffset;
             VlogStats now = current.get(s.segmentId);
             long end = head.dataOffset + now.bytes;
+            int before = findings.size();
             while (offset < end) {
-                VlogSegment.Record rec;
                 int total;
                 try {
                     byte[] lead = new byte[(int) Math.min(16, end - offset)];
@@ -694,34 +702,24 @@ public final class Verify {
                     if (len < 0 || len > end - offset - r.consumed()) { // F-138: before the cast
                         findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId
                                 + " has a record running past its durable watermark"));
-                        walked = false;
                         break;
                     }
                     total = (int) (len + r.consumed());
                     byte[] buf = new byte[total];
                     pager.file().readFully(pager.offsetOf(head.startPage) + offset, buf, 0, total);
-                    rec = engine.vlog().decodeAt(head, buf, offset);
+                    engine.vlog().decodeAt(head, buf, offset);
                 } catch (RuntimeException e) {
                     report(e, "value-log segment " + s.segmentId + " at " + offset);
-                    walked = false;
                     break;
-                }
-                BtreePage.Leaf live = engine.newestVersion(rec.treeId(), rec.key(), Long.MAX_VALUE);
-                if (live != null && live.kind() == BtreePage.Kind.VLOG) {
-                    VlogPointer lp = VlogPointer.decode(live.value());
-                    if (lp.segmentId() == s.segmentId && lp.offset() == offset) {
-                        trueLive += total;
-                        trueRaw += rec.key().length + rec.value().length;
-                        trueRecords++;
-                    }
                 }
                 offset += total;
             }
-            // Invariant 10 (04 §6.7, CFF 2.0): exact. A walk cut short proves nothing.
-            if (walked && quiet() && (now.liveBytes != trueLive || now.liveRaw != trueRaw || now.liveRecords != trueRecords)) {
+            // Invariant 10 (04 §6.7, CFF 2.0): exact. A walk cut short is a finding, and proves nothing.
+            long[] t = live == null ? null : live.getOrDefault(s.segmentId, new long[3]);
+            if (t != null && findings.size() == before && quiet() && (now.liveBytes != t[0] || now.liveRaw != t[1] || now.liveRecords != t[2])) {
                 findings.add(new Finding(Kind.CORRUPTION, "value-log segment " + s.segmentId + ": tree 7 counts live "
                         + now.liveBytes + "/" + now.liveRaw + "/" + now.liveRecords + " (bytes/raw/records), the index holds "
-                        + trueLive + "/" + trueRaw + "/" + trueRecords));
+                        + t[0] + "/" + t[1] + "/" + t[2]));
             }
         }
     }

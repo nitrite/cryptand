@@ -106,15 +106,18 @@ impl Engine {
         // entry, filters, and the early exit at a level boundary. The deepest
         // level's filter is not asked: an overwritten key is there, and the
         // filter page costs the read the leaf would.
-        let cands = if best.is_some() { Vec::new() } else { self.candidates_for(user_key)? };
+        let cands = if best.is_some() { Default::default() } else { self.candidate_order()? };
         let hash = crate::hash::cfh64(user_key);
-        let deepest = cands.last().map_or(0, |r| r.level);
+        let covering = || cands.iter().filter(|r| r.covers(user_key));
+        let deepest = covering().next_back().map_or(0, |r| r.level);
         let mut hit_level: Option<u8> = None;
-        for r in &cands {
+        let mut asked = None;
+        for r in covering() {
             if hit_level.is_some_and(|l| l == 0 || r.level > l) {
                 break;
             }
-            let seg = self.segment(r)?;
+            let seg = self.segment_unchecked(r)?;
+            asked = Some(r.segment_id);
             if self.filters && !r.has_range_deletes && r.level < deepest && !seg.may_contain_hash(hash) {
                 continue;
             }
@@ -126,6 +129,9 @@ impl Engine {
                     hit_level = Some(r.level);
                 }
             }
+        }
+        if let Some(id) = asked {
+            self.evict_over_budget(id);
         }
         let Some(rec) = best else { return Ok(None) };
         if rec.op() == op::DELETE || self.range_delete_seq(tree, user_key, None)? > rec.seq() {

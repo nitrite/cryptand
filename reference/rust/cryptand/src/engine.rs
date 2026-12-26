@@ -2210,7 +2210,7 @@ impl Engine {
     /// F-151: segments fill page by page after they are admitted, so a hit
     /// can push the cache over its budget too. ponytail: sums every cached
     /// segment per fetch; a running total if the cache ever holds thousands.
-    fn evict_over_budget(&mut self, id: u64) {
+    pub(crate) fn evict_over_budget(&mut self, id: u64) {
         let budget = self.profile.page_cache_bytes;
         while self.segments.len() > 1 && self.page_cache_resident_bytes() > budget {
             let victim = self
@@ -2256,6 +2256,15 @@ impl Engine {
             self.evict_over_budget(r.segment_id);
         }
         match s {
+            Some(s) => Ok(s),
+            None => self.segment_miss(r),
+        }
+    }
+
+    /// [`Self::segment`] without the budget check on a hit, for a lookup that
+    /// asks many segments and checks once after the last (F-310).
+    pub(crate) fn segment_unchecked(&mut self, r: &SegmentRef) -> Result<Arc<Segment>> {
+        match self.segment_hit(r) {
             Some(s) => Ok(s),
             None => self.segment_miss(r),
         }
@@ -2394,7 +2403,7 @@ impl Engine {
     ///
     /// `manifest_any_range_deletes` is computed on the same walk, because it is
     /// the same question asked of the same entries.
-    fn candidate_order(&mut self) -> Result<Arc<Vec<SegmentRef>>> {
+    pub(crate) fn candidate_order(&mut self) -> Result<Arc<Vec<SegmentRef>>> {
         let epoch = self.manifest_stamp();
         if self.manifest_cache_epoch != epoch {
             self.invalidate_manifest_cache(epoch);
@@ -2488,6 +2497,7 @@ impl Engine {
         // any age, so the early exit waits for the level boundary. L0 is in
         // flush order, so its first hit is its newest.
         let mut hit_level: Option<u8> = None;
+        let mut asked = None;
         for r in cands.iter() {
             if hit_level.is_some_and(|l| l == 0 || r.level > l) {
                 break;
@@ -2503,7 +2513,8 @@ impl Engine {
                     r.segment_id
                 )));
             }
-            let seg = self.segment(r)?;
+            let seg = self.segment_unchecked(r)?;
+            asked = Some(r.segment_id);
             if self.filters && !r.has_range_deletes {
                 self.counters.filter_probes += 1;
                 if !seg.may_contain_hash(hash) {
@@ -2529,6 +2540,9 @@ impl Engine {
             } else {
                 self.counters.filter_false_positives += 1;
             }
+        }
+        if let Some(id) = asked {
+            self.evict_over_budget(id);
         }
         self.counters.segments_probed.record(probes);
 
@@ -2670,26 +2684,68 @@ impl Engine {
 
     /// The value-log pointers of unflushed entries: user key, seq, pointer.
     /// Every memtable entry's (user key, seq, `live_key_bytes` share).
-    pub(crate) fn memtable_key_shares(&self) -> Result<Vec<(Vec<u8>, u64, u64)>> {
-        let mut out = Vec::new();
-        for e in self.memtable.iter().flat_map(|s| s.iter()) {
-            let ik = e.key;
-            let p = parse_internal_key(ik)?;
-            if p.op == op::PUT {
-                let inline = if e.value_kind == value_kind::INLINE { e.value.len() } else { 0 };
-                let uk = user_part(ik);
-                out.push((uk.to_vec(), p.seq, (uk.len() - 4 + inline) as u64));
+    /// 04 §6.7, from the index: every value-log segment's (live_bytes,
+    /// live_raw, live_records), and `live_key_bytes`. F-310: one merge of every
+    /// run and the memtable, newest version of a key first. Looking each row up
+    /// asked every L0 segment, and an aged file has hundreds.
+    pub(crate) fn live_totals(&mut self) -> Result<(HashMap<u64, (u64, u64, u64)>, u64)> {
+        use std::cmp::Reverse;
+        let refs = self.all_refs()?;
+        let mut rds = self.memtable_range_deletes.clone();
+        for r in refs.iter().filter(|r| r.has_range_deletes) {
+            rds.extend(self.segment(r)?.range_deletes()?.iter().cloned());
+        }
+        let mut rds = RangeSweep::new(rds);
+        let mut runs = RunCursor::of(&refs);
+        // The memtable is one more run, already in `buf`.
+        let mut mem: Vec<SegRecord> = self
+            .memtable
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|e| SegRecord {
+                internal_key: e.key.to_vec(),
+                value_kind: e.value_kind,
+                value: e.value.to_vec(),
+                expiry_ms: None,
+            })
+            .collect();
+        mem.sort_by(|a, b| a.internal_key.cmp(&b.internal_key));
+        runs.push(RunCursor { refs: Vec::new(), next: 0, buf: mem.into(), stream: None });
+
+        let mut heap = std::collections::BinaryHeap::new();
+        for i in 0..runs.len() {
+            if runs[i].fill(self)? {
+                let r = runs[i].buf.pop_front().unwrap();
+                heap.push(Reverse((r.internal_key, i, r.value_kind, r.value)));
             }
         }
-        Ok(out)
-    }
-
-    pub(crate) fn memtable_pointers(&self) -> Result<Vec<(Vec<u8>, u64, VlogPointer)>> {
-        let mut out = Vec::new();
-        for e in self.memtable.iter().flat_map(|s| s.iter()).filter(|e| e.value_kind == value_kind::VLOG) {
-            out.push((user_part(e.key).to_vec(), parse_internal_key(e.key)?.seq, VlogPointer::parse(e.value)?));
+        let mut live: HashMap<u64, (u64, u64, u64)> = HashMap::new();
+        let mut key_bytes = 0u64;
+        let mut last: Vec<u8> = Vec::new();
+        while let Some(Reverse((ik, i, kind, value))) = heap.pop() {
+            if runs[i].fill(self)? {
+                let r = runs[i].buf.pop_front().unwrap();
+                heap.push(Reverse((r.internal_key, i, r.value_kind, r.value)));
+            }
+            let (uk, p) = (user_part(&ik), parse_internal_key(&ik)?);
+            // 04 §5: a RANGE_DELETE is not a version of its start key.
+            if p.op == op::RANGE_DELETE || last == uk {
+                continue;
+            }
+            last.clear();
+            last.extend_from_slice(uk);
+            if p.op != op::PUT || rds.seq_at(uk) > p.seq {
+                continue;
+            }
+            let cke = uk.len() as u64 - 4;
+            key_bytes += cke + if kind == value_kind::INLINE { value.len() as u64 } else { 0 };
+            if kind == value_kind::VLOG {
+                let p = VlogPointer::parse(&value)?;
+                let t = live.entry(p.segment_id).or_default();
+                *t = (t.0 + p.len as u64, t.1 + cke + p.raw_len as u64, t.2 + 1);
+            }
         }
-        Ok(out)
+        Ok((live, key_bytes))
     }
 
     pub(crate) fn memtable_lookup(&self, prefix: &[u8], ceiling: Option<u64>) -> Option<SegRecord> {

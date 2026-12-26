@@ -4,6 +4,7 @@ import org.dizitart.cryptand.Snapshot;
 import org.dizitart.cryptand.container.Superblock;
 import org.dizitart.cryptand.container.TreeId;
 import org.dizitart.cryptand.key.Cke;
+import org.dizitart.cryptand.ops.Verify;
 import org.dizitart.cryptand.value.Value;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -89,6 +90,34 @@ class RangeDeleteCompactionTest {
                 }
                 if (snap != null) {
                     e.unpin(snap);
+                }
+            }
+        }
+    }
+
+    /** F-310: verify's merge agrees with the counters the writes kept. */
+    @Test
+    void verifyCountsLiveRecordsInOneMerge(@TempDir Path dir) {
+        Random rnd = new Random(310);
+        Engine.Options o = new Engine.Options();
+        o.durability = Superblock.Durability.OS;
+        try (Engine e = Engine.create(dir.resolve("verify.cryptand"), o)) {
+            for (int i = 0; i < 3000; i++) {
+                int t = T + rnd.nextInt(2);
+                int k = rnd.nextInt(400);
+                int n = rnd.nextInt(10);
+                if (n == 0) {
+                    e.batch().remove(t, key(k)).commit();
+                } else if (n == 1) {
+                    e.batch().removeRange(t, key(k), key(k + 1 + rnd.nextInt(20))).commit();
+                } else {
+                    e.batch().put(t, key(k), new byte[n < 6 ? 2000 : 8]).commit();
+                }
+                if (i % 100 == 60) {
+                    e.commitNow(true);
+                }
+                if (i % 500 == 499) {
+                    assertEquals(List.of(), Verify.run(e).findings(), "write " + i);
                 }
             }
         }

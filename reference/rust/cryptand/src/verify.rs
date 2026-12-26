@@ -122,8 +122,6 @@ impl EngineVerify for Engine {
         // F-165: owned runs `(start, end, owner)`, swept once at step 7. A map
         // entry per page cost O(pages): ~8.6M at 10^8 documents.
         let mut reachable: Vec<(u64, u64, u64)> = Vec::new();
-        let mut live: HashMap<u64, (u64, u64, u64)> = HashMap::new();
-        let mut key_bytes = 0u64;
         // Pages 0 and 1 are the superblock slots.
         reachable.push((0, 2, u64::MAX));
 
@@ -218,14 +216,6 @@ impl EngineVerify for Engine {
                     // Versions of one key may share a blob; only a foreign owner collides.
                     reachable.push((start, start.saturating_add(pages), BLOB_OWNER));
                 }
-                // 04 §6.7 `live_key_bytes`: the key's current entry, expired or not.
-                if parsed.op == crate::segment::op::PUT {
-                    let uk = user_part(&rec.internal_key);
-                    if self.current_entry(uk).ok().flatten().is_some_and(|c| c.seq() == parsed.seq) {
-                        let inline = if rec.value_kind == crate::segment::value_kind::INLINE { rec.value.len() } else { 0 };
-                        key_bytes += (uk.len() - 4 + inline) as u64;
-                    }
-                }
                 // §9 step 4 and §11 invariant 8.
                 if rec.value_kind == crate::segment::value_kind::VLOG {
                     let p = VlogPointer::parse(&rec.value)?;
@@ -250,14 +240,11 @@ impl EngineVerify for Engine {
                             if let Err(e) = vlog::check_pointer_in_bounds(&p, &s, vlog::DATA_OFFSET) {
                                 r.add(Class::Corruption, e.to_string());
                             } else {
-                                match self.read_vlog_record(&p) {
+                                match self.record_info(&p) {
                                     Err(e) => r.add(Class::Corruption, e.to_string()),
                                     Ok(vr) => {
                                         let want = &user_part(&rec.internal_key)[4..];
-                                        // F-081: the segment's own framing (F-073), not
-                                        // `cipher`: an encrypted record's key is
-                                        // ciphertext, and decode leaves it empty.
-                                        if !self.vlog_encrypted(p.segment_id)? && vr.key != want {
+                                        if vr.key != want {
                                             r.add(
                                                 Class::Corruption,
                                                 format!(
@@ -267,7 +254,19 @@ impl EngineVerify for Engine {
                                                 ),
                                             );
                                         }
-                                        self.tally_live(&mut live, user_part(&rec.internal_key), parsed.seq, &p)?;
+                                        // 04 §6.4; `live_totals` counts by it.
+                                        if vr.raw != want.len() as u64 + p.raw_len as u64 {
+                                            r.add(
+                                                Class::Corruption,
+                                                format!(
+                                                    "VLOG pointer to ({}, {}) says {} value bytes, the record holds {}",
+                                                    p.segment_id,
+                                                    p.offset,
+                                                    p.raw_len,
+                                                    vr.raw - vr.key.len() as u64
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -334,15 +333,9 @@ impl EngineVerify for Engine {
         }
 
         // §11 invariants 8b, 9 and 10.
-        for (uk, seq, p) in self.memtable_pointers()? {
-            self.tally_live(&mut live, &uk, seq, &p)?;
-        }
-        for (uk, seq, share) in self.memtable_key_shares()? {
-            if self.current_entry(&uk)?.is_some_and(|c| c.seq() == seq) {
-                key_bytes += share;
-            }
-        }
         let sound = !r.findings.iter().any(|f| f.class != Class::Leak && f.class != Class::Warning);
+        // Damage hides entries, so nothing below is compared then.
+        let (live, key_bytes) = if sound { self.live_totals()? } else { Default::default() };
         if sound && self.recount_key_bytes {
             self.sb.live_key_bytes = key_bytes;
             self.unflushed_key_bytes = 0;
@@ -552,40 +545,6 @@ impl EngineVerify for Engine {
         }
 
         Ok(r)
-    }
-}
-
-impl Engine {
-    /// 04 §6.7: every value-log segment's (live_bytes, live_raw, live_records),
-    /// from the index: what a repair that lost tree 7 puts back.
-    pub(crate) fn live_sums(&mut self) -> Result<HashMap<u64, (u64, u64, u64)>> {
-        let mut live = HashMap::new();
-        for rf in self.all_refs()? {
-            let seg = self.segment(&rf)?;
-            for rec in seg.iter() {
-                let rec = rec?;
-                if rec.value_kind == crate::segment::value_kind::VLOG {
-                    let p = VlogPointer::parse(&rec.value)?;
-                    self.tally_live(&mut live, user_part(&rec.internal_key), rec.seq(), &p)?;
-                }
-            }
-        }
-        for (uk, seq, p) in self.memtable_pointers()? {
-            self.tally_live(&mut live, &uk, seq, &p)?;
-        }
-        Ok(live)
-    }
-
-    /// Adds the record at `p` to its segment's live sums if the entry at `seq`
-    /// is its key's current one.
-    fn tally_live(&mut self, live: &mut HashMap<u64, (u64, u64, u64)>, uk: &[u8], seq: u64, p: &VlogPointer) -> Result<()> {
-        // An unreadable neighbour is reported by its own segment's walk.
-        if self.current_entry(uk).ok().flatten().is_some_and(|c| c.seq() == seq) {
-            let raw = self.record_info(p)?.raw;
-            let t = live.entry(p.segment_id).or_default();
-            *t = (t.0 + p.len as u64, t.1 + raw, t.2 + 1);
-        }
-        Ok(())
     }
 }
 
