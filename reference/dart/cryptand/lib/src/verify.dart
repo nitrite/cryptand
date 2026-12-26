@@ -556,8 +556,9 @@ extension EngineVerify on Engine {
       // matches. A dangling pointer is the failure mode no checksum catches,
       // because the key side is intact.
       if (rec.valueKind == ValueKind.vlog) {
+        VlogPointer? ptr;
         try {
-          final ptr = VlogPointer.decode(rec.value);
+          ptr = VlogPointer.decode(rec.value);
           final key = Uint8List.sublistView(k, 4, k.length - 9);
           if (!(order?.hold(ptr, key) ?? false) &&
               compareKeys(vlog.readRecord(ptr).key, key) != 0 &&
@@ -572,7 +573,10 @@ extension EngineVerify on Engine {
           // F-238 (Rust's F-048): collection frees a segment once no reader
           // resolves into it (04 §6.8), so a superseded, deleted or expired
           // cell may still name it. Corruption only if reading the key fails.
-          if (!_keyReads(k)) {
+          // F-317: a segment still here has no such excuse.
+          if (ptr == null ||
+              vlog.segments.containsKey(ptr.segmentId) ||
+              !_keyReads(k)) {
             f.add(Finding(
                 '11.8', 'VLOG pointer does not resolve at entry $n: $e',
                 segmentId: ref.segmentId));

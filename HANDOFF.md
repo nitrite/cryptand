@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-316 three are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-316 (R writes 28 GB more than J); 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-318 four are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-316 (R writes 28 GB more than J), F-318 (R, D `verify` skips unreferenced records); 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -62,7 +62,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 1. N6: measured and written up in RESULTS §13. G1 and G2 met in all 12 rows and read p50 met; G3 (F-315) and P2 wall time (F-307) missed.
    `design/`, `adoption/rollout.md` and README describe CFF 2.0. Crash tests on 29be2a9 clean 12-26 (`~/n6-logs/crash2`).
-   Left: the full gate on aa627e0's code (running 12-26; last green on 3986054), and 11 §6's aged-scan limits: measured at most 1.09x and
+   The full gate on aa627e0 found F-317 (Dart), fixed; every other stage was green, 200 kills per language included.
+   Left: 11 §6's aged-scan limits: measured at most 1.09x and
    0.080, so 1.5x and 0.3 can stay and the "under review" note go. That is a MUST, so it needs the human.
 2. N7's rungs are done 12-26, all exit 0 and sound: RESULTS.md §11, with the regressions past 1.0 and their reasons (scan, get p99 and
    load are not profiled). The 24 h soaks were stopped 12-26 09:10 for F-310 and restarted from zero on its first fix, R, J, D in turn (about

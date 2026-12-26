@@ -268,7 +268,8 @@ def variants(base, cred, twin, other, older, live, live_recs=()):
         # Splice: another record of the same length, moved here (offset is in the AAD).
         for q2, n2 in recs:
             if q2 != q and n2 == n:
-                yield loc, f'spliced from record @{q2}', edit(lambda b, q2=q2: b.__setitem__(
+                # rec_edit: the CRC covers the segment's crc_seed, and q2 may be in another segment.
+                yield loc, f'spliced from record @{q2}', rec_edit(lambda b, q2=q2, q=q, n=n: b.__setitem__(
                     slice(q, q + n), base[q2:q2 + n])), SEC
                 break
         # Forgery (F-127): a plaintext record with a valid CRC at a referenced offset.
@@ -281,8 +282,8 @@ def variants(base, cred, twin, other, older, live, live_recs=()):
             yield loc, 'replaced by a forged plaintext record', edit(
                 lambda b: b.__setitem__(slice(q - 2, q + n2), twin[q2 - 2:q2 + n2])), HDR
         if len(other) >= q + n and (q, n) in vlog_records(other):
-            yield loc, 'spliced from another database', edit(lambda b: b.__setitem__(slice(q, q + n),
-                                                                                   other[q:q + n])), SEC
+            yield loc, 'spliced from another database', rec_edit(lambda b, q=q, n=n: b.__setitem__(
+                slice(q, q + n), other[q:q + n])), SEC
     for h in pages(base):
         o = h['id'] * ps
         if live_recs and h['type'] == VLOG_SEGMENT:

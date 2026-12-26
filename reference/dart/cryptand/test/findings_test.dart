@@ -242,6 +242,22 @@ void main() {
         contains(contains('stores a different key')));
   });
 
+  test('F-317: verify reports a damaged record of a superseded version', () async {
+    final e = Engine();
+    await e.put(t, CNitriteId(1), big(1));
+    await e.flush();
+    await e.put(t, CNitriteId(1), big(2));
+    await e.flush();
+    expect(e.verifyStructure().findings, isEmpty);
+    final seg = e.vlog.segments.values.first;
+    final (p, _) = seg.recordAt(VlogSegment.dataOffset); // the old version
+    final at = seg.startPage * e.pageSize + p.offset + p.len ~/ 2;
+    e.store.writeAt(at, b([e.store.readAt(at, 1)[0] ^ 1]));
+    expect(e.get(t, CNitriteId(1)), isNotNull);
+    expect(e.verifyStructure().findings.map((f) => f.invariant),
+        contains('11.8'));
+  });
+
   test('F-309: overlapping range deletes match the model, scans and compaction', () async {
     // Nested, overlapping and touching ranges in two trees; the range deletes
     // go in the same pass, so a row kept in error shows.
