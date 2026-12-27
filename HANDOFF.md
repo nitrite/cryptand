@@ -71,6 +71,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    3 cycles on d24eba6 are kept in `~/n7-logs/soak-rust-d24eba6`. Crash tests for F-309 and F-310 follow the soaks by themselves:
    `~/f309-crash.sh`, result `~/n7-logs/crash-f309/run.log`. If the chain dies: `~/n7-soaks.log`.
    Remote cleaned 12-26: old `~/bisect` checkouts and build output removed, their edits saved in `~/cryptand-patches/12-26`; logs kept.
+3. P2 at 40 GB again with F-316's fix (5ec65c7), the 8 R and D rows: queued on the remote 12-27, starts by itself after the soaks and the
+   crash tests (`~/p2r-40gb.sh`, clone `~/p2r`, `~/p2r-logs/STATUS`; about 10 h). Each `<lang>-<corpus>-<bytes>.log` must end `exit 0`. Then
+   update RESULTS §13, `design/performance-model.md`, F-307 and F-316, and delete `~/p2r`. J is not rerun: F-316 did not touch it.
 
 Carried to later milestones:
 - G3 is judged by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;
@@ -78,7 +81,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
-- 12-27: F-316 fixed in R and D: tree 7 is written once per commit, not once per changed segment. P2 at 40 GB to be rerun after the soaks.
+- 12-27: F-316 fixed in R and D: tree 7 is written once per commit, not once per changed segment. P2 at 40 GB queued on the remote behind the soaks and crash tests.
 - 12-26: N6 written up: RESULTS §13, F-315, F-316; design docs, rollout and README rewritten for CFF 2.0.
 - 12-26: F-310 timed fairly, old and new in turn: R's slow periods gone, J a little faster, D a little slower in good periods (gap now 16 KB).
 - 12-26: F-310's value reads (R, J, D), F-311 (R, J) and F-312 (R) fixed; every quick-gate stage green. F-313 (Dart scans read values one
