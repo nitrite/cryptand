@@ -2197,7 +2197,7 @@ public final class Engine implements AutoCloseable {
         for (byte[] k : new ArrayList<>(freeTree.map().keySet())) {
             freeTree.remove(k);
         }
-        for (Pager.FreeExtent e : pager.freeList()) {
+        for (Pager.FreeExtent e : pager.freeListToPersist()) {
             byte[] key = Cke.encode(new Value.Array(List.of(
                     Value.integer(NumType.U64, e.commitId()),
                     Value.integer(NumType.U64, e.startPage()))));
@@ -5822,8 +5822,7 @@ public final class Engine implements AutoCloseable {
                     lastOutUk = ouk;
                     if (builder != null && ((newUserKey && builder.emittedBytes() >= targetBytes)
                             || builder.treeSpanFull(out.key()))) {
-                        outputs.add(builder.finish());
-                        builder = null;
+                        place();
                     }
                     if (builder == null) {
                         if (nextId >= ids.length) {
@@ -5840,11 +5839,18 @@ public final class Engine implements AutoCloseable {
                 }
             }
             if (builder != null) {
-                outputs.add(builder.finish());
-                builder = null;
+                place();
             }
             done = true;
             return n;
+        }
+
+        /** Writes the output being built; free in tree 1 until {@link #publish} (01 §6, F-319). */
+        private void place() {
+            SegmentMeta m = builder.finish();
+            outputs.add(m);
+            pager.hold(m.startPage, m.pages);
+            builder = null;
         }
 
         private BtreePage.Leaf converted(BtreePage.Leaf cell) {
@@ -5947,6 +5953,7 @@ public final class Engine implements AutoCloseable {
                 pager.freeExtent(b.startPage(), b.extentPages(pager));
             }
             for (SegmentMeta m : outputs) {
+                pager.unhold(m.startPage);
                 bytesCompaction.addAndGet((long) m.pages * sb.pageSize());
                 bytesKeyIndex.addAndGet((long) m.pages * sb.pageSize());
                 bytesDevice.addAndGet((long) m.pages * sb.pageSize());
@@ -5973,6 +5980,7 @@ public final class Engine implements AutoCloseable {
                 builder = null;
             }
             for (int i = outputs.size() - 1; i >= 0; i--) {
+                pager.unhold(outputs.get(i).startPage);
                 pager.abandonExtent(outputs.get(i).startPage, outputs.get(i).pages);
             }
             outputs.clear();

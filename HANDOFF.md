@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-318 three are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-318 (R, D `verify` skips unreferenced records); 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-319 three are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-318 (R, D `verify` skips unreferenced records); 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -58,21 +58,20 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
   (14 §8.3; 49665d3).
 - 04 §5.4 "not available as a target" can be read two ways (F-282). R, J and D now all stop picking there; the text could say so.
 
+- Soak rule: should `tools/soak.py` judge file size by the space bound (1.75x live + 3 segments) instead of 10 % growth? Rust fails only that.
+
 ## Next action
 
 1. N6: measured and written up in RESULTS §13. G1 and G2 met in all 12 rows and read p50 met; G3 (F-315) and P2 wall time (F-307) missed.
    `design/`, `adoption/rollout.md` and README describe CFF 2.0. Crash tests on 29be2a9 clean 12-26 (`~/n6-logs/crash2`).
    The full gate on aa627e0 found F-317 (Dart), fixed; every other stage was green, 200 kills per language included.
    N6 done: 11 §6 keeps 1.5x and 0.3 (human 12-26).
-2. N7's rungs are done 12-26, all exit 0 and sound: RESULTS.md §11, with the regressions past 1.0 and their reasons (scan, get p99 and
-   load are not profiled). The 24 h soaks were stopped 12-26 09:10 for F-310 and restarted from zero on its first fix, R, J, D in turn (about
-   3 days; `~/n7-logs/STATUS`, `<lang>-soak.log` must end `exit 0`). Then add them to RESULTS.md against §8.
-   They run f57c575, without F-310's second part, so their `verify` has slow periods (up to 1,356 s by cycle 18; RESULTS §11). The first Rust soak's
-   3 cycles on d24eba6 are kept in `~/n7-logs/soak-rust-d24eba6`. Crash tests for F-309 and F-310 follow the soaks by themselves:
-   `~/f309-crash.sh`, result `~/n7-logs/crash-f309/run.log`. If the chain dies: `~/n7-soaks.log`.
-   Remote cleaned 12-26: old `~/bisect` checkouts and build output removed, their edits saved in `~/cryptand-patches/12-26`; logs kept.
-3. P2 at 40 GB again with F-316's fix (5ec65c7), the 8 R and D rows: queued on the remote 12-27, starts by itself after the soaks and the
-   crash tests (`~/p2r-40gb.sh`, clone `~/p2r`, `~/p2r-logs/STATUS`; about 10 h). Each `<lang>-<corpus>-<bytes>.log` must end `exit 0`. Then
+2. N7: rungs done 12-26 (RESULTS §11). Soaks ended 12-28 (f57c575): Dart passed (45 cycles). Rust was sound in all 38 cycles but fails the script's
+   10 % file-growth rule, which predates the 1.75x budget (question below). Java failed at cycle 4: leaked pages, F-319, fixed 12-29.
+   The Java soak must be rerun on the fix: queued on the remote behind item 3 (`~/n7j.sh`, clone `~/n7j`, logs `~/n7j-logs`).
+   Crash tests for F-309 and F-310 clean 12-28 (3,000 fault seeds and 1,000 kills per language, `~/n7-logs/crash-f309`).
+3. P2 at 40 GB again with F-316's fix (5ec65c7), the 8 R and D rows: running on the remote since 12-28 17:06 (`~/p2r-40gb.sh`, clone `~/p2r`, `~/p2r-logs/STATUS`; about 10 h). Each `<lang>-<corpus>-<bytes>.log` must end `exit 0`. R's four rows are done: 1000 B random 300.7 GB written, was 329.2
+   (J 300.9), but 4,638 s, was 3,504: that row is run once more after the others (`again-rust-random-1000.log`). Then
    update RESULTS §13, `design/performance-model.md`, F-307 and F-316, and delete `~/p2r`. J is not rerun: F-316 did not touch it.
 
 Carried to later milestones:
@@ -81,6 +80,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-29: soaks read: D passed, R sound but grew, J leaked pages (F-319, fixed in J; R and D already did it right).
 - 12-27: F-316 fixed in R and D: tree 7 is written once per commit, not once per changed segment. P2 at 40 GB queued on the remote behind the soaks and crash tests.
 - 12-26: N6 written up: RESULTS §13, F-315, F-316; design docs, rollout and README rewritten for CFF 2.0.
 - 12-26: F-310 timed fairly, old and new in turn: R's slow periods gone, J a little faster, D a little slower in good periods (gap now 16 KB).

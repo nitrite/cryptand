@@ -895,7 +895,7 @@ public final class Verify {
      */
     private void verifyFreeSpace(Superblock sb) {
         List<Run> runs = new ArrayList<>(owned);
-        for (Pager.FreeExtent e : pager.freeList()) {
+        for (Pager.FreeExtent e : pager.freeAndHeld()) { // 01 §6: a running job's placed outputs are free
             // F-114: the free list is the file's word; an extent past the page
             // space is a finding, not four billion entries.
             if (e.startPage() < 0 || e.pages() < 0 || e.startPage() + e.pages() > pager.pageCount()) {

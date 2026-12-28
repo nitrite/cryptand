@@ -500,6 +500,32 @@ public final class Pager {
         return all;
     }
 
+    /** 01 §6 (F-319): placed, unpublished job outputs, by start page. Free in tree 1, never allocated here. */
+    private final java.util.TreeMap<Long, FreeExtent> held = new java.util.TreeMap<>();
+
+    /** A job has written an output its publish will name; commit 0 until a commit lists it. */
+    public synchronized void hold(long startPage, int pages) {
+        held.put(startPage, new FreeExtent(0, startPage, pages));
+    }
+
+    /** The job published the output or gave it back. */
+    public synchronized void unhold(long startPage) {
+        held.remove(startPage);
+    }
+
+    /** Tree 1's content at this commit: the free list and the held outputs, tagged by the first commit to list them. */
+    public synchronized List<FreeExtent> freeListToPersist() {
+        held.replaceAll((s, e) -> e.commitId() == 0 ? new FreeExtent(commitId, s, e.pages()) : e);
+        return freeAndHeld();
+    }
+
+    /** The free list and the held outputs: what no root names. */
+    public synchronized List<FreeExtent> freeAndHeld() {
+        List<FreeExtent> all = freeList();
+        all.addAll(held.values());
+        return all;
+    }
+
     /**
      * Allocates a contiguous extent of {@code pages} pages.
      *
