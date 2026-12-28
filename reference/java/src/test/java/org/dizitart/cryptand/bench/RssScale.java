@@ -393,7 +393,8 @@ public final class RssScale {
                 long g = System.nanoTime();
                 var findings = org.dizitart.cryptand.ops.Verify.run(e).findings();
                 findings.forEach(f -> System.err.println("verify " + f));
-                System.out.println("verify_ms=" + (System.nanoTime() - g) / 1_000_000 + " verify_sound=" + findings.isEmpty());
+                System.out.println("verify_ms=" + (System.nanoTime() - g) / 1_000_000 + " verify_sound=" + findings.isEmpty()
+                        + " space_bound=" + e.spaceBound());
                 long[] s = {(args.length > 3 ? Long.parseLong(args[3]) : 1) * 0x9E3779B97F4A7C15L | 1};
                 java.util.function.LongSupplier rnd = () -> {
                     s[0] = s[0] * 6364136223846793005L + 1442695040888963407L;

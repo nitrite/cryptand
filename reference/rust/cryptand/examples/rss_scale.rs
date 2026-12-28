@@ -315,7 +315,7 @@ fn soak(path: &std::path::Path, n: i64, seed: u64) -> cryptand::Result<()> {
     for f in &report.findings {
         eprintln!("verify {:?}: {}", f.class, f.what);
     }
-    println!("verify_ms={} verify_sound={}", t.elapsed().as_millis(), report.ok());
+    println!("verify_ms={} verify_sound={} space_bound={}", t.elapsed().as_millis(), report.ok(), db.engine.space_levels().1);
     let mut c = db.collection("c")?;
     let id = |k: i64| 1767225600000 * 4194304 + k * 4096 + 1;
     let mut s = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;

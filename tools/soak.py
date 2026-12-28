@@ -4,8 +4,11 @@ soak SEED` (Java) or `scale soak PATH N SEED` (Dart) on an existing N-document f
 restarts it (the child verifies on open), for HOURS, then a final verify.
 SOAK_KILL_S=lo,hi overrides the kill window in seconds (smoke tests). Every 30 s it samples RSS,
 open fds and file bytes into OUT/samples.csv; each cycle's peaks go to
-OUT/cycles.csv. Fails on any unsound verify, or when a metric's peak over the
-last third of cycles is >10% above the first third (monotonic growth).
+OUT/cycles.csv. Fails on any unsound verify, when peak RSS or fds over the
+last third of cycles is >10% above the first third (monotonic growth), or when
+the file passes `space_bound` (04 §6.7: 1.75x live + 3 segments), the larger of
+the engine's figures at the cycle's start and at the next one's (human 12-29:
+CFF 2.0 lets a file grow to that bound, so growth alone is no failure).
 
   tools/soak.py rust|java|dart PATH N HOURS OUT
 Build the base first: `rss_scale PATH N` / `RssScale PATH N` / `scale build PATH N`.
@@ -46,6 +49,11 @@ def sample(pid, path):
     return int(rss or 0) >> 10, max(fds, 0), size
 
 
+def bound_of(line):
+    # 0 when the child died before printing it: the file is then over, a failure
+    return int(line.split("space_bound=")[1]) if "space_bound=" in line else 0
+
+
 def main(lang, path, n, hours, out):
     os.makedirs(out, exist_ok=True)
     exe, args = command(lang)
@@ -53,8 +61,8 @@ def main(lang, path, n, hours, out):
     samples = csv.writer(open(f"{out}/samples.csv", "a", buffering=1))
     cycles = csv.writer(open(f"{out}/cycles.csv", "a", buffering=1))
     samples.writerow(["t", "cycle", "rss_mb", "fds", "bytes"])
-    cycles.writerow(["cycle", "verify_ms", "sound", "acked", "peak_rss_mb", "peak_fds", "peak_bytes"])
-    peaks = []
+    cycles.writerow(["cycle", "verify_ms", "sound", "acked", "peak_rss_mb", "peak_fds", "peak_bytes", "space_bound"])
+    peaks, bounds = [], []
     kill_s = [float(x) for x in os.environ.get("SOAK_KILL_S", "600,1800").split(",")]
     while time.time() + kill_s[0] < end:  # no cycle the deadline would cut short
         cycle += 1
@@ -64,6 +72,7 @@ def main(lang, path, n, hours, out):
         print(f"cycle {cycle}: {verify}", flush=True)
         sound = "verify_sound=true" in verify
         bad += not sound
+        bounds.append(bound_of(verify))
         os.set_blocking(p.stdout.fileno(), False)
         kill_at, acked, peak = time.time() + random.uniform(*kill_s), 0, (0, 0, 0)
         while time.time() < min(kill_at, end) and p.poll() is None:
@@ -79,7 +88,7 @@ def main(lang, path, n, hours, out):
             bad += 1
         p.send_signal(signal.SIGKILL)
         p.wait()
-        cycles.writerow([cycle, verify.split()[0][10:] if verify else "", sound, acked, *peak])
+        cycles.writerow([cycle, verify.split()[0][10:] if verify else "", sound, acked, *peak, bounds[-1]])
         peaks.append(peak)
         if not sound:
             break  # keep the file for diagnosis
@@ -90,12 +99,16 @@ def main(lang, path, n, hours, out):
         p.wait()
         print(f"final: {verify}", flush=True)
         bad += "verify_sound=true" not in verify
+        bounds.append(bound_of(verify))
     third = max(len(peaks) // 3, 1)
-    for i, name in enumerate(["rss_mb", "fds", "bytes"]):
+    for i, name in enumerate(["rss_mb", "fds"]):
         first, last = max(p[i] for p in peaks[:third]), max(p[i] for p in peaks[-third:])
         grew = last > first * 1.1
         bad += grew
         print(f"{name}: first-third peak {first}, last-third peak {last}{'  GREW' if grew else ''}")
+    over = [i + 1 for i, p in enumerate(peaks) if p[2] > max(bounds[i:i + 2])]
+    bad += len(over)
+    print(f"bytes: peak {max(p[2] for p in peaks)}, bound at the end {bounds[-1]}, cycles over it: {over or 'none'}")
     print(f"soak {lang}: {cycle} cycles, {'FAIL' if bad else 'PASS'}")
     sys.exit(1 if bad else 0)
 

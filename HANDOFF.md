@@ -42,6 +42,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Decisions in force (human)
 
+- `tools/soak.py` judges file size by `space_bound` (1.75x live + 3 segments), not by 10 % growth (human 12-29).
 - `tombstone_count` counts DELETE only (04 §2); after corruption, background maintenance stays stopped until reopen, fine for 1.0
   (F-283, 13 §4) (human 12-23).
 - 11 §6 aged-scan limits stay 1.5x and 0.3, no longer under review (human 12-26).
@@ -58,7 +59,6 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
   (14 §8.3; 49665d3).
 - 04 §5.4 "not available as a target" can be read two ways (F-282). R, J and D now all stop picking there; the text could say so.
 
-- Soak rule: should `tools/soak.py` judge file size by the space bound (1.75x live + 3 segments) instead of 10 % growth? Rust fails only that.
 
 ## Next action
 
@@ -66,8 +66,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    `design/`, `adoption/rollout.md` and README describe CFF 2.0. Crash tests on 29be2a9 clean 12-26 (`~/n6-logs/crash2`).
    The full gate on aa627e0 found F-317 (Dart), fixed; every other stage was green, 200 kills per language included.
    N6 done: 11 §6 keeps 1.5x and 0.3 (human 12-26).
-2. N7: rungs done 12-26 (RESULTS §11). Soaks ended 12-28 (f57c575): Dart passed (45 cycles). Rust was sound in all 38 cycles but fails the script's
-   10 % file-growth rule, which predates the 1.75x budget (question below). Java failed at cycle 4: leaked pages, F-319, fixed 12-29.
+2. N7: rungs done 12-26 (RESULTS §11). Soaks ended 12-28 (f57c575): Dart passed (45 cycles). Rust passed: 38 sound cycles, and the
+   file is judged by the space bound now, not 10 % growth (RESULTS §11). Java failed at cycle 4: leaked pages, F-319, fixed 12-29.
    The Java soak must be rerun on the fix: queued on the remote behind item 3 (`~/n7j.sh`, clone `~/n7j`, logs `~/n7j-logs`).
    Crash tests for F-309 and F-310 clean 12-28 (3,000 fault seeds and 1,000 kills per language, `~/n7-logs/crash-f309`).
 3. P2 at 40 GB again with F-316's fix (5ec65c7), the 8 R and D rows: running on the remote since 12-28 17:06 (`~/p2r-40gb.sh`, clone `~/p2r`, `~/p2r-logs/STATUS`; about 10 h). Each `<lang>-<corpus>-<bytes>.log` must end `exit 0`. R's four rows are done: 1000 B random 300.7 GB written, was 329.2

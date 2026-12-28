@@ -682,7 +682,8 @@ Future<void> soak(String path, int n, int seed) async {
   final db = await DatabaseFile.open(path, key: key);
   final t = Stopwatch()..start();
   final sound = db.engine.verifyStructure(claims: db.indexClaims()).isSound;
-  out.writeStringSync('verify_ms=${t.elapsedMilliseconds} verify_sound=$sound\n');
+  out.writeStringSync('verify_ms=${t.elapsedMilliseconds} verify_sound=$sound '
+      'space_bound=${db.engine.spaceState.$2}\n');
   final c = db.collection('c')!;
   final rnd = math.Random(seed);
   final span = n + n ~/ 10;

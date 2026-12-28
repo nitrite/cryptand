@@ -424,18 +424,19 @@ Regressions past 1.0, and why:
 - Load (Rust -24 %, Java -21 %): not profiled. Each value is now compressed and written to the value log.
 - Java footprint: the heap limit was 192 MB, not 128 MB; not rerun at 128 MB.
 
-**Soaks, 24 h at 10^8, kill -9 every 10-30 min** (f57c575, 12-26 to 12-28, `tools/soak.py` as in section 8; logs `~/n7-logs`):
+**Soaks, 24 h at 10^8, kill -9 every 10-30 min** (f57c575, 12-26 to 12-28, `tools/soak.py`; logs `~/n7-logs`):
 
 | | cycles (1.0) | verify | RSS peak MB (1st -> last third) | fds | GB (1st -> last third) | script's result |
 |---|---:|---|---|---:|---|---|
-| Rust | 38 (70) | all sound | 291 -> 202 | 9 | 35.2 -> 40.3 | FAIL: file grew more than 10 % |
+| Rust | 38 (70) | all sound | 291 -> 202 | 9 | 35.2 -> 40.3 | PASS by the space bound (FAIL by the old 10 % rule) |
 | Java | 4 (62) | cycle 4 unsound: leaked pages (F-319) | 2167 -> 2559 (fixed 3 GB heap) | 23 | 51.2 -> 53.0 | FAIL; to be rerun with the fix |
 | Dart | 45 (59) | all sound | 214 -> 214 | 16 | 53.9 -> 56.5 | PASS |
 
 Fewer cycles than 1.0 because each starts with a `verify`, which took up to 1,953 s in Rust and 1,037 s in Dart (F-310; this code has only
 its first part). Rust's file grew by about 10 GB over 89 million operations, about 27 million of them puts. No page leaked and every `verify`
-recounted the live bytes. CFF 2.0 collects only near its space budget (1.75x live, about 90 GB here), so a freshly loaded file is expected to grow
-towards it; the script's 10 % rule dates from 1.0.
+recounted the live bytes. CFF 2.0 collects only near its space budget, so a freshly loaded file is expected to grow towards it. The script now
+fails a file only above `space_bound`, 1.75x live + 3 segments (human 12-29). This run did not log the bound; it was at least 61 GB: 424 live bytes a
+document (measured at 2x10^6), 10^8 loaded less at most 17.8 million deletes. The peak was 40.3 GB. Later runs log it per cycle.
 
 Patho at 10^6, 8 workloads, `bad=0`, all sound. Total wall, 1.0 (72e7823) to now: Rust 106 to 150 s, Java 95 to 118 s, Dart 807 to
 550 s. `rangedel` is the largest part: 97, 45 and 311 s, mostly the range deletes' own scans (F-309, fixed after this run; not rerun here). 1.0's times per workload were not recorded, except `colls`
