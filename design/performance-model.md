@@ -111,25 +111,24 @@ values, about 0.6 for JSON-like ones):
 | component | model, 1000 B random | measured, 4 GB | measured, 40 GB |
 |---|---:|---:|---:|
 | value written once, `c` | 1.0 | 1.02 | 1.02 |
-| collection | 0.38 `c` | 0.39 | 0.45 |
+| collection | 0.38 `c` | 0.39 | 0.38 |
 | key index: flush and compaction | 0.2 | 0.25 | 0.45 |
-| internal trees | not modelled | 0.01 | 0.12 |
-| **total** | **1.6** | **1.70** | **2.06** |
+| internal trees | not modelled | 0.01 | under 0.01 |
+| **total** | **1.6** | **1.70** | **1.87** |
 
 Measured: Rust, 175 % budget, load included, RESULTS §13. There is no WAL row,
 because the value-log record is the durability record.
 
 - **Collection matches the model** (`spec/04-segments.md` §6.10): moved plus user
   bytes over user bytes is 1.37 at both sizes, against 1.38. The
-  measured column also holds 0.08 of internal-tree pages at 40 GB, written by the
-  commits that end a move. Those pages came from writing one small tree many times
-  per commit, fixed after this run (F-316).
+  4 GB column was measured before F-316, which wrote one small tree many times per
+  commit; at 40 GB that had cost 0.19 more.
 - **The key index does not match.** The model takes a fixed five rewrites per
   entry. The real count is higher at 40 GB than at 4 GB, though both reach the same
   deepest level; about 60 % of it is merging within level 2 and into the last
   level. Why it grows was not looked into. At 4096 B the same index is spread over
-  four times the bytes and the total is 1.50.
-- **Compressible values cost about half**: totals of 1.03 at 1000 B and 0.58 at
+  four times the bytes and the total is 1.45.
+- **Compressible values cost about half**: totals of 0.91 at 1000 B and 0.55 at
   4096 B.
 - **The budget sets the collection term**: 150 % gave a 2.27 total at 4 GB, 175 %
   1.70, 200 % 1.48.
@@ -175,11 +174,11 @@ than RocksDB, with throughput following the same ratios.
 
 | | total WA | vs Cryptand | wall |
 |---|---:|---:|---:|
-| Cryptand, R / J / D | 2.06 / 1.88 / 1.98 | | 3 504 / 8 684 / 10 660 s |
-| RocksDB (as used) | 5.45 | 2.6–2.9× more | 1 602 s |
+| Cryptand, R / J / D | 1.87 / 1.88 / 1.87 | | 3 352 / 8 684 / 10 203 s |
+| RocksDB (as used) | 5.45 | 2.9× more | 1 602 s |
 | Fjall | no complete run | | |
 
-- **Bytes: fewer, but by 2.6–2.9×, not 4–9×.** The Fjall half is not established.
+- **Bytes: fewer, but by 2.9×, not 4–9×.** The Fjall half is not established.
 - **Throughput: refuted.** Fewer bytes did not make the run faster. RocksDB
   finishes in under half of Rust's time (F-307).
 
@@ -551,7 +550,7 @@ documents. This is the prediction most likely to be a landslide, and the one
 that matters most on a phone.
 
 *Measured, P2 at 40 GB, `desktop`* (budget 64 MiB cache + 32 MiB memtable): peak
-RSS 191–197 MB in Rust, 234–263 in Dart, 354–380 in Java. It does not grow with
+RSS 192–197 MB in Rust, 238–254 in Dart, 354–380 in Java. It does not grow with
 the database, but it misses the 160 MB goal in all three (F-315).
 
 ## 8. Benchmark plan
@@ -610,9 +609,9 @@ Shorter than it was, but not empty.
 
 | workload | winner | why |
 |---|---|---|
-| Sustained random overwrites, wall time | RocksDB | 1 602 s against 3 504 (R), 8 684 (J) and 10 660 (D) at 40 GB, though it writes 2.6–2.9× the bytes (F-307) |
+| Sustained random overwrites, wall time | RocksDB | 1 602 s against 3 352 (R), 8 684 (J) and 10 203 (D) at 40 GB, though it writes 2.9× the bytes (F-307) |
 | Cold random reads of whole documents | MVStore / Hive | they inline values; Cryptand pays ~2 I/Os to their 1, in every profile |
-| Space amplification | RocksDB leveled | 1.1–1.3× predicted against Cryptand's 1.75× bound. In P2 its file was still the larger one at the end, 93 GB against 69.5 |
+| Space amplification | RocksDB leveled | 1.1–1.3× predicted against Cryptand's 1.75× bound. In P2 its file was still the larger one at the end, 93 GB against 69.6 |
 | Write p99 under sustained load | MVStore | compaction exists; paced and bounded, but a copy-on-write B+tree has gentler tails |
 | Multi-process **writing** | RocksDB / SQLite | not in 1.0; multi-process *reading* is supported (`spec/13-operations.md` §8) |
 | Raw single-threaded point-get on a hot cache, C++ vs JVM/Dart | RocksDB | language, not format |
@@ -632,7 +631,7 @@ P2, P4 and P9 have not been measured on a phone.
 | | claim | confidence |
 |---|---|---|
 | P1 | segment height ≤ 4 below 613 M docs; key-index interior ≤ 2 MiB per 10⁷ docs | high — arithmetic |
-| P2 | **1.4–1.6× fewer device bytes than Fjall, 4–9× fewer than RocksDB, on sustained random writes ≫ RAM** | **measured: 2.6–2.9× fewer than RocksDB**, so the range is missed; Fjall has no complete run; the throughput half is refuted, §3.5 |
+| P2 | **1.4–1.6× fewer device bytes than Fjall, 4–9× fewer than RocksDB, on sustained random writes ≫ RAM** | **measured: 2.9× fewer than RocksDB**, so the range is missed; Fjall has no complete run; the throughput half is refuted, §3.5 |
 | P3 | **≥ 2× RocksDB and ≥ 3× Fjall at 16 writer threads** | own scaling measured in durable modes only (§4); the comparison is not |
 | P4 | reads at parity on whole documents, ≥ 3× MVStore on projections, ≥ 5× on key-only scans | medium-high |
 | P5 | paged scan ~1.0–1.2× full scan; Rust's 40.4× collapses | **high** — cause known, directly fixed |

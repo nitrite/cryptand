@@ -170,12 +170,12 @@ overwrites ([`RESULTS.md`](reference/bench/RESULTS.md) §9, §13):
 
 | | bytes written per logical byte | file at the end | wall |
 |---|---:|---:|---:|
-| Cryptand, Rust | 2.06 | 69.5 GB | 3 504 s |
+| Cryptand, Rust | 1.87 | 69.6 GB | 3 352 s |
 | Cryptand, Java | 1.88 | 69.4 GB | 8 684 s |
-| Cryptand, Dart | 1.98 | 69.3 GB | 10 660 s |
+| Cryptand, Dart | 1.87 | 69.4 GB | 10 203 s |
 | RocksDB | 5.45 | 93 GB | **1 602 s** |
 
-So Cryptand writes 2.6 to 2.9 times fewer bytes and keeps a smaller file, and
+So Cryptand writes 2.9 times fewer bytes and keeps a smaller file, and
 RocksDB is at least twice as fast. Fjall did not complete the run. The earlier
 predictions, and which of them held, are in
 [`design/performance-model.md`](design/performance-model.md) §11.
@@ -184,9 +184,9 @@ predictions, and which of them held, are in
 
 | | |
 |---|---|
-| **Speed under sustained overwriting** | 2.2× (Rust) to 6.7× (Dart) RocksDB's time, above. |
+| **Speed under sustained overwriting** | 2.1× (Rust) to 6.4× (Dart) RocksDB's time, above. |
 | **Space amplification** | Up to 1.75× the live data, a rule the engine enforces. |
-| **Memory** | 191–197 MB in Rust, 234–263 in Dart, 354–380 in Java for the run above; the goal is 160. |
+| **Memory** | 192–197 MB in Rust, 238–254 in Dart, 354–380 in Java for the run above; the goal is 160. |
 | Opening an encrypted database | Argon2id, once, deliberately: 405 ms with the phone's parameters and 2.2 s with the desktop's, in pure Dart on a laptop. |
 | **Implementation complexity** | The largest genuine cost, and it is paid three times. |
 | Point read of a whole document | 2 I/Os, in every profile. |
@@ -300,6 +300,6 @@ the security pass in [`reference/HARDENING.md`](reference/HARDENING.md).
 | **P3** write concurrency | near-linear to 8–16 threads | **14.8×** at 32 writer threads with p50 flat — but **only in a durable mode**; without the barrier it peaks at two threads, and that number measures the host's write path, not this design |
 
 **P2, measured** (write amplification on 40 GB of random overwrites, above): the
-predicted 4–9× fewer bytes than RocksDB came out as 2.6–2.9×, and the prediction
+predicted 4–9× fewer bytes than RocksDB came out as 2.9×, and the prediction
 that speed would follow is refuted. Every figure in `design/` that cites no
 measurement is an analytic prediction.

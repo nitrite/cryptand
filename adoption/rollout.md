@@ -66,8 +66,8 @@ Exit criterion: `PLAN.md` N6 and N7 done. The state of the measurements at 40 GB
 |---|---|
 | write amplification ≤ 2.3 random, ≤ 1.5 compressible, load ≤ 1.2 | met in all three |
 | file ≤ 1.75× live + 3 value-log segments | met in all three |
-| memory ≤ 160 MB on `desktop` | missed: 191–197 MB Rust, 234–263 Dart, 354–380 Java (F-315) |
-| overwrites as fast as RocksDB | missed: 2.2× Rust, 5.4× Java, 6.7× Dart (F-307) |
+| memory ≤ 160 MB on `desktop` | missed: 192–197 MB Rust, 238–254 Dart, 354–380 Java (F-315) |
+| overwrites as fast as RocksDB | missed: 2.1× Rust, 5.4× Java, 6.4× Dart (F-307) |
 | point read p50 no worse than 1.x | met in all three |
 
 The two misses do not block an adapter. They do bear on phase 5.

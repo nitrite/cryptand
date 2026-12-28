@@ -477,34 +477,38 @@ Dart's query scan (`scanTree`, not the bench's `scanDocuments`) after F-313, sam
 The misses were F-311 (R, J) and F-312 (R). Dart is not like for like: it reads through a 256-page cache, compacts after every N updates,
 and its documents compress to about 280 bytes. Not run at 40 GB: Rust's and Dart's benches hold every row in memory.
 
-## 13. Cryptand 2 against the goals (PLAN G1-G4, N6), 12-24 to 12-26
+## 13. Cryptand 2 against the goals (PLAN G1-G4, N6), 12-24 to 12-29
 
 P2 at 40 GB: 39.6M keys x 1000 B or 9.74M x 4096 B loaded in key order, then 3x that in uniform-random overwrites. Remote M1 16 GB,
 internal SSD, desktop profile, `Durability::Os`, 175 % budget. "random" is incompressible bytes, "JSON" a compressible document. WA = the
-whole-disk device counter / logical bytes. R ran 637d3c0's engine, D c26f3a9, J 29be2a9 at `-Xmx192m`. Logs remote `~/n6-logs`.
-All 12 runs ended with exit 0.
+whole-disk device counter / logical bytes. R and D ran 5ec65c7 (12-28 and 12-29, with F-316's fix; logs remote `~/p2r-logs`), J 29be2a9 at
+`-Xmx192m` (12-25, 12-26; `~/n6-logs`): F-316 did not touch J. All 12 runs ended with exit 0.
+
+R's 1000 B random row is the second of two runs. The first wrote the same (WA 1.881) but took 4 638 s: it fell behind until 17:52, when an
+hour of speaker output on that Mac ended, and kept the usual pace after that. It used only 227 s more CPU, so other use of the machine is the
+likely cause; what ran was not recorded.
 
 | row | | load WA | total WA | steady WA | peak file, GB | bound, GB | max RSS, MB | wall, s |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| 1000 B random | Rust | 1.167 | 2.060 | 2.358 | 69.50 | 70.75 | 197 | 3 504 |
+| 1000 B random | Rust | 1.170 | 1.870 | 2.103 | 69.58 | 70.75 | 197 | 3 352 |
 | | Java | 1.171 | 1.882 | 2.120 | 69.44 | 70.75 | 360 | 8 684 |
-| | Dart | 1.169 | 1.982 | 2.253 | 69.31 | 70.75 | 263 | 10 660 |
-| 1000 B JSON | Rust | 0.757 | 1.025 | 1.115 | 68.80 | 70.75 | 197 | 2 544 |
+| | Dart | 1.168 | 1.867 | 2.100 | 69.38 | 70.75 | 254 | 10 203 |
+| 1000 B JSON | Rust | 0.757 | 0.913 | 0.966 | 68.86 | 70.75 | 196 | 2 459 |
 | | Java | 0.759 | 0.919 | 0.972 | 68.96 | 70.75 | 374 | 7 041 |
-| | Dart | 0.762 | 0.973 | 1.044 | 68.81 | 70.75 | 263 | 8 804 |
-| 4096 B random | Rust | 1.034 | 1.498 | 1.653 | 67.64 | 70.32 | 191 | 1 582 |
+| | Dart | 0.758 | 0.920 | 0.974 | 68.86 | 70.75 | 254 | 8 670 |
+| 4096 B random | Rust | 1.034 | 1.445 | 1.582 | 67.64 | 70.32 | 192 | 1 553 |
 | | Java | 1.043 | 1.461 | 1.600 | 67.71 | 70.32 | 354 | 3 314 |
-| | Dart | 1.035 | 1.468 | 1.612 | 67.71 | 70.32 | 247 | 3 747 |
-| 4096 B JSON | Rust | 0.521 | 0.576 | 0.594 | 67.35 | 70.32 | 192 | 1 001 |
+| | Dart | 1.037 | 1.466 | 1.609 | 67.67 | 70.32 | 238 | 3 699 |
+| 4096 B JSON | Rust | 0.523 | 0.547 | 0.555 | 67.32 | 70.32 | 192 | 1 000 |
 | | Java | 0.526 | 0.551 | 0.559 | 67.31 | 70.32 | 380 | 3 274 |
-| | Dart | 0.524 | 0.557 | 0.569 | 67.23 | 70.32 | 234 | 3 476 |
+| | Dart | 0.523 | 0.548 | 0.556 | 67.18 | 70.32 | 242 | 3 455 |
 
 | goal | limit | result |
 |---|---|---|
-| G1 write amplification | total <= 2.3 random, <= 1.5 JSON; load <= 1.2 | **met** in all 12: worst 2.060, 1.025 and 1.171. The limit was set for 4 GB; it holds at 40 GB too |
-| G2 space | file <= 1.75x live + 3 segments, at every point | **met** in all 12: worst 69.50 of 70.75 GB. Free gaps do not grow with size: 8.1 % of the file at 4 GB, 4.3 % at 40 GB (R, 1000 B random) |
-| G3 memory | max RSS <= 160 MB | **missed** in all 12: R 191-197, D 234-263, J 354-380 MB (F-315) |
-| G4 speed, P2 | wall <= RocksDB's 1 602 s at 1000 B | **missed**: R 2.2x, J 5.4x, D 6.7x (F-307). No 4096 B comparison: RocksDB filled the disk and has no complete row |
+| G1 write amplification | total <= 2.3 random, <= 1.5 JSON; load <= 1.2 | **met** in all 12: worst 1.882, 0.920 and 1.171. The limit was set for 4 GB; it holds at 40 GB too |
+| G2 space | file <= 1.75x live + 3 segments, at every point | **met** in all 12: worst 69.58 of 70.75 GB. Free gaps do not grow with size: 8.1 % of the file at 4 GB, 4.5 % at 40 GB (R, 1000 B random) |
+| G3 memory | max RSS <= 160 MB | **missed** in all 12: R 192-197, D 238-254, J 354-380 MB (F-315) |
+| G4 speed, P2 | wall <= RocksDB's 1 602 s at 1000 B | **missed**: R 2.1x, J 5.4x, D 6.4x (F-307). No 4096 B comparison: RocksDB filled the disk and has no complete row |
 | G4 speed, reads | get p50 <= 1.0's, 10^8 documents | **met**: R 180 (was 224), J 188 (241), D 146 us (650), section 11. The p99 is not a goal; it rose in J (1055 to 1900) and D (1397 to 2410) |
 
 RocksDB's 1 602 s is section 9's run of the same workload. It wrote 5.45x the logical bytes and ended at 93 GB.
@@ -513,15 +517,17 @@ Where the bytes go (R, 1000 B random, GB written):
 
 | | value log, user | value log, collection | key index | internal trees |
 |---|---:|---:|---:|---:|
-| 40 GB | 163.3 | 72.3 | 71.2 | 18.4 |
-| 4 GB | 16.5 | 6.4 | 4.1 | 0.2 |
+| 40 GB | 163.3 | 60.6 | 71.2 | 0.5 |
+| 40 GB, before F-316 | 163.3 | 72.3 | 71.2 | 18.4 |
+| 4 GB, before F-316 | 16.5 | 6.4 | 4.1 | 0.2 |
+
+The 40 GB row's four columns add up to 295.7 of the 298.8 GB the disk counted; the rest was not written by the engine's own writes.
 
 - The value log follows the model (04 §6.10): (user + moved) / user is 1.37 at both sizes, model 1.38.
-- The key index does not: 71.2 GB is 0.45x the logical bytes, 0.56x with the internal trees, where the model says about 0.2. At 4 GB it is
+- The key index does not: 71.2 GB is 0.45x the logical bytes, where the model says about 0.2. At 4 GB it is
   0.25x. Both sizes reach level 3; why the larger one merges more was not looked into.
-- Rust writes 28.4 GB more than Java for the same 60.1 GB of moved records: 16.4 GB more internal-tree pages (18.4 against 2.0) and
-  12.2 GB more in collection (F-316). Both are pages of tree 7, written once per changed segment and
-  commit; fixed after these runs (12-27), which have not been repeated.
+- F-316's fix saved Rust 30.4 GB of 329.2 at 1000 B random and Dart 18.4 of 316.8: pages of tree 7, written once per changed segment
+  before and once per commit now. Rust (298.8) and Dart (298.4) now write a little less than Java (300.9).
 
 Aged scan (section 12), after F-311 to F-313: at most 1.09x fresh and 0.080 value reads per row, up to 10^6 documents in R, 3x10^6 in J
 and 10^5 in D. The 1.5x and 0.3 of 11 §6 hold with room.

@@ -45,7 +45,7 @@ random) it is small. On the flash in a mid-range phone (200–500 µs) it is fel
 
 CFF 1.x avoided it on phones by keeping documents inline there. CFF 2.0 does not:
 all profiles separate at 64 bytes, because values kept inline are rewritten by
-every compaction (9.56x at 40 GB, against 2.06x now). `inline_max` is a
+every compaction (9.56x at 40 GB, against 1.87x now). `inline_max` is a
 superblock field and may go up to a quarter page, so a read-heavy phone
 application can still choose one read. No measurement on a phone backs either
 choice yet.
@@ -221,7 +221,7 @@ not compressed, so that compressed lengths cannot leak content
 
 **Nothing scales with the number of keys**, which is the structural advantage
 over Hive. The absolute figure misses its goal: 160 MB on `desktop`, measured at
-191–197 MB in Rust, 234–263 in Dart and 354–380 in Java (F-315).
+192–197 MB in Rust, 238–254 in Dart and 354–380 in Java (F-315).
 
 ---
 
@@ -241,8 +241,8 @@ write. Five rules bound it:
 **Net: bounded by a specified curve, a paced background and a stall budget.** Write
 p99 under load has not been measured on 2.0, or on a phone at all (P9).
 
-**Throughput is a cost too.** P2 at 40 GB and 1000 B takes 3 504 s in Rust,
-8 684 in Java and 10 660 in Dart, against 1 602 for RocksDB (F-307). In Rust's
+**Throughput is a cost too.** P2 at 40 GB and 1000 B takes 3 352 s in Rust,
+8 684 in Java and 10 203 in Dart, against 1 602 for RocksDB (F-307). In Rust's
 steady phase, collection was about half the time when last profiled, and
 maintenance runs on the writer's thread.
 
@@ -349,7 +349,7 @@ implement and no harder to agree on.**
 No threads, so no concurrency win — declared as `single-writer` rather than
 hidden. Since 2.0 separates values in every profile, Dart runs the whole engine
 on a phone too, collection included, and it is the slowest of the three under
-sustained overwriting (6.7x RocksDB's time in P2).
+sustained overwriting (6.4x RocksDB's time in P2).
 
 ---
 
@@ -363,8 +363,8 @@ Against 1.x, four things:
 3. **Every overwrite looks up the entry it replaces**, to keep the counters exact.
 4. **Scan locality is not bounded by a rule**, only checked by a test.
 
-For that, total write amplification at 40 GB and 1000 B fell from 9.56x to 2.06x
-in Rust, and the file from 107 to 69.5 GB.
+For that, total write amplification at 40 GB and 1000 B fell from 9.56x to 1.87x
+in Rust, and the file from 107 to 69.6 GB.
 
 ---
 
@@ -1338,8 +1338,8 @@ Against a copy-on-write B+tree with inline values, and against the field.
 
 | aspect | direction | note |
 |---|---|---|
-| Device bytes, sustained random writes ≫ RAM | **better** | measured: 2.6–2.9× fewer than RocksDB as configured; Fjall has no complete run |
-| Wall time, sustained random writes ≫ RAM | **worse** | measured: 2.2× (R), 5.4× (J), 6.7× (D) RocksDB's time |
+| Device bytes, sustained random writes ≫ RAM | **better** | measured: 2.9× fewer than RocksDB as configured; Fjall has no complete run |
+| Wall time, sustained random writes ≫ RAM | **worse** | measured: 2.1× (R), 5.4× (J), 6.4× (D) RocksDB's time |
 | Index-only scans, counts, covering queries | **better** | leaves ~16× denser |
 | Recovery / open | **better** | O(1), no log replay |
 | Backup, incremental backup, checkpoints | **better** | follow from immutable segments |

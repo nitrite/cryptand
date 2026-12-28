@@ -1,6 +1,6 @@
 # HANDOFF — Cryptand 2 (one algorithm, WA 1.x)
 
-## State (2026-12-26)
+## State (2026-12-29)
 
 - N3 is done and merged into `dart-storage`: R 534e9a9, J 60c38ab, D 132f736. `tools/gate.sh quick` green on the merge
   (6c05836), interop, 3x3 multiproc and op-log hops included.
@@ -68,11 +68,10 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N6 done: 11 §6 keeps 1.5x and 0.3 (human 12-26).
 2. N7: rungs done 12-26 (RESULTS §11). Soaks ended 12-28 (f57c575): Dart passed (45 cycles). Rust passed: 38 sound cycles, and the
    file is judged by the space bound now, not 10 % growth (RESULTS §11). Java failed at cycle 4: leaked pages, F-319, fixed 12-29.
-   The Java soak must be rerun on the fix: queued on the remote behind item 3 (`~/n7j.sh`, clone `~/n7j`, logs `~/n7j-logs`).
+   The Java soak must be rerun on the fix: building on the remote since 12-29 03:58, then 24 h (`~/n7j.sh`, clone `~/n7j`, logs `~/n7j-logs`).
    Crash tests for F-309 and F-310 clean 12-28 (3,000 fault seeds and 1,000 kills per language, `~/n7-logs/crash-f309`).
-3. P2 at 40 GB again with F-316's fix (5ec65c7), the 8 R and D rows: running on the remote since 12-28 17:06 (`~/p2r-40gb.sh`, clone `~/p2r`, `~/p2r-logs/STATUS`; about 10 h). Each `<lang>-<corpus>-<bytes>.log` must end `exit 0`. R's four rows are done: 1000 B random 300.7 GB written, was 329.2
-   (J 300.9), but 4,638 s, was 3,504: that row is run once more after the others (`again-rust-random-1000.log`). Then
-   update RESULTS §13, `design/performance-model.md`, F-307 and F-316, and delete `~/p2r`. J is not rerun: F-316 did not touch it.
+3. P2 at 40 GB with F-316's fix: done 12-29, all 8 R and D rows (RESULTS §13). 1000 B random: R WA 2.060 to 1.870 in 3,352 s, D 1.982 to
+   1.867 in 10,203 s. G1 and G2 still met; G3 (F-315) and P2 wall time (F-307) still missed.
 
 Carried to later milestones:
 - G3 is judged by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;
@@ -80,6 +79,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-29: P2 40 GB rerun written up (R, D). A first R run was slow, probably because the remote Mac was in other use; its repeat was not.
 - 12-29: soaks read: D passed, R sound but grew, J leaked pages (F-319, fixed in J; R and D already did it right).
 - 12-27: F-316 fixed in R and D: tree 7 is written once per commit, not once per changed segment. P2 at 40 GB queued on the remote behind the soaks and crash tests.
 - 12-26: N6 written up: RESULTS §13, F-315, F-316; design docs, rollout and README rewritten for CFF 2.0.

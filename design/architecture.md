@@ -81,7 +81,7 @@ This is the largest lever on sustained random-write cost. An index entry is
 about 33 bytes, whatever the document's size, so the merged bytes follow the
 **key** size and not the record size. Measured at 40 GB of random 1000-byte
 values (`reference/bench/RESULTS.md` §13): user values cost 1.02x the logical
-bytes, collection 0.45x, the key index 0.45x and the internal trees 0.12x, 2.06x
+bytes, collection 0.38x, the key index 0.45x and the internal trees under 0.01x, 1.87x
 in all. The same workload with the values inline cost 9.56x in 1.x (§9 there).
 
 The bill comes due as garbage collection, a second read per document, and scan
@@ -330,8 +330,8 @@ id.
 | name dictionaries | per open tree, small |
 | cursors | O(levels × height) per cursor |
 
-Measured in P2 at 40 GB on `desktop`, peak RSS is 191 to 197 MB in Rust, 234 to
-263 in Dart and 354 to 380 in Java. The goal is 160, so all three miss it
+Measured in P2 at 40 GB on `desktop`, peak RSS is 192 to 197 MB in Rust, 238 to
+254 in Dart and 354 to 380 in Java. The goal is 160, so all three miss it
 (F-315); in Java the JVM alone takes 141 to 247 MB.
 
 Nothing scales with the number of keys in the database. That is the structural
@@ -404,8 +404,8 @@ Stated here so it is not discovered later.
   uncompressed bytes. Under steady random overwriting the file sits near that
   bound, compressible data included, because collection waits for it.
 - **Sustained overwriting is slower than RocksDB.** P2 at 40 GB and 1000 B takes
-  2.2x RocksDB's time in Rust, 5.4x in Java and 6.7x in Dart (F-307), for 2.6 to
-  2.9 times fewer bytes written.
+  2.1x RocksDB's time in Rust, 5.4x in Java and 6.4x in Dart (F-307), for 2.9
+  times fewer bytes written.
 - **Tail latency is worse on write**: compaction exists. It is paced, bounded by
   a specified backpressure curve and capped by a foreground stall budget, but a
   copy-on-write B+tree has gentler tails and always will.
