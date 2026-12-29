@@ -503,7 +503,7 @@ final class SegmentBuilder {
     }
     _prevKey = k;
     _minKey ??= Uint8List.fromList(k);
-    _maxKey = Uint8List.fromList(k);
+    _maxKey = k;
 
     final parsed = parseInternalKey(k);
     _treeSpan[parsed.treeId] = (_treeSpan[parsed.treeId] ?? 0) + 1;

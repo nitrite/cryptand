@@ -1007,7 +1007,6 @@ pub struct SegmentBuilder {
     emitted: std::collections::BTreeMap<usize, usize>,
     max_level: usize,
     min_key: Option<Vec<u8>>,
-    max_key: Option<Vec<u8>>,
     prev_key: Option<Vec<u8>>,
     entry_count: u64,
     tombstones: u64,
@@ -1067,7 +1066,6 @@ impl SegmentBuilder {
             emitted: Default::default(),
             max_level: 0,
             min_key: None,
-            max_key: None,
             prev_key: None,
             entry_count: 0,
             tombstones: 0,
@@ -1165,7 +1163,7 @@ impl SegmentBuilder {
     /// construction is the only construction, so an out-of-order entry is a
     /// caller bug, not something to sort around.
     pub fn add(&mut self, e: SegEntry) -> Result<()> {
-        let k = e.internal_key.clone();
+        let k = &e.internal_key;
         if k.len() > crate::limits::MAX_KEY_BYTES + 13 || k.len() > self.page_size / 4 + 13 {
             return invalid(format!(
                 "internal key of {} B exceeds the limit for page_size {}",
@@ -1179,7 +1177,7 @@ impl SegmentBuilder {
             }
         }
         if self.filter_bits_per_key > 0 {
-            let u = user_part(&k);
+            let u = user_part(k);
             let h = crate::hash::cfh64(u);
             // The keys arrive in order, so equal user keys are adjacent and the
             // last hash is the only one worth comparing against.
@@ -1201,13 +1199,15 @@ impl SegmentBuilder {
                 }
             }
         }
-        self.prev_key = Some(k.clone());
+        match &mut self.prev_key {
+            Some(p) => p.clone_from(k), // F-307: no allocation per entry
+            None => self.prev_key = Some(k.clone()),
+        }
         if self.min_key.is_none() {
             self.min_key = Some(k.clone());
         }
-        self.max_key = Some(k.clone());
 
-        let parsed = parse_internal_key(&k)?;
+        let parsed = parse_internal_key(k)?;
         *self.tree_span.entry(parsed.tree_id).or_insert(0) += 1;
         self.min_seq = Some(self.min_seq.map_or(parsed.seq, |m| m.min(parsed.seq)));
         self.max_seq = self.max_seq.max(parsed.seq);
@@ -1235,7 +1235,7 @@ impl SegmentBuilder {
         let need_flush = match &mut self.leaf {
             None => false,
             Some(leaf) => {
-                let np = common_prefix(&leaf.keys[0], &k);
+                let np = common_prefix(&leaf.keys[0], k);
                 leaf.size_with(k.len(), payload.len(), np) > self.payload_size
             }
         };
@@ -1245,20 +1245,17 @@ impl SegmentBuilder {
         if self.leaf.is_none() {
             self.leaf = Some(PendingPage::new(true));
         }
-        let leaf = self.leaf.as_mut().unwrap();
-        if leaf.min_real.is_none() {
-            leaf.min_real = Some(k.clone());
-        }
-        leaf.max_real = Some(k.clone());
-        leaf.push(k, payload);
+        self.leaf.as_mut().unwrap().push(e.internal_key, payload);
         Ok(())
     }
 
     fn flush_leaf(&mut self) -> Result<()> {
-        let Some(leaf) = self.leaf.take() else { return Ok(()) };
+        let Some(mut leaf) = self.leaf.take() else { return Ok(()) };
         if leaf.keys.is_empty() {
             return Ok(());
         }
+        leaf.min_real = leaf.keys.first().cloned();
+        leaf.max_real = leaf.keys.last().cloned();
         self.emit_and_route(0, leaf)
     }
 
@@ -1447,7 +1444,7 @@ impl SegmentBuilder {
         // head page. Shortened bounds only widen the range a pruner considers,
         // so they cost a candidate, never a correct answer.
         let mut min_key = self.min_key.clone().unwrap_or_default();
-        let mut max_key = self.max_key.clone().unwrap_or_default();
+        let mut max_key = self.prev_key.clone().unwrap_or_default();
         let budget = self
             .payload_size
             .saturating_sub(w.len() + 8 + self.tree_span.len() * 12 + 8);
@@ -2510,20 +2507,17 @@ impl SegmentStream {
         (self.path, self.valid, self.started, self.leaves, self.leaf) = (cursor.path, cursor.valid, started, leaves, leaf);
         // Only a lazy segment can read a page again.
         if self.seg.loader.is_some() {
-            let mut keep = vec![0u64];
-            let mut p = Path::default();
-            while let Some(v) = self.path.pop() {
-                keep.push(v.0);
-                p.push(v);
-            }
-            while let Some(v) = p.pop() {
-                self.path.push(v);
-            }
-            for (i, slot) in self.seg.pages.iter_mut().enumerate() {
-                if !keep.contains(&(i as u64)) && slot.take().is_some() {
-                    *self.seg.resident.get_mut() -= self.seg.page_size as u64;
+            // F-307: the leaves passed, not every page of the extent. The
+            // inner pages, one in a hundred or so, stay until the stream ends.
+            let keep = self.leaf;
+            let Segment { leaves, pages, resident, page_size, .. } = &mut self.seg;
+            leaves.get_mut().unwrap().retain(|&i| {
+                let stay = Some(i as u64) == keep;
+                if !stay && pages[i as usize].take().is_some() {
+                    *resident.get_mut() -= *page_size as u64;
                 }
-            }
+                stay
+            });
         }
         res
     }

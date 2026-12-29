@@ -3347,10 +3347,12 @@ impl Engine {
     /// §5's drop conditions for one merged record; `None` if it is dropped.
     fn compaction_keep(&mut self, job: &mut CompactionJob, rec: SegRecord) -> Result<Option<SegEntry>> {
         let (reaches_last, min_retained) = (job.reaches_last, job.min_retained);
-        let uk = user_part(&rec.internal_key).to_vec();
-        let same_key = job.last_user.as_deref() == Some(uk.as_slice());
+        let uk = user_part(&rec.internal_key);
+        let same_key = job.last_user.as_deref() == Some(uk);
         if !same_key {
-            job.last_user = Some(uk.clone());
+            let last = job.last_user.get_or_insert_with(Vec::new);
+            last.clear();
+            last.extend_from_slice(uk);
             job.newer_visible_seq = None;
             job.floor_seen = false;
         }
@@ -3378,7 +3380,7 @@ impl Engine {
         let drop_it = drop_it
             || (reaches_last
                 && rec.op() != op::RANGE_DELETE
-                && job.range_tombstones.seq_at(&uk) > seq);
+                && job.range_tombstones.seq_at(uk) > seq);
         if drop_it {
             // 04 §6.7: compaction never moves the counters; the write that
             // superseded this version already did.
@@ -3402,13 +3404,13 @@ impl Engine {
                     // 04 §6.7's one exception: an expired entry dropped while
                     // it is still its key's newest version was never
                     // superseded, so it leaves the counters now.
-                    if !same_key && self.current_entry(&uk)?.is_some_and(|c| c.internal_key == rec.internal_key) {
+                    if !same_key && self.current_entry(uk)?.is_some_and(|c| c.internal_key == rec.internal_key) {
                         // The entry is in a segment, so its count is no memtable's.
                         let key_bytes = self.unflushed_key_bytes;
                         let p = if rec.value_kind == value_kind::VLOG { Some(VlogPointer::parse(&rec.value)?) } else { None };
                         let stats = |e: &Engine| p.and_then(|p| e.vlog_stats.get(&p.segment_id)).map(|s| s.unflushed);
                         let was = stats(self);
-                        self.drop_live(&uk, &rec)?;
+                        self.drop_live(uk, &rec)?;
                         self.unflushed_key_bytes = key_bytes;
                         if let (Some(p), Some(was)) = (p, was) {
                             self.vlog_stats.get_mut(&p.segment_id).unwrap().unflushed = was;
