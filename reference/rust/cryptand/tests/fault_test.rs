@@ -266,10 +266,12 @@ fn a_commit_after_a_failed_one_publishes_its_rows() {
 /// key's value, so it must still be counted live: at 0 its segment is freed unread.
 #[test]
 fn an_overwrite_that_fails_leaves_the_old_value_counted() {
-    for (encrypted, at) in [false, true].into_iter().flat_map(|x| (0..6).map(move |n| (x, n))) {
-        let t = TempDb::new(&format!("fault-overwrite-{encrypted}-{at}"));
+    // A large value is refused by its own put. Small ones go to the file
+    // together (F-307), so a later put, or the commit, is refused instead.
+    for (encrypted, at, size) in [false, true].into_iter().flat_map(|x| (0..6).flat_map(move |n| [(x, n, 3000), (x, n, 300_000)])) {
+        let t = TempDb::new(&format!("fault-overwrite-{encrypted}-{at}-{size}"));
         let mut e = create(&t.path, encrypted);
-        e.put(T, &Value::NitriteId(1), &[1; 3000]).unwrap();
+        e.put(T, &Value::NitriteId(1), &vec![1; size]).unwrap();
         e.flush().unwrap();
         e.commit(Durability::Sync).unwrap();
         e.close(true).unwrap();
@@ -278,12 +280,13 @@ fn an_overwrite_that_fails_leaves_the_old_value_counted() {
         fault::arm(&t.path, Plan { enospc_at_write: Some(at), ..Plan::default() });
         let mut last = 1;
         for v in 2..9 {
-            match e.put(T, &Value::NitriteId(1), &[v; 3000]) {
+            match e.put(T, &Value::NitriteId(1), &vec![v; size]) {
                 Ok(_) => last = v,
                 Err(_) => break,
             }
         }
-        assert!(last < 8, "write {at} never failed");
+        let refused = last < 8 || e.commit(Durability::Sync).is_err();
+        assert!(refused, "write {at} never failed");
         fault::disarm(&t.path);
         for i in 10..20 {
             e.put(T, &Value::NitriteId(i), &[3; 3000]).unwrap();
@@ -291,9 +294,11 @@ fn an_overwrite_that_fails_leaves_the_old_value_counted() {
             e.compact().unwrap();
             e.commit(Durability::Sync).unwrap();
         }
-        assert_eq!(e.get(T, &Value::NitriteId(1)).unwrap().unwrap(), [last; 3000], "enc={encrypted} at={at}");
+        let got = e.get(T, &Value::NitriteId(1)).unwrap().unwrap();
+        assert!(got == vec![last; size], "enc={encrypted} at={at} size={size}: {:?} x {}", got.first(), got.len());
+        // A commit refused at a tree page may leak that page (01 §9: repairable).
         let r = e.verify().unwrap();
-        assert!(r.findings.iter().all(|f| f.class == Class::Warning), "enc={encrypted} at={at}: {r:?}");
+        assert!(r.findings.iter().all(|f| f.class == Class::Warning || (last == 8 && f.class == Class::Leak)), "enc={encrypted} at={at} size={size}: {r:?}");
     }
 }
 

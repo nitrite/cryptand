@@ -408,7 +408,7 @@ final class VlogSegment {
     ByteData.view(rec.buffer).setUint32(total - 4, crc, Endian.little);
     final k = writeKind;
     writeKind = stream == VlogStream.survivor ? 'vlog-gc' : 'vlog-write';
-    store.writeAt(_base + offset, rec);
+    store.appendAt(_base + offset, rec);
     writeKind = k;
 
     bytes += total;

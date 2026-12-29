@@ -1773,7 +1773,7 @@ impl Engine {
         let start_page = stats.start_page;
         let offset = *self.vlog_tail.get(&seg).unwrap();
         let at = start_page * self.pager.page_size as u64 + DATA_OFFSET as u64 + offset;
-        self.pager.write_at(at, record)?;
+        self.pager.append_at(at, record)?;
         self.vlog_tail.insert(seg, offset + record.len() as u64);
         let s = self.vlog_stats.get_mut(&seg).unwrap();
         // The watermark advances only over a contiguous prefix of completed

@@ -143,10 +143,11 @@ public final class Lz4 {
         // A match may start no later than twelve bytes before the end.
         int limit = src.length - MATCH_END_GUARD;
         while (s < limit) {
-            int h = hash(src, s);
+            int v = (int) LE32.get(src, s);
+            int h = (v * 0x9E3779B1) >>> (32 - HASH_BITS);
             int candidate = table[h];
             table[h] = s;
-            if (candidate < 0 || s - candidate > 0xFFFF || !matches(src, candidate, s)) {
+            if (candidate < 0 || s - candidate > 0xFFFF || (int) LE32.get(src, candidate) != v) {
                 s++;
                 continue;
             }
@@ -197,14 +198,6 @@ public final class Lz4 {
         return d;
     }
 
-    private static boolean matches(byte[] src, int a, int b) {
-        return src[a] == src[b] && src[a + 1] == src[b + 1]
-                && src[a + 2] == src[b + 2] && src[a + 3] == src[b + 3];
-    }
-
-    private static int hash(byte[] src, int i) {
-        int v = (src[i] & 0xFF) | ((src[i + 1] & 0xFF) << 8)
-                | ((src[i + 2] & 0xFF) << 16) | ((src[i + 3] & 0xFF) << 24);
-        return (v * 0x9E3779B1) >>> (32 - HASH_BITS);
-    }
+    private static final java.lang.invoke.VarHandle LE32 = java.lang.invoke.MethodHandles
+            .byteArrayViewVarHandle(int[].class, java.nio.ByteOrder.LITTLE_ENDIAN);
 }

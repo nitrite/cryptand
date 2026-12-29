@@ -444,14 +444,17 @@ void main() {
   test('an overwrite that fails leaves the old value counted', () async {
     final dir = Directory.systemTemp.createTempSync('f304-');
     try {
-      for (final (encrypted, at) in [
-        for (final x in [false, true]) for (var n = 0; n < 6; n++) (x, n)
+      for (final (encrypted, at, size) in [
+        for (final x in [false, true])
+          for (var n = 0; n < 6; n++)
+            for (final s in [3000, 300000]) (x, n, s)
       ]) {
-        // Write [at] fails: the session's publish, a segment's head, a value.
+        // Write [at] fails: the session's publish, a segment's head, a value
+        // (small ones only reach the file at the commit).
         final path = '${dir.path}/$encrypted-$at';
         final key = encrypted ? Uint8List.fromList(_key) : null;
         var db = await _create(path, encrypted);
-        await db.engine.put(_tree, _k(1), Uint8List(3000)..fillRange(0, 3000, 1));
+        await db.engine.put(_tree, _k(1), Uint8List(size)..fillRange(0, size, 1));
         await db.engine.flush();
         await db.engine.commit();
         await db.engine.close();
@@ -461,11 +464,14 @@ void main() {
         var last = 1;
         for (var v = 2; !Faults.fired && v < 9; v++) {
           try {
-            await e.put(_tree, _k(1), Uint8List(3000)..fillRange(0, 3000, v));
+            await e.put(_tree, _k(1), Uint8List(size)..fillRange(0, size, v));
             last = v;
           } on FileSystemException {
             // the injected one
           }
+        }
+        if (!Faults.fired) {
+          await expectLater(e.commit(), throwsA(isA<FileSystemException>()));
         }
         expect(Faults.fired, isTrue);
         Faults.disarm(path);
@@ -475,12 +481,13 @@ void main() {
           await e.compact();
           await e.commit();
         }
-        expect(e.get(_tree, _k(1)), Uint8List(3000)..fillRange(0, 3000, last),
-            reason: 'enc=$encrypted at=$at');
+        expect(e.get(_tree, _k(1)), Uint8List(size)..fillRange(0, size, last),
+            reason: 'enc=$encrypted at=$at size=$size');
         // A failed publish may leave a page or two to repair, never an extent.
         final bad = e.verifyStructure().findings.where((f) => f.kind != FindingClass.warning);
         expect(bad.where((f) => f.kind != FindingClass.leak), isEmpty, reason: 'enc=$encrypted at=$at');
-        expect(bad.length, lessThan(3), reason: 'enc=$encrypted at=$at');
+        // One per tree a refused commit had rewritten.
+        expect(bad.length, lessThan(last == 8 ? 6 : 3), reason: 'enc=$encrypted at=$at');
         await e.close();
         File(path).deleteSync();
       }

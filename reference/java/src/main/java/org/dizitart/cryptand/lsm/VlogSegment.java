@@ -114,13 +114,27 @@ public final class VlogSegment {
         private final long seq;
         private final byte[] key;
         private final byte[] value;
+        /** The value as its segment stores it, and its rflags; null for a record not read from the log in the clear. */
+        private final byte[] stored;
+        private final int rflags;
 
         /** {@code value} is always the raw (uncompressed) value. */
         public Record(int treeId, long seq, byte[] key, byte[] value) {
+            this(treeId, seq, key, value, null, 0);
+        }
+
+        private Record(int treeId, long seq, byte[] key, byte[] value, byte[] stored, int rflags) {
             this.treeId = treeId;
             this.seq = seq;
             this.key = key;
             this.value = value;
+            this.stored = stored;
+            this.rflags = rflags;
+        }
+
+        /** 04 §6.8: this record under a new seq; {@link #encode} keeps its stored bytes. */
+        Record moved(long newSeq) {
+            return new Record(treeId, newSeq, key, value, stored, rflags);
         }
 
         public int treeId() {
@@ -158,7 +172,10 @@ public final class VlogSegment {
         public byte[] encode(int codec, long crcSeed) {
             byte[] stored = value;
             int rflags = 0;
-            if (codec == Superblock.Codec.LZ4 && value.length > 0) {
+            if (this.stored != null && (codec == Superblock.Codec.LZ4 || this.rflags == 0)) {
+                stored = this.stored; // F-307: a move compresses nothing twice
+                rflags = this.rflags;
+            } else if (codec == Superblock.Codec.LZ4 && value.length > 0) {
                 byte[] block = Lz4.compress(value);
                 ByteWriter cw = new ByteWriter(block.length + 5);
                 cw.uvar(value.length).bytes(block);
@@ -361,6 +378,7 @@ public final class VlogSegment {
             return new Record(treeId, seq, key, NO_VALUE);
         }
         int valueLen = r.uvarLength("value-log record value");
-        return new Record(treeId, seq, key, unpack(rflags, codec, r.bytes(valueLen)));
+        byte[] kept = r.bytes(valueLen);
+        return new Record(treeId, seq, key, unpack(rflags, codec, kept), kept, rflags);
     }
 }

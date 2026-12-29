@@ -142,6 +142,7 @@ abstract final class DatabaseFile {
     final image = sb.encode();
     sealSuperblock(image, e.keys);
     final want = store.pageCount * store.pageSize;
+    store.flushTail(); // before the superblock that names them
     if (raf.lengthSync() < want) raf.truncateSync(want);
     final prevPages = e.superblock?.pageCount ?? 0;
     final durable = e.durabilityAchieved == Durability.sync;

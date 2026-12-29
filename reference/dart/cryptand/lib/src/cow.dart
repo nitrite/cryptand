@@ -54,14 +54,23 @@ final Expando<int> _written = Expando();
 int bytesWrittenTo(RandomAccessFile f) => _written[f] ?? 0;
 
 void fileWrite(RandomAccessFile f, int pos, List<int> bytes) {
-  fileHook?.beforeWrite(f, pos, bytes);
+  _tally(f, bytes);
+  _put(f, pos, bytes);
+}
+
+void _tally(RandomAccessFile f, List<int> bytes) {
   writeTally[writeKind] = (writeTally[writeKind] ?? 0) + bytes.length;
   if (writeKind != 'superblock') {
     _written[f] = bytesWrittenTo(f) + bytes.length;
   }
+}
+
+/// The first [len] of [bytes]; not a view, which dart:io copies on the heap.
+void _put(RandomAccessFile f, int pos, List<int> bytes, [int? len]) {
+  fileHook?.beforeWrite(f, pos, len == null ? bytes : bytes.sublist(0, len));
   f
     ..setPositionSync(pos)
-    ..writeFromSync(bytes);
+    ..writeFromSync(bytes, 0, len);
 }
 
 /// Every fsync this process issued (tool/p2.dart reports it).
@@ -141,7 +150,10 @@ final class PageStore {
   /// exclusive advisory lock.
   RandomAccessFile? get file => _file;
   set file(RandomAccessFile? f) {
-    if (!identical(f, _file)) _closeFd();
+    if (!identical(f, _file)) {
+      _closeFd();
+      _tailLen = 0;
+    }
     _file = f;
   }
 
@@ -167,6 +179,7 @@ final class PageStore {
 
   /// [out].length bytes at [pos]; the file must be open.
   void _fileRead(int pos, Uint8List out) {
+    if (pos < _tailAt + _tailLen && _tailAt < pos + out.length) flushTail();
     final px = _posix;
     if (px != null && _fd < 0) _fd = px.open(_file!.path);
     if (px == null || _fd < 0) {
@@ -567,7 +580,10 @@ final class PageStore {
     }
   }
 
-  void truncateFile() => file?.truncateSync(_pageCount * pageSize);
+  void truncateFile() {
+    flushTail();
+    file?.truncateSync(_pageCount * pageSize);
+  }
 
   /// F-163 (F-080's Rust `take_for_free_tree`): the lowest reclaimable
   /// extent longer than [pages], its first [pages] taken off the list for
@@ -906,8 +922,36 @@ final class PageStore {
   }
 
   /// One positioned write of raw bytes (Rust `append_into`).
+  /// F-307: value-log appends not handed to the file yet: [_tailLen] bytes of
+  /// [_tail], for [_tailAt].
+  final _tail = Uint8List(256 << 10);
+  int _tailAt = 0, _tailLen = 0;
+
+  /// [writeAt] for bytes that mostly follow the last ones: one write per
+  /// 256 KB, not one per record. Every other write, sync, cut and overlapping
+  /// read hands them over first, so nothing is reordered.
+  void appendAt(int pos, Uint8List bytes) {
+    if (file == null || bytes.length >= _tail.length) {
+      return writeAt(pos, bytes);
+    }
+    if (_tailAt + _tailLen != pos || _tailLen + bytes.length > _tail.length) {
+      flushTail();
+      _tailAt = pos;
+    }
+    _tally(file!, bytes);
+    _tail.setRange(_tailLen, _tailLen += bytes.length, bytes);
+  }
+
+  /// On an error the bytes stay, so no later commit can name them unwritten.
+  void flushTail() {
+    if (_tailLen == 0) return;
+    _put(file!, _tailAt, _tail, _tailLen);
+    _tailLen = 0;
+  }
+
   void writeAt(int pos, Uint8List bytes) {
     if (file != null) {
+      flushTail();
       fileWrite(file!, pos, bytes);
       return;
     }
@@ -934,6 +978,7 @@ final class PageStore {
       _pages[pageId] = page;
       return;
     }
+    flushTail();
     fileWrite(file!, pageId * pageSize, page);
   }
 
@@ -1212,6 +1257,7 @@ final class PageStore {
   /// `spec/10-transactions.md` §7 — the strongest primitive the platform
   /// provides. Reported, never assumed.
   void sync() {
+    flushTail();
     if (file != null) fileSync(file!);
   }
 }

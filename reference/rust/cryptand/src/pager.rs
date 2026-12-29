@@ -157,6 +157,8 @@ pub struct Pager {
     /// 09 §6: a vector region was written since the last superblock; region
     /// bytes have no checksum, so the commit that publishes them is synced.
     pub region_written: bool,
+    /// F-307: value-log appends not handed to the file yet, and where they go.
+    tail: (u64, Vec<u8>),
     pub page_reads: u64,
     /// Reads issued by `read_at`, each one syscall (F-237's control).
     pub read_calls: u64,
@@ -304,6 +306,7 @@ impl Pager {
             sync_calls: 0,
             events: None,
             region_written: false,
+            tail: (0, Vec::new()),
             page_reads: 0,
             read_calls: 0,
             page_writes: 0,
@@ -677,6 +680,9 @@ impl Pager {
         if len > 1 << 20 {
             self.ensure_within(offset, len as u64)?;
         }
+        if offset < self.tail.0 + self.tail.1.len() as u64 && self.tail.0 < offset + len as u64 {
+            self.flush_tail()?;
+        }
         self.read_calls += 1;
         let mut buf = vec![0u8; len];
         match &mut self.file {
@@ -701,6 +707,43 @@ impl Pager {
     }
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        self.flush_tail()?;
+        self.count_write(offset, data);
+        self.put_at(offset, data)
+    }
+
+    /// F-307: [`Self::write_at`] for bytes that mostly follow the last ones: one
+    /// write per 256 KB, not one per value-log record. Every other write, sync,
+    /// cut and overlapping read hands them over first, so nothing is reordered.
+    pub fn append_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        const TAIL: usize = 256 << 10;
+        if self.file.is_none() || data.len() >= TAIL {
+            return self.write_at(offset, data);
+        }
+        if self.tail.0 + self.tail.1.len() as u64 != offset || self.tail.1.len() + data.len() > TAIL {
+            self.flush_tail()?;
+            self.tail.0 = offset;
+        }
+        self.count_write(offset, data);
+        self.tail.1.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// On an error the bytes stay, so no later commit can name them unwritten.
+    fn flush_tail(&mut self) -> Result<()> {
+        if self.tail.1.is_empty() {
+            return Ok(());
+        }
+        let mut t = std::mem::take(&mut self.tail);
+        let done = self.put_at(t.0, &t.1);
+        if done.is_ok() {
+            t.1.clear();
+        }
+        self.tail = t;
+        done
+    }
+
+    fn count_write(&mut self, offset: u64, data: &[u8]) {
         if !self.unpublished.is_empty() {
             let page = offset / self.page_size as u64;
             if let Some((&s, &n)) = self.unpublished.range(..=page).next_back() {
@@ -714,6 +757,9 @@ impl Pager {
             self.written_since_s += data.len() as u64;
         }
         self.written_by_kind[self.write_kind] += data.len() as u64;
+    }
+
+    fn put_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
         match &mut self.file {
             Some(f) => {
                 #[cfg(feature = "faults")]
@@ -1361,6 +1407,7 @@ impl Pager {
     // ---------------------------------------------------------------------
 
     pub fn sync(&mut self, requested: Durability) -> Result<Durability> {
+        self.flush_tail()?;
         let Some(f) = &mut self.file else {
             // No file under the store: `none` is the honest report. Claiming a
             // mode not reached is the silent failure §7 exists to prevent.
@@ -1397,6 +1444,7 @@ impl Pager {
     /// `10-transactions.md` §4: an implementation MAY truncate to `page_count`
     /// on open; it MUST NOT require truncation to be correct.
     pub fn truncate_to_page_count(&mut self) -> Result<()> {
+        self.flush_tail()?;
         // 01 §6: never below either slot's page_count — a torn newest slot
         // falls back to the other, whose free tree names pages up to its own.
         let pages = self.page_count.max(self.slot_pages[0]).max(self.slot_pages[1]);

@@ -6154,7 +6154,7 @@ public final class Engine implements AutoCloseable {
         try {
             VlogSegment.Record rec = vlog.read(old);
             long s2 = nextSeq.getAndIncrement();
-            VlogPointer np = vlog.append(VlogSegment.STREAM_SURVIVOR, new VlogSegment.Record(e.treeId, s2, e.cke, rec.value()));
+            VlogPointer np = vlog.append(VlogSegment.STREAM_SURVIVOR, rec.moved(s2));
             bytesGc.addAndGet(np.len());
             long raw = e.cke.length + rec.value().length;
             BtreePage.Leaf cur = resolve(e.treeId, e.cke, Long.MAX_VALUE, false, true);
