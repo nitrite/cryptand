@@ -489,6 +489,41 @@ void main() {
     }
   });
 
+  /// F-321: a flush the disk refuses keeps its rows and gives back its pages.
+  test('a flush that fails keeps its rows', () async {
+    final dir = Directory.systemTemp.createTempSync('f321-');
+    try {
+      for (var at = 0; at < 3; at++) {
+        final path = '${dir.path}/$at';
+        var db = await _create(path, false);
+        Uint8List v(int i) => Uint8List(40)..fillRange(0, 40, i);
+        for (var i = 0; i < 2000; i++) {
+          await db.engine.put(_tree, _k(i), v(i)); // inline: only the memtable has it
+        }
+        Faults.arm(path, Plan()..enospcAtWrite = at);
+        try {
+          await db.engine.flush();
+        } on FileSystemException {
+          // the injected one
+        }
+        expect(Faults.fired || at > 0, isTrue, reason: 'write $at never failed');
+        Faults.disarm(path);
+        await db.engine.commit();
+        final bad = db.engine.verifyStructure().findings.where((f) => f.kind != FindingClass.warning);
+        expect(bad, isEmpty, reason: 'at=$at');
+        await db.engine.close();
+        db = await DatabaseFile.open(path);
+        for (var i = 0; i < 2000; i++) {
+          expect(db.engine.get(_tree, _k(i)), v(i), reason: 'at=$at');
+        }
+        await db.engine.close();
+        File(path).deleteSync();
+      }
+    } finally {
+      dir.deleteSync(recursive: true);
+    }
+  });
+
   /// F-301: checking an unsynced superblock at open left a descriptor behind;
   /// some thousand reopens in, the process could open nothing more. Closing it
   /// must not cost the writer its lock (F-204).

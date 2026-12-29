@@ -350,6 +350,38 @@ class FaultTest {
         }
     }
 
+    /** F-321: a flush the disk refuses keeps its rows and gives back its pages. */
+    @Test
+    void aFlushThatFailsKeepsItsRows(@TempDir Path dir) throws Exception {
+        for (int at = 0; at < 3; at++) {
+            Path path = dir.resolve("f321-" + at);
+            Engine e = Engine.create(path, options(false, true));
+            for (int i = 0; i < 2000; i++) {
+                e.batch().put(TREE, k(i), filled(40, (byte) i)).commit(); // inline: only the memtable has it
+            }
+            Faults.Plan p = new Faults.Plan();
+            p.enospcAtWrite = at;
+            Faults.arm(path, p);
+            boolean refused = false;
+            try {
+                e.commitNow(true);
+            } catch (RuntimeException x) {
+                refused = true;
+            }
+            assertTrue(refused || at > 0, "write " + at + " never failed");
+            Faults.disarm(path);
+            e.commitNow(true);
+            var bad = org.dizitart.cryptand.ops.Verify.run(e).findings();
+            assertTrue(bad.isEmpty(), "at=" + at + ": " + bad);
+            e.close();
+            e = Engine.open(path, options(false, true));
+            for (int i = 0; i < 2000; i++) {
+                assertTrue(Arrays.equals(filled(40, (byte) i), e.get(TREE, k(i))), "at=" + at + " row " + i);
+            }
+            e.close();
+        }
+    }
+
     private static long[] slotCommitIds(Path path, int pageSize) throws java.io.IOException {
         byte[] all = java.nio.file.Files.readAllBytes(path);
         return new long[] {

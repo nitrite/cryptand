@@ -297,6 +297,30 @@ fn an_overwrite_that_fails_leaves_the_old_value_counted() {
     }
 }
 
+/// F-321: a flush the disk refuses keeps its rows. It had emptied the memtable
+/// first, so the next commit succeeded without them.
+#[test]
+fn a_flush_that_fails_keeps_its_rows() {
+    for at in 0..3 {
+        let t = TempDb::new(&format!("f321-{at}"));
+        let mut e = create(&t.path, false);
+        for i in 0..2000 {
+            e.put(T, &Value::NitriteId(i), &[i as u8; 40]).unwrap(); // inline: only the memtable has it
+        }
+        fault::arm(&t.path, Plan { enospc_at_write: Some(at), ..Plan::default() });
+        let refused = e.flush().is_err();
+        assert!(refused || at > 0, "write {at} never failed");
+        fault::disarm(&t.path);
+        e.commit(Durability::Sync).unwrap();
+        drop(e);
+        let mut e = Engine::open(&t.path, None).unwrap();
+        for i in 0..2000 {
+            assert_eq!(e.get(T, &Value::NitriteId(i)).unwrap().as_deref(), Some(&[i as u8; 40][..]), "at={at}");
+        }
+        assert!(e.verify().unwrap().ok());
+    }
+}
+
 /// F-277: a writer waiting on a device that keeps failing is told, and one
 /// the store closed under is not told its row is durable.
 #[test]

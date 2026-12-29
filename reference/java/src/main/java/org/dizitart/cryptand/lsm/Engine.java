@@ -2300,6 +2300,9 @@ public final class Engine implements AutoCloseable {
                 built.add(b.finish());
             } catch (RuntimeException x) {
                 b.abandon(); // ENOSPC (M2.3): owned by nothing, the extent would leak
+                for (SegmentMeta s : built) {
+                    pager.abandonExtent(s.startPage, s.pages); // F-321: nor is any before it
+                }
                 throw x;
             }
         }

@@ -2070,16 +2070,31 @@ impl Engine {
             return Ok(());
         }
         let shards: Vec<_> = self.memtable.iter_mut().map(std::mem::take).collect();
-        self.memtable_bytes = 0;
-        self.memtable_range_deletes.clear();
         // 10 §2 step D (CFF 2.0): every memtable version is written;
         // collapsing versions is compaction's job (04 §5).
         let mut heads: Vec<_> = shards.iter().map(|s| s.iter().peekable()).collect();
-        while heads.iter_mut().any(|h| h.peek().is_some()) {
-            self.flush_segment(&mut heads)?;
+        let mut built = Vec::new();
+        let mut r = Ok(());
+        while r.is_ok() && heads.iter_mut().any(|h| h.peek().is_some()) {
+            r = self.flush_segment(&mut heads).map(|s| built.push(s));
         }
         drop(heads);
+        let (refs, counts): (Vec<SegmentRef>, Vec<u64>) = built.into_iter().unzip();
+        if let Err(e) = r.and_then(|_| self.edit_manifest(&[], &refs)) {
+            // F-321: a full disk, say. The rows stay for the next flush, and
+            // nothing names what this one wrote.
+            self.memtable = shards;
+            for s in &refs {
+                self.pager.free_extent(s.start_page, s.pages, 0);
+            }
+            return Err(e);
+        }
+        self.memtable_bytes = 0;
+        self.memtable_range_deletes.clear();
         drop(shards);
+        for (s, entries) in refs.iter().zip(counts) {
+            self.events.push(StoreEvent::Flushed { segment_id: s.segment_id, entries });
+        }
         self.settle_counts();
         // A flush also advances the in-process value, as Dart's does: what a
         // published segment holds is visible, and compact()'s merge (10 §6)
@@ -2087,6 +2102,39 @@ impl Engine {
         self.flushed_seq = self.next_seq.saturating_sub(1);
         self.visible_seq = self.flushed_seq;
         Ok(())
+    }
+
+    /// Takes `gone` out of the manifest and adds `new`, or changes nothing.
+    ///
+    /// M2.3: an edit can fail (ENOSPC writing a tree page) with some already
+    /// made; the next commit then published the loss. Copy-on-write leaves the
+    /// old root intact, so a failure restores it.
+    fn edit_manifest(&mut self, gone: &[SegmentRef], new: &[SegmentRef]) -> Result<()> {
+        let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
+        m.tree.commit_id = self.sb.commit_id + 1;
+        let (root, freed) = ((m.tree.root, m.tree.root_nonce), m.tree.freed.len());
+        self.pager.alloc_log = Some(Vec::new());
+        // Out before in: a compaction whose output shares a `min_internal_key`
+        // with one of its own inputs, the normal case for a last-level merge,
+        // would otherwise collide with itself in the manifest key space.
+        let r = gone
+            .iter()
+            .try_for_each(|r| m.remove(&mut self.pager, r).map(|_| ()))
+            .and_then(|_| new.iter().try_for_each(|r| m.add(&mut self.pager, r)));
+        let taken = self.pager.alloc_log.take().unwrap_or_default();
+        if r.is_err() {
+            // Path copies the failed edits wrote: never published.
+            for (start, pages) in taken {
+                self.pager.free_extent(start, pages, 0);
+            }
+            let mut back = Manifest::new(root);
+            back.tree.commit_id = m.tree.commit_id;
+            m.tree.freed.truncate(freed);
+            back.tree.freed = std::mem::take(&mut m.tree.freed);
+            m = back;
+        }
+        self.manifest = m;
+        r
     }
 
     fn flush_builder(&self, segment_id: u64) -> Result<SegmentBuilder> {
@@ -2106,7 +2154,7 @@ impl Engine {
     /// learn the extent's size and header, then to write it 1 MiB at a time,
     /// so a flush holds no copy of its output beside the memtable and a
     /// running compaction's.
-    fn flush_segment<'a, I>(&mut self, heads: &mut [std::iter::Peekable<I>]) -> Result<()>
+    fn flush_segment<'a, I>(&mut self, heads: &mut [std::iter::Peekable<I>]) -> Result<(SegmentRef, u64)>
     where
         I: Iterator<Item = crate::memtable::MemRef<'a>> + Clone,
     {
@@ -2136,7 +2184,7 @@ impl Engine {
         }
         let (mut at, mut nonce) = (start, 0);
         let pager = &mut self.pager;
-        let mut write = |out: &mut [u8]| {
+        let mut write = |out: &mut [u8]| -> Result<()> {
             if at == start {
                 out[..header.len()].copy_from_slice(&header);
             }
@@ -2147,14 +2195,20 @@ impl Engine {
             at += (out.len() / header.len()) as u64;
             Ok(())
         };
-        for _ in 0..entries {
-            b.add(least(heads).expect("the entries just measured").into())?;
-            b.take_pages(false, &mut write)?;
+        let r = (|| {
+            for _ in 0..entries {
+                b.add(least(heads).expect("the entries just measured").into())?;
+                b.take_pages(false, &mut write)?;
+            }
+            if b.finish()? != header || b.page_count() != pages as usize {
+                return invalid("a flush laid out its segment differently the second time");
+            }
+            b.take_pages(true, &mut write)
+        })();
+        if let Err(e) = r {
+            self.pager.free_extent(start, pages, 0);
+            return Err(e);
         }
-        if b.finish()? != header || b.page_count() != pages as usize {
-            return invalid("a flush laid out its segment differently the second time");
-        }
-        b.take_pages(true, &mut write)?;
         self.flush_buf = b.into_bufs().0;
 
         self.counters.write_amp_key_index += pages as u64 * self.pager.page_size as u64;
@@ -2162,13 +2216,7 @@ impl Engine {
         // of the cache (F-307). Reads fetch the pages they need.
         let h = crate::segment::SegmentHeader::parse(&header)?;
         let r = SegmentRef::of_header(&h, pages, 0, 0, start, nonce);
-        let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
-        m.tree.commit_id = self.sb.commit_id + 1;
-        let res = m.add(&mut self.pager, &r);
-        self.manifest = m;
-        res?;
-        self.events.push(StoreEvent::Flushed { segment_id, entries });
-        Ok(())
+        Ok((r, entries))
     }
 
     /// Bytes of segment extent currently held in memory.
@@ -3582,52 +3630,14 @@ impl Engine {
         for r in &job.outputs {
             self.held_outputs.remove(&r.start_page);
         }
-        let mut m = std::mem::replace(&mut self.manifest, Manifest::new((0, 0)));
-        m.tree.commit_id = self.sb.commit_id + 1;
-        // M2.3: an edit below can fail (ENOSPC writing a tree page) with the
-        // inputs already removed; the manifest then named neither inputs nor
-        // outputs and the next commit published the loss. Copy-on-write leaves
-        // the old root intact, so a failure restores it.
-        let (root, freed) = ((m.tree.root, m.tree.root_nonce), m.tree.freed.len());
-        self.pager.alloc_log = Some(Vec::new());
-        let mut err = None;
-        // Inputs are removed **before** outputs are added: a compaction whose
-        // output shares a `min_internal_key` with one of its own inputs — which
-        // is the normal case for a last-level merge — would otherwise collide
-        // with itself in the manifest key space.
-        for r in &job.inputs {
-            if let Err(e) = m.remove(&mut self.pager, r) {
-                err = Some(e);
-                break;
-            }
-        }
         let outputs = std::mem::take(&mut job.outputs);
-        if err.is_none() {
-            for r in &outputs {
-                if let Err(e) = m.add(&mut self.pager, r) {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        let taken = self.pager.alloc_log.take().unwrap_or_default();
-        if let Some(e) = err {
-            // Path copies the failed edits wrote: never published.
-            for (start, pages) in taken {
-                self.pager.free_extent(start, pages, 0);
-            }
-            let mut back = Manifest::new(root);
-            back.tree.commit_id = m.tree.commit_id;
-            m.tree.freed.truncate(freed);
-            back.tree.freed = std::mem::take(&mut m.tree.freed);
-            self.manifest = back;
+        if let Err(e) = self.edit_manifest(&job.inputs, &outputs) {
             // Never published, so no reader holds them.
             for r in &outputs {
                 self.pager.free_extent(r.start_page, r.pages, 0);
             }
             return Err(e);
         }
-        self.manifest = m;
         // Input segments removed from the manifest are added to the free tree
         // at the publishing commit_id (`01-container.md` §6).
         for r in &job.inputs {

@@ -826,34 +826,47 @@ extension _Maintain on Engine {
     SegEntry entry(MemEntry p) =>
         SegEntry(p.internalKey, p.valueKind, p.value, expiryMs: p.expiryMs);
     var more = measured.moveNext();
-    while (more) {
-      final m = _builderId(level: 0, group: 0, id: 0)..measuring();
-      do {
-        m.add(entry(measured.current));
-        more = measured.moveNext();
-      } while (more && !m.treeSpanFull(measured.current.internalKey));
-      final pages = m.measure();
-      final b = _builder(level: 0);
-      final start = store.allocExtent(pages);
-      b.streamTo(m, (i, page) {
-        if (i >= pages) {
-          throw StateError('a streamed segment outgrew its $pages pages');
+    final built = <SegmentRef>[];
+    final taken = <(int, int)>[];
+    try {
+      while (more) {
+        final m = _builderId(level: 0, group: 0, id: 0)..measuring();
+        do {
+          m.add(entry(measured.current));
+          more = measured.moveNext();
+        } while (more && !m.treeSpanFull(measured.current.internalKey));
+        final pages = m.measure();
+        final b = _builder(level: 0);
+        final start = store.allocExtent(pages);
+        taken.add((start, pages));
+        b.streamTo(m, (i, page) {
+          if (i >= pages) {
+            throw StateError('a streamed segment outgrew its $pages pages');
+          }
+          store.writeInExtent(start + i, page);
+        });
+        for (var n = m.entryCount; n > 0; n--) {
+          written.moveNext();
+          b.add(entry(written.current));
         }
-        store.writeInExtent(start + i, page);
-      });
-      for (var n = m.entryCount; n > 0; n--) {
-        written.moveNext();
-        b.add(entry(written.current));
+        final head = b.finish().single;
+        if (PageHeader.read(head).extentPages != pages) {
+          throw StateError('a streamed segment is not its $pages pages');
+        }
+        store.writeInExtent(start, head);
+        built.add(_placed(head, start, pages, store.writtenNonce, 0, 0));
       }
-      final head = b.finish().single;
-      if (PageHeader.read(head).extentPages != pages) {
-        throw StateError('a streamed segment is not its $pages pages');
+    } catch (_) {
+      // F-321: a full disk, say. Nothing is named yet and the rows are still
+      // in the memtable; only the extents have to go back.
+      for (final (start, pages) in taken) {
+        store.freeExtent(start, pages);
       }
-      store.writeInExtent(start, head);
-      manifest.add(_placed(head, start, pages, store.writtenNonce, 0, 0));
-      _levelCache.remove(0);
-      _invalidateCandidateOrder();
+      rethrow;
     }
+    built.forEach(manifest.add);
+    _levelCache.remove(0);
+    _invalidateCandidateOrder();
     _memtable.clear();
     settleCounts();
     _memtableRangeDeletes.clear();
