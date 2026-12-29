@@ -74,7 +74,8 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    Crash tests for F-309 and F-310 clean 12-28 (3,000 fault seeds and 1,000 kills per language, `~/n7-logs/crash-f309`).
 3. P2 at 40 GB with F-316's fix: done 12-29, all 8 R and D rows (RESULTS §13). 1000 B random: R WA 2.060 to 1.870 in 3,352 s, D 1.982 to
    1.867 in 10,203 s. G1 and G2 still met; G3 (F-315) and P2 wall time (F-307) still missed.
-4. Then N8 (PLAN): F-318, F-315, F-307, in that order (human 12-29).
+4. N8 (PLAN) comes first now (human 12-29): all its fixes, then the N7 soaks restart on that code.
+   F-318 fixed; its time on a 10^8 file is not measured. F-315 in progress, F-307 after it.
 
 Carried to later milestones:
 - G3 is judged by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;

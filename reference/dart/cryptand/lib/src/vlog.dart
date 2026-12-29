@@ -661,6 +661,37 @@ final class VlogSegment {
   /// reads per record.
   Iterable<(VlogPointer, int, Uint8List, Uint8List)> scan(
       {VlogCrypto? crypto}) sync* {
+    for (final (off, rec) in _frames()) {
+      final r = _decode(VlogPointer(id, off, rec.length, 0), rec, crypto);
+      yield (VlogPointer(id, off, rec.length, r.value.length), r.treeId, r.key, r.value);
+    }
+  }
+
+  /// 01 §9 step 4: every record's CRC, those no index entry names included
+  /// (F-318). Needs no key: a record is framed as plaintext or as encrypted,
+  /// where the CRC leaves the nonce counter out.
+  void checkRecords() {
+    for (final (off, rec) in _frames()) {
+      final r = ByteReader(rec, 0, rec.length);
+      r.uvar();
+      final from = r.position, crcAt = rec.length - 4;
+      final ok = crcAt >= from &&
+          () {
+            final stored =
+                ByteData.sublistView(rec).getUint32(crcAt, Endian.little);
+            return crc32cSeeded(crcSeed, rec, from, crcAt) == stored ||
+                crcAt >= from + 8 &&
+                    crc32cSeeded(crcSeed, rec, from + 8, crcAt) == stored;
+          }();
+      if (!ok) {
+        throw CorruptionException(
+            'value-log record CRC mismatch at $off in segment $id');
+      }
+    }
+  }
+
+  /// Every record's offset and bytes, in order.
+  Iterable<(int, Uint8List)> _frames() sync* {
     var off = dataOffset;
     final end = dataOffset + bytes;
     var buf = Uint8List(0);
@@ -694,13 +725,10 @@ final class VlogSegment {
         rel = 0;
         total = want;
       }
-      final at = VlogPointer(id, off, total, 0);
       // The framing walks without the key either way (section 5.3 keeps
       // `record_len`, the counter and the CRC in the clear); only the payload
       // needs one.
-      final rec =
-          _decode(at, Uint8List.sublistView(buf, rel, rel + total), crypto);
-      yield (VlogPointer(id, off, total, rec.value.length), rec.treeId, rec.key, rec.value);
+      yield (off, Uint8List.sublistView(buf, rel, rel + total));
       off += total;
     }
   }

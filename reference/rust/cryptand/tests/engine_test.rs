@@ -386,7 +386,8 @@ fn a_scan_and_verify_of_scattered_values_read_each_page_about_once() {
     let at = e.vlog_stats.values().next().unwrap().start_page * size + 50 * size;
     let byte = e.pager.read_at(at, 1).unwrap()[0];
     e.pager.write_at(at, &[byte ^ 1]).unwrap();
-    assert_eq!(e.verify().unwrap().of(Class::Corruption).len(), 1);
+    // The pointer (04 §11.8) and the record itself (01 §9 step 4).
+    assert_eq!(e.verify().unwrap().of(Class::Corruption).len(), 2);
 }
 
 #[test]
@@ -1034,4 +1035,29 @@ fn a_commit_writes_the_value_log_stats_tree_at_most_once() {
     let mut pages = Vec::new();
     e.vlog_stats_tree.reachable(&mut e.pager, &mut pages).unwrap();
     assert!(written <= 3 * pages.len() as u64, "{written} pages written for a tree of {}", pages.len());
+}
+
+/// F-318, 01 §9 step 4: a record whose entry compaction dropped is checked too.
+#[test]
+fn verify_reports_a_damaged_record_no_entry_names() {
+    let (_t, mut e) = engine("f318", Profile::Desktop);
+    for (k, fill) in [(1, 1u8), (2, 2)] {
+        e.put(T, &Value::NitriteId(k), &[fill; 2000]).unwrap();
+    }
+    // Not `compact()`, which collects the old records as well.
+    for i in 0..40 {
+        e.flush().unwrap();
+        e.commit(Durability::Os).unwrap();
+        e.put(T, &Value::NitriteId(1), &[i; 2000]).unwrap();
+    }
+    let entries: u64 = e.all_refs().unwrap().iter().map(|r| r.entries).sum();
+    assert!(entries < 20, "{entries}: compaction dropped old versions");
+    assert!(e.verify().unwrap().ok());
+    let start = e.vlog_stats.values().next().unwrap().start_page;
+    let at = start * e.pager.page_size as u64 + cryptand::vlog::DATA_OFFSET as u64 + 20;
+    let byte = e.pager.read_at(at, 1).unwrap()[0];
+    e.pager.write_at(at, &[byte ^ 1]).unwrap();
+    let r = e.verify().unwrap();
+    assert_eq!(r.findings.len(), 1, "{:?}", r.findings);
+    assert!(r.findings[0].what.contains("CRC"), "{:?}", r.findings);
 }

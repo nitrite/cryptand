@@ -246,7 +246,10 @@ extension EngineVerify on Engine {
     }
     order?.check();
 
-    if (deep) _checkLive(f);
+    if (deep) {
+      _checkLive(f);
+      _checkRecords(f);
+    }
     _checkDisjointness(f, byLevel);
     _checkPageAccounting(f, claims, leaks);
     // 04 §11 invariant 11 (16841d6): the file cannot say whether no eligible
@@ -501,6 +504,17 @@ extension EngineVerify on Engine {
       if (have != want) {
         f.add(Finding('11.10', 'value-log segment ${s.id}: tree 7 counts live '
             '$have (bytes, raw, records), the index holds $want'));
+      }
+    }
+  }
+
+  /// 01 §9 step 4: every value-log record's CRC.
+  void _checkRecords(List<Finding> f) {
+    for (final s in vlog.segments.values) {
+      try {
+        s.checkRecords();
+      } on Exception catch (e) {
+        f.add(Finding('01§9.4', '$e'));
       }
     }
   }

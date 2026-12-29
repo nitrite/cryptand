@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use crate::container::PageHeader;
 use crate::engine::Engine;
 use crate::error::Result;
+use crate::maint::record_len;
 use crate::segment::{parse_internal_key, user_part};
-use crate::vlog::{self, VlogPointer};
+use crate::vlog::{self, VlogPointer, DATA_OFFSET};
 
 /// The page ids of an extent, refused rather than walked when it runs past the
 /// end of the file.
@@ -130,6 +131,33 @@ impl Engine {
         }
         o.held.clear();
         Ok(true)
+    }
+
+    /// 01 §9 step 4: every record's CRC, those no index entry names included
+    /// (F-318). Needs no key.
+    fn check_records(&mut self, id: u64) -> Result<()> {
+        let (seed, encrypted) = (self.vlog_seed_of(id)?, self.vlog_encrypted(id)?);
+        let s = &self.vlog_stats[&id];
+        let base = s.start_page * self.pager.page_size as u64;
+        let mut cursor = DATA_OFFSET as u64;
+        let end = cursor + s.bytes;
+        let (mut buf, mut at) = (Vec::new(), cursor);
+        while cursor < end {
+            let from = (cursor - at) as usize;
+            let len = match record_len(&buf[from..]) {
+                Some(len) if len <= (buf.len() - from) as u64 => len,
+                _ => {
+                    let len = self.record_len_at(id, cursor, end)?;
+                    at = cursor;
+                    buf = self.pager.read_at(base + at, len.max(CHUNK).min(end - at) as usize)?;
+                    len
+                }
+            };
+            let from = (cursor - at) as usize;
+            vlog::decode_record(seed, &buf[from..from + len as usize], encrypted)?;
+            cursor += len;
+        }
+        Ok(())
     }
 
     /// `None`: a pointer checked in `file_order` failed.
@@ -449,6 +477,9 @@ impl Engine {
                         );
                     }
                 }
+            }
+            if let Err(e) = self.check_records(id) {
+                r.add(Class::Corruption, format!("value-log segment {id}: {e}"));
             }
             match extent_pages(s.start_page, s.pages as u64, self.pager.page_count) {
                 None => r.add(

@@ -197,7 +197,9 @@ void main() {
 
     final at = (e.vlog.segments.values.first.startPage + 50) * e.pageSize;
     e.store.writeAt(at, b([e.store.readAt(at, 1).single ^ 1]));
-    expect(e.verifyStructure().of(FindingClass.corruption), hasLength(1));
+    // The pointer and the record itself.
+    expect(e.verifyStructure().findings.map((f) => f.invariant),
+        ['11.8', '01§9.4']);
   });
 
   test('F-313: a scan reads values in sorted windows, each page about once', () async {
@@ -275,6 +277,29 @@ void main() {
     expect(e.get(t, CNitriteId(1)), isNotNull);
     expect(e.verifyStructure().findings.map((f) => f.invariant),
         contains('11.8'));
+  });
+
+  test('F-318: verify reports a damaged record no entry names', () async {
+    final e = Engine();
+    await e.put(t, CNitriteId(1), big(1));
+    await e.put(t, CNitriteId(2), big(2));
+    // Not compact(), which collects the old records as well.
+    for (var i = 0; i < 40; i++) {
+      await e.flush();
+      await e.commit();
+      await e.put(t, CNitriteId(1), big(i));
+    }
+    var entries = 0;
+    for (final r in e.manifest.all) {
+      entries += r.entries;
+    }
+    expect(entries, lessThan(20), reason: 'compaction dropped old versions');
+    expect(e.verifyStructure().findings, isEmpty);
+    final seg = e.vlog.segments.values.first;
+    final (p, _) = seg.recordAt(VlogSegment.dataOffset); // the old version
+    final at = seg.startPage * e.pageSize + p.offset + p.len ~/ 2;
+    e.store.writeAt(at, b([e.store.readAt(at, 1)[0] ^ 1]));
+    expect(e.verifyStructure().findings.map((f) => f.invariant), ['01§9.4']);
   });
 
   test('F-309: overlapping range deletes match the model, scans and compaction', () async {

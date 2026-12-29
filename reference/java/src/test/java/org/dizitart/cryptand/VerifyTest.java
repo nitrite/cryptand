@@ -203,6 +203,47 @@ class VerifyTest {
     }
 
     @Test
+    @DisplayName("F-318: a damaged value-log record no index entry names is reported")
+    void damagedUnreferencedRecord(@TempDir Path dir) throws Exception {
+        Path f = dir.resolve("i.cryptand");
+        long at;
+        byte[] big = new byte[2000];
+        try (Engine e = Engine.create(f, options())) {
+            e.batch().put(TREE, key(1), big).put(TREE, key(2), big).commit();
+        }
+        // A close flushes. Not compact(), which collects the old records as well.
+        for (int i = 0; i < 40; i++) {
+            try (Engine e = Engine.open(f, options())) {
+                big[0] = (byte) i;
+                e.batch().put(TREE, key(1), big).commit();
+            }
+        }
+        try (Engine e = Engine.open(f, options())) {
+            // Maintenance works in proportion to the bytes written (10 §6.1).
+            e.batch().put(TREE, key(3), new byte[4 << 20]).commit();
+            for (int i = 0; i < 10; i++) {
+                e.maintain();
+            }
+            assertTrue(Verify.run(e).of(Verify.Kind.CORRUPTION).isEmpty());
+            long entries = e.manifest().all().stream().mapToLong(m -> m.entryCount).sum();
+            assertTrue(entries < 20, entries + ": compaction dropped old versions");
+            VlogStats s = e.vlog().allStats().get(0);
+            at = e.pager().offsetOf(s.startPage) + e.vlog().segment(s.segmentId).dataOffset + 20;
+        }
+        try (java.io.RandomAccessFile raw = new java.io.RandomAccessFile(f.toFile(), "rw")) {
+            raw.seek(at);
+            int b = raw.read();
+            raw.seek(at);
+            raw.write(b ^ 1);
+        }
+        try (Engine e = Engine.open(f, readOnlyOptions())) {
+            Verify.Report r = Verify.run(e);
+            assertEquals(1, r.of(Verify.Kind.CORRUPTION).size(), r.toString());
+            assertTrue(r.toString().contains("record checksum mismatch"), r.toString());
+        }
+    }
+
+    @Test
     @DisplayName("understated value-log liveness is reported")
     void livenessMustNotUnderstate(@TempDir Path dir) {
         try (Engine e = Engine.create(dir.resolve("h.cryptand"), options())) {

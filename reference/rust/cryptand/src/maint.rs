@@ -66,7 +66,7 @@ pub(crate) struct RecordInfo {
 }
 
 /// The framed length of the value-log record `b` starts with, if `b` holds its varint.
-fn record_len(b: &[u8]) -> Option<u64> {
+pub(crate) fn record_len(b: &[u8]) -> Option<u64> {
     crate::varint::get_uvar(b).ok().and_then(|(len, n)| len.checked_add(n as u64))
 }
 
@@ -630,7 +630,7 @@ impl Engine {
         Ok(n)
     }
 
-    fn record_len_at(&mut self, id: u64, at: u64, end: u64) -> Result<u64> {
+    pub(crate) fn record_len_at(&mut self, id: u64, at: u64, end: u64) -> Result<u64> {
         let base = self.vlog_stats[&id].start_page * self.pager.page_size as u64;
         let head = self.pager.read_at(base + at, ((end - at) as usize).min(10))?;
         let (len, n) = crate::varint::get_uvar(&head)?;
