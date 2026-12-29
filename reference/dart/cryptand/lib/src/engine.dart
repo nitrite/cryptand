@@ -631,20 +631,6 @@ final class Engine {
     }
   }
 
-  /// Writes a segment's [pages] into the store and returns its placed entry.
-  /// F-158: not admitted to the cache, as Rust `rotate_output`: a whole output
-  /// extent evicted the cache and stayed.
-  SegmentRef place(List<Uint8List> pages,
-      {required int level, required int group}) {
-    final start = store.allocExtent(pages.length);
-    var nonce = 0;
-    for (var i = 0; i < pages.length; i++) {
-      store.writeInExtent(start + i, pages[i]);
-      if (i == 0) nonce = store.writtenNonce; // F-128: the head's
-    }
-    return _placed(pages.first, start, pages.length, nonce, level, group);
-  }
-
   SegmentRef _placed(Uint8List head, int start, int pages, int nonce, int level,
           int group) =>
       SegmentRef.of(
@@ -888,12 +874,6 @@ final class Engine {
   int? maintPace;
 
   /// F-182: a job has placed outputs the manifest does not name yet.
-  /// Placed outputs of running compaction jobs, not yet in the manifest.
-  Iterable<SegmentRef> get unpublishedOutputs => [
-        for (final j in _running)
-          if (j is _CJob) ...j.outputs
-      ];
-
   bool get hasUnpublishedOutputs =>
       _running.any((j) => j is _CJob && j.outputs.isNotEmpty);
 

@@ -925,6 +925,13 @@ public final class Pager {
         }
     }
 
+    /** Gives back all but the first {@code keep} pages of a held extent. */
+    public synchronized void trimExtent(long startPage, int pages, int keep) {
+        unpublished.computeIfPresent(startPage, (s, n) -> keep);
+        held.computeIfPresent(startPage, (s, e) -> new FreeExtent(e.commitId(), s, keep));
+        freeTrimmed(startPage + keep, pages - keep);
+    }
+
     /** Called by the committer once the superblock naming this commit is durable. */
     public synchronized void publishFrees() {
         freeVersion++; // a free tail may have appeared (01 §6 tail check)

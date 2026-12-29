@@ -59,6 +59,44 @@ class LevelsGrowTest {
         }
     }
 
+    /** F-315: one key's versions are never split over two outputs, so an output can outgrow its reservation. */
+    @Test
+    void anOutputThatOutgrowsItsReservationMoves(@TempDir Path dir) {
+        Engine.Options o = new Engine.Options();
+        o.durability = Superblock.Durability.NONE;
+        Engine e = Engine.create(dir.resolve("db.cff"), o);
+        try {
+            e.superblock().segmentTargetBytes = 64 << 10;
+            e.batch().put(16, key(1), new byte[] {9}).commit();
+            e.commitNow(true);
+            var s = e.pin();
+            byte[] v = new byte[60];
+            for (int i = 0; i < 40000; i++) {
+                Arrays.fill(v, (byte) i);
+                e.batch().put(16, key(1), v).commit();
+                if (i % 10000 == 0) {
+                    e.commitNow(true);
+                }
+            }
+            e.commitNow(true);
+            e.compact();
+            e.commitNow();
+            var refs = e.manifest().all();
+            assertEquals(1, refs.size());
+            assertTrue((long) refs.get(0).pages * e.superblock().pageSize() > 2 << 20, refs.get(0).pages + " pages");
+            assertArrayEquals(v, e.get(16, key(1)));
+            assertArrayEquals(new byte[] {9}, e.get(16, key(1), s.seq(), 0));
+            for (Verify.Kind k : Verify.Kind.values()) {
+                if (k != Verify.Kind.POLICY && k != Verify.Kind.WARNING) {
+                    assertTrue(Verify.run(e).of(k).isEmpty(), k + " findings");
+                }
+            }
+            e.unpin(s);
+        } finally {
+            e.close();
+        }
+    }
+
     private static byte[] key(int k) {
         return Cke.encode(new Value.NitriteId(k));
     }

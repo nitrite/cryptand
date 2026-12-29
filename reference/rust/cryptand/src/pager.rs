@@ -490,6 +490,20 @@ impl Pager {
         self.free.insert((commit_id, start_page), pages);
     }
 
+    /// Gives back all but the first `keep` pages of an unpublished extent.
+    pub fn trim_extent(&mut self, start: u64, pages: u32, keep: u32) {
+        if keep == pages {
+            return;
+        }
+        if let Some(n) = self.unpublished.get_mut(&start) {
+            *n = keep;
+        }
+        self.free_extent(start + keep as u64, pages - keep, 0);
+        if start + pages as u64 == self.page_count {
+            self.cut_at(start + keep as u64);
+        }
+    }
+
     /// F-210: a one-page extent no durable superblock or snapshot names yet.
     pub fn is_unpublished(&self, page: u64) -> bool {
         self.unpublished.get(&page) == Some(&1)

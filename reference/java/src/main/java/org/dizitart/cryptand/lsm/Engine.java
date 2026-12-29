@@ -3212,7 +3212,7 @@ public final class Engine implements AutoCloseable {
 
     private long pagerUsed() {
         long free = 0;
-        for (Pager.FreeExtent f : pager.freeList()) {
+        for (Pager.FreeExtent f : pager.freeAndHeld()) { // 04 §6.7: free in tree 1
             free += f.pages();
         }
         return (pager.pageCount() - free) * sb.pageSize();
@@ -5829,7 +5829,14 @@ public final class Engine implements AutoCloseable {
                             throw new IllegalStateException("a compaction ran out of its reserved segment ids");
                         }
                         int bits = target >= last2() ? sb.filterBitsLast : sb.filterBitsUpper;
-                        builder = new SegmentBuilder(pager, ids[nextId++], target, group, bits);
+                        long most = 0;
+                        for (SegmentMeta m : inputs) {
+                            most += m.pages;
+                        }
+                        // Filter and inner pages come on top of the leaves.
+                        long cap = (targetBytes + targetBytes / 8 + sb.pageSize() - 1) / sb.pageSize();
+                        builder = SegmentBuilder.reserving(pager, ids[nextId++], target, group, bits,
+                                (int) Math.min(cap, most) + 8);
                     }
                     builder.add(out);
                     n += recordBytes(out);
@@ -5845,11 +5852,9 @@ public final class Engine implements AutoCloseable {
             return n;
         }
 
-        /** Writes the output being built; free in tree 1 until {@link #publish} (01 §6, F-319). */
+        /** Finishes the output being built; free in tree 1 until {@link #publish} (01 §6, F-319). */
         private void place() {
-            SegmentMeta m = builder.finish();
-            outputs.add(m);
-            pager.hold(m.startPage, m.pages);
+            outputs.add(builder.finish());
             builder = null;
         }
 
@@ -5976,7 +5981,7 @@ public final class Engine implements AutoCloseable {
         /** Unpublished: its outputs are owned by nothing (close, M2.3). */
         void abandon() {
             if (builder != null) {
-                outputs.add(builder.finish());
+                builder.abandon();
                 builder = null;
             }
             for (int i = outputs.size() - 1; i >= 0; i--) {

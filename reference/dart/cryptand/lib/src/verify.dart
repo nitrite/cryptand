@@ -372,6 +372,10 @@ extension EngineVerify on Engine {
       // F-114: the free list is the file's word too.
       claimExtent(e.startPage, e.pages, 'free extent', free: true);
     }
+    for (final h in store.held.entries) {
+      // 01 §6: a running job's outputs are free in tree 1.
+      claimExtent(h.key, h.value.$2, 'free extent', free: true);
+    }
 
     // One sweep in start order. Two owned runs overlapping is the
     // double-allocation; a page no run covers is a leak. Pages 0 and 1 are

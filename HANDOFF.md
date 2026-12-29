@@ -75,7 +75,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 3. P2 at 40 GB with F-316's fix: done 12-29, all 8 R and D rows (RESULTS §13). 1000 B random: R WA 2.060 to 1.870 in 3,352 s, D 1.982 to
    1.867 in 10,203 s. G1 and G2 still met; G3 (F-315) and P2 wall time (F-307) still missed.
 4. N8 (PLAN) comes first now (human 12-29): all its fixes, then the N7 soaks restart on that code.
-   F-318 fixed; its time on a 10^8 file is not measured. F-315 in progress, F-307 after it.
+   F-318 fixed; its time on a 10^8 file is not measured. F-315 (and F-320, found with it) fixed, all suites green;
+   the 40 GB run that judges G3 and profiles F-307 is `~/f307.sh` on the remote (clone `~/n8`, logs `~/n8-logs`, db deleted at its end).
+   The old Java soak was stopped after 27 sound cycles; patho must be rerun on the final code. Kills (`tools/torture.py`) before the soaks restart.
 
 Carried to later milestones:
 - G3 is judged by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;

@@ -252,7 +252,9 @@ impl Engine {
     /// logical bytes.
     pub fn space_used_and_live(&self) -> (u64, u64) {
         let ps = self.pager.page_size as u64;
-        let free: u64 = self.pager.free_pages() * ps;
+        // 04 §6.7: tree 1 lists a running job's outputs as free (01 §6).
+        let held: u64 = self.held_outputs.values().map(|v| v.0 as u64).sum();
+        let free: u64 = (self.pager.free_pages() + held) * ps;
         let used = (self.pager.page_count * ps).saturating_sub(free);
         let live = self.vlog_stats.values().filter(|s| !s.retired()).map(|s| s.live_raw).sum::<u64>() + self.sb.live_key_bytes;
         (used, live)

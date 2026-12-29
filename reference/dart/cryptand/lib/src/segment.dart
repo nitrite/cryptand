@@ -413,11 +413,11 @@ final class SegmentBuilder {
   }
 
   /// Before any [add]: hand every page but the head to [sink] as it fills.
-  /// [measured] has seen the same entries.
-  void streamTo(
-      SegmentBuilder measured, void Function(int index, Uint8List page) sink) {
+  /// [measured], if any, has seen the same entries.
+  void streamTo(SegmentBuilder? measured,
+      void Function(int index, Uint8List page) sink) {
     _sink = sink;
-    if (filterBitsPerKey > 0 && measured._distinct > 0) {
+    if (measured != null && filterBitsPerKey > 0 && measured._distinct > 0) {
       _filter = BlockedBloom.sized(
           bitsPerKey: filterBitsPerKey, distinctKeys: measured._distinct);
     }

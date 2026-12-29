@@ -37,7 +37,6 @@ public final class SegmentBuilder {
     private final SegmentMeta meta = new SegmentMeta();
     private final int payloadSize;
 
-    private final List<byte[]> treePages = new ArrayList<>();
     private int treePageCount;
     private final List<BtreePage.Leaf> batch = new ArrayList<>();
     private final List<BtreePage.Internal> leafSeparators = new ArrayList<>();
@@ -120,32 +119,73 @@ public final class SegmentBuilder {
         if (meta.filterBitsPerKey > 0) {
             b.filter = BlockedBloom.sized(distinctCount, meta.filterBitsPerKey);
         }
-        b.streamed = new Stream(measuredPages);
+        b.streamed = b.new Stream(measuredPages, false);
+        return b;
+    }
+
+    /**
+     * F-315: a builder that writes its pages as they fill into an extent of
+     * {@code pages}, a guess, held (01 §6) from here until its owner lets go.
+     * {@link #finish} gives back what is left of it.
+     */
+    static SegmentBuilder reserving(Pager pager, long segmentId, int level, int group, int bits, int pages) {
+        SegmentBuilder b = new SegmentBuilder(pager, segmentId, level, group, bits);
+        b.streamed = b.new Stream(pages, true);
         return b;
     }
 
     /** Gives a streaming builder's extent back when its segment will not be finished (M2.3). */
     void abandon() {
+        pager.unhold(streamed.start);
         pager.abandonExtent(streamed.start, streamed.pages);
     }
 
     /** An extent written front to back in chunks, page 0 last. */
     private final class Stream {
-        final int pages;
-        final long start;
+        private final boolean reserved; // `pages` is a guess
+        private int pages;
+        private long start;
         final long commit = pager.writeCommitId(); // one for the whole extent (F-128)
-        private final byte[] chunk;
+        private byte[] chunk;
         private final List<byte[]> held = new ArrayList<>(); // the chunk's tree pages, for the cache
         private int chunkStart = 1;
         private int next = 1;
 
-        Stream(int pages) {
-            this.pages = pages;
-            this.start = pager.allocate(pages);
+        Stream(int pages, boolean reserved) {
+            this.reserved = reserved;
+            take(pages);
             this.chunk = new byte[Math.min(pages, CHUNK_PAGES) * pager.pageSize()];
         }
 
+        private void take(int n) {
+            start = pager.allocate(n);
+            pages = n;
+            if (reserved) {
+                pager.hold(start, n);
+            }
+        }
+
+        /** Many versions of one key can pass the split size by any amount: moves to twice the room. */
+        private void grow() {
+            flush();
+            long from = start;
+            int had = pages;
+            int done = next;
+            take(pages * 2);
+            chunk = new byte[Math.min(pages, CHUNK_PAGES) * pager.pageSize()];
+            chunkStart = 1;
+            next = 1;
+            for (int i = 1; i < done; i++) {
+                page(pager.readHeader(from + i).pageType, pager.readPage(from + i));
+            }
+            pager.unhold(from);
+            pager.freeExtent(from, had);
+        }
+
         void page(int type, byte[] payload) {
+            if (next == pages && reserved) {
+                grow();
+            }
             if (next == pages) {
                 throw new IllegalStateException("a streamed segment outgrew its " + pages + " measured pages");
             }
@@ -174,10 +214,8 @@ public final class SegmentBuilder {
 
     /** One finished tree page; returns its index in the extent. */
     private long emit(byte[] payload) {
-        if (streamed != null) {
+        if (!measuring) {
             streamed.page(typeOf(payload), payload);
-        } else if (!measuring) {
-            treePages.add(payload);
         }
         return ++treePageCount;
     }
@@ -251,11 +289,9 @@ public final class SegmentBuilder {
         if (lastUserKey == null || !Ikey.sameUserKey(lastUserKey, ik)) {
             if (!measuring) {
                 long hash = org.dizitart.cryptand.util.Cfh64.hash(ik, 0, ik.length - 9);
-                if (streamed != null) {
-                    if (filter != null) {
-                        filter.addHash(hash);
-                    }
-                } else {
+                if (filter != null) {
+                    filter.addHash(hash);
+                } else if (meta.filterBitsPerKey > 0) {
                     if (distinctCount % HASHES == 0) {
                         distinctHashes.add(new long[HASHES]);
                     }
@@ -353,9 +389,8 @@ public final class SegmentBuilder {
     }
 
     /**
-     * Finishes the segment, allocates its extent and writes it with one
-     * sequential write. Returns the metadata, {@code startPage} and
-     * {@code pages} filled in.
+     * Finishes the segment and writes what is left of it, the head last.
+     * Returns the metadata, {@code startPage} and {@code pages} filled in.
      */
     public SegmentMeta finish() {
         flushTreeSpan();
@@ -467,72 +502,19 @@ public final class SegmentBuilder {
         shortenBoundsToFit();
 
         int pages = 1 + treePageCount + filterPages.size();
-        if (streamed != null) {
-            return finishStream(pages, filterPages);
-        }
-        long start = pager.allocate(pages);
-        meta.startPage = start;
-        meta.pages = pages;
-
-        // F-164: written in chunks, not one extent-sized buffer. F-161 caps
-        // outputs at segment_target_bytes (32 MiB Desktop), and a second copy of
-        // every tree page ran the compactor out of a 128 MiB heap.
-        int ps = pager.pageSize();
-        byte[] chunk = new byte[Math.min(pages, CHUNK_PAGES) * ps];
-        PageHeader head = new PageHeader();
-        head.pageType = PageHeader.Type.SEGMENT_HEADER;
-        head.flags = PageHeader.Flags.EXTENT_HEAD;
-        head.extentPages = pages;
-        long commit = pager.writeCommitId(); // one for the whole extent (F-128)
-        byte[] headPage = pager.buildExtentPage(start, head, meta.encodeHeadPayload(), commit);
-        meta.nonce = head.nonce; // F-128: what the manifest entry records
-        System.arraycopy(headPage, 0, chunk, 0, headPage.length);
-
-        try {
-            int index = 1;
-            int chunkStart = 0;
-            for (int i = 0; i < treePages.size() + filterPages.size(); i++, index++) {
-                if (index - chunkStart == CHUNK_PAGES) {
-                    pager.writeAt(pager.offsetOf(start + chunkStart), chunk);
-                    chunkStart = index;
-                }
-                PageHeader h = new PageHeader();
-                byte[] payload;
-                if (i < treePages.size()) {
-                    payload = treePages.get(i);
-                    h.pageType = typeOf(payload);
-                } else {
-                    payload = filterPages.get(i - treePages.size());
-                    h.pageType = PageHeader.Type.SEGMENT_FILTER;
-                }
-                pager.buildExtentPageInto(start + index, h, payload, chunk, (index - chunkStart) * ps, commit);
-            }
-            pager.writeAt(pager.offsetOf(start + chunkStart),
-                    Arrays.copyOf(chunk, (index - chunkStart) * ps));
-        } catch (RuntimeException x) {
-            // ENOSPC (M2.3): owned by nothing, the extent would leak.
-            pager.abandonExtent(start, pages);
-            throw x;
-        }
-        // The write invalidated every page it covered; put the tree pages back,
-        // parsed, because the read path is about to ask for them. See
-        // `Pager.admitTreePage`.
-        for (int i = 0; i < treePages.size(); i++) {
-            pager.admitTreePage(start + 1 + i, treePages.get(i));
-        }
-        return meta;
+        return finishStream(pages, filterPages);
     }
 
     private SegmentMeta finishStream(int pages, List<byte[]> filterPages) {
         Stream s = streamed;
-        if (pages != s.pages) {
+        if (!s.reserved && pages != s.pages) {
             throw new IllegalStateException("a streamed segment has " + pages + " pages, " + s.pages + " measured");
         }
         for (byte[] p : filterPages) {
             s.page(PageHeader.Type.SEGMENT_FILTER, p);
         }
         s.flush();
-        meta.startPage = s.start;
+        meta.startPage = s.start; // the filter may have moved it
         meta.pages = pages;
         PageHeader head = new PageHeader();
         head.pageType = PageHeader.Type.SEGMENT_HEADER;
@@ -541,6 +523,10 @@ public final class SegmentBuilder {
         byte[] page = pager.buildExtentPage(s.start, head, meta.encodeHeadPayload(), s.commit);
         meta.nonce = head.nonce; // F-128: what the manifest entry records
         pager.writeAt(pager.offsetOf(s.start), page);
+        if (pages < s.pages) {
+            pager.trimExtent(s.start, s.pages, pages);
+            s.pages = pages;
+        }
         return meta;
     }
 

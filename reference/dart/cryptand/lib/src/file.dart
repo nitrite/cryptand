@@ -238,9 +238,8 @@ abstract final class DatabaseFile {
     }
     store.coalesceReclaimable();
     // 01 §6: the first commit after an output is placed lists it as free.
-    for (final r in e.unpublishedOutputs) {
-      store.held.putIfAbsent(r.startPage, () => (store.commitId - 1, r.pages));
-    }
+    store.held.updateAll(
+        (_, h) => h.$1 < 0 ? (store.commitId - 1, h.$2) : h);
     (Uint8List, Uint8List) row(int commit, int start, int pages) => (
           encodeKey(CArray([
             CInt.of(NumType.u64, commit),

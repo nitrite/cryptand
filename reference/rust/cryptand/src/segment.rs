@@ -1109,20 +1109,25 @@ impl SegmentBuilder {
 
     /// Builds in `buf` (cleared first), so a caller can reuse one buffer
     /// (F-226), with room for `expect` bytes: growing copies, and the
-    /// allocator keeps what it copied from. Before the first `add`; `build`
-    /// returns it.
+    /// allocator keeps what it copied from. Before the first `add`.
     pub fn reuse(&mut self, mut buf: Vec<u8>, expect: usize) {
         debug_assert_eq!(self.page_count(), 1);
         buf.clear();
         buf.reserve(expect);
-        self.user_key_hashes.reserve(expect / 32); // about the smallest cell
         buf.resize(self.page_size, 0);
         self.out = buf;
     }
 
-    /// The buffer, to `reuse` again.
-    pub fn into_buf(self) -> Vec<u8> {
-        self.out
+    /// [`Self::reuse`] for the filter's key hashes, with room for `expect`.
+    pub fn reuse_hashes(&mut self, mut hashes: Vec<u64>, expect: usize) {
+        hashes.clear();
+        hashes.reserve(expect);
+        self.user_key_hashes = hashes;
+    }
+
+    /// The buffers, to `reuse` again.
+    pub fn into_bufs(self) -> (Vec<u8>, Vec<u64>) {
+        (self.out, self.user_key_hashes)
     }
 
     /// The next page's index and its zeroed bytes.

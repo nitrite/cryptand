@@ -496,7 +496,9 @@ void main() {
     }
     await e.commit();
     await e.collect();
-    for (var i = 0; i < 6; i++) {
+    // A compaction after the sixth commit takes pages it gives back; the
+    // seventh cuts them off.
+    for (var i = 0; i < 7; i++) {
       await e.put(16, CNitriteId(1), Uint8List(10));
       await e.commit();
     }

@@ -184,6 +184,15 @@ impl LevelPolicy {
 
 /// §5.2 — a compaction job, decomposable into steps of at most
 /// `compaction_step_bytes`, between which it can yield.
+/// F-315: the extent of an output still being built. Its size is not known yet,
+/// so this is a reservation; what the output leaves over is given back.
+struct OutputSpace {
+    start: u64,
+    pages: u32,
+    /// Pages written, the head's place included.
+    written: u32,
+}
+
 pub struct CompactionJob {
     /// 01 §6 (ceff981): the S its outputs began under. Named after a later
     /// synced superblock, they must be named by a synced one.
@@ -201,6 +210,8 @@ pub struct CompactionJob {
     /// `seq <= min_retained` -- the one every snapshot resolves to.
     floor_seen: bool,
     builder: Option<SegmentBuilder>,
+    /// The extent `builder` is written into as it fills (F-315).
+    space: Option<OutputSpace>,
     /// F-147: placed as each one fills; only the ref is kept, not the bytes.
     pub(crate) outputs: Vec<SegmentRef>,
     cap_bytes: u64,
@@ -480,10 +491,9 @@ pub struct Engine {
     /// the published floor it must not reach. Equal means "publish first".
     nonce_next: u64,
     nonce_limit: u64,
-    /// F-226: one compaction output buffer, reused. A fresh ~33 MB Vec per
-    /// output, freed after the write, was kept resident by macOS malloc's
-    /// large-block cache: soak RSS reached 1.3 GB on a ~200 MB live heap.
-    extent_buf: Vec<u8>,
+    /// F-226, F-315: a compaction output's 1 MiB of pages and its key hashes,
+    /// reused: macOS malloc keeps large blocks resident after a free.
+    extent_buf: (Vec<u8>, Vec<u64>),
     /// The flush's write buffer. Kept: each one freed stayed resident (F-307).
     flush_buf: Vec<u8>,
 }
@@ -641,7 +651,7 @@ impl Engine {
             durability_achieved: Durability::None,
             loop_durability: Durability::None,
             counters: Counters::default(),
-            extent_buf: Vec::new(),
+            extent_buf: Default::default(),
             flush_buf: Vec::new(),
             keys: None,
             read_only_keys: Vec::new(),
@@ -875,7 +885,7 @@ impl Engine {
             durability_achieved: Durability::from_code(sb.durability_achieved),
             loop_durability: Durability::from_code(sb.durability_achieved),
             counters: Counters::default(),
-            extent_buf: Vec::new(),
+            extent_buf: Default::default(),
             flush_buf: Vec::new(),
             keys,
             read_only_keys: Vec::new(),
@@ -2145,7 +2155,7 @@ impl Engine {
             return invalid("a flush laid out its segment differently the second time");
         }
         b.take_pages(true, &mut write)?;
-        self.flush_buf = b.into_buf();
+        self.flush_buf = b.into_bufs().0;
 
         self.counters.write_amp_key_index += pages as u64 * self.pager.page_size as u64;
         // Not cached here: a copy of every page only pushed pages in use out
@@ -3258,6 +3268,7 @@ impl Engine {
             newer_visible_seq: None,
             floor_seen: false,
             builder: None,
+            space: None,
             outputs: Vec::new(),
             cap_bytes,
             bytes_written: 0,
@@ -3443,15 +3454,23 @@ impl Engine {
                         self.filter_bits_at(job.target_level),
                     )?;
                     b.commit_id = self.sb.commit_id + 1;
+                    let ps = self.pager.page_size as u64;
+                    let inputs: u64 = job.inputs.iter().map(|r| r.pages as u64).sum();
                     // Filter and inner pages come on top of the leaves.
-                    let cap = job.cap_bytes as usize;
-                    b.reuse(std::mem::take(&mut self.extent_buf), cap + cap / 8);
+                    let expect = (job.cap_bytes + job.cap_bytes / 8).div_ceil(ps).min(inputs) + 8;
+                    let (pages, hashes) = std::mem::take(&mut self.extent_buf);
+                    b.reuse(pages, (1 << 20) + ps as usize);
+                    b.reuse_hashes(hashes, (expect * ps / 32) as usize); // about the smallest cell
+                    let start = self.pager.alloc_extent(expect as u32)?;
+                    self.held_outputs.insert(start, (expect as u32, 0));
+                    job.space = Some(OutputSpace { start, pages: expect as u32, written: 0 });
                     job.builder = Some(b);
                 }
                 let bytes = (e.internal_key.len()
                     + crate::maint::cell_len_of(e.value_kind, e.value.len(), e.expiry_ms.is_some()))
                     as u64;
                 job.builder.as_mut().unwrap().add(e)?;
+                self.write_pages(job, false)?;
                 n += bytes;
                 job.bytes_written += bytes;
             }
@@ -3464,47 +3483,66 @@ impl Engine {
         Ok(n)
     }
 
-    fn rotate_output(&mut self, job: &mut CompactionJob) -> Result<()> {
-        let Some(b) = job.builder.take() else { return Ok(()) };
-        if b.entry_count() == 0 {
-            return Ok(());
-        }
-        let extent = b.build()?;
-        let r = self.write_output(job, &extent);
-        self.extent_buf = extent;
-        r
+    /// Writes the output's finished pages, once there is 1 MiB of them or `all`.
+    fn write_pages(&mut self, job: &mut CompactionJob, all: bool) -> Result<()> {
+        let (Some(b), Some(space)) = (job.builder.as_mut(), job.space.as_mut()) else { return Ok(()) };
+        let ps = self.pager.page_size;
+        b.take_pages(all, |out| {
+            let n = (out.len() / ps) as u32;
+            if space.written + n > space.pages {
+                // Many versions of one key can pass the split size by any amount.
+                let pages = (space.written + n) * 2;
+                let start = self.pager.alloc_extent(pages)?;
+                self.held_outputs.insert(start, (pages, 0));
+                let old = std::mem::replace(space, OutputSpace { start, pages, written: space.written });
+                let copied = (1..old.written as u64).try_for_each(|i| {
+                    let page = self.pager.read_page(old.start + i)?;
+                    self.pager.write_extent(start + i, &page)
+                });
+                self.held_outputs.remove(&old.start);
+                self.pager.free_extent(old.start, old.pages, self.sb.commit_id);
+                copied?;
+            }
+            // The head is written last: it says what the others hold.
+            let skip = usize::from(space.written == 0);
+            self.pager.write_extent(space.start + space.written as u64 + skip as u64, &out[skip * ps..])?;
+            space.written += n;
+            Ok(())
+        })
     }
 
-    fn write_output(&mut self, job: &mut CompactionJob, extent: &[u8]) -> Result<()> {
-        let pages = (extent.len() / self.pager.page_size) as u32;
-        let start = self.pager.alloc_extent(pages)?;
-        if let Err(e) = self.pager.write_extent(start, extent) {
-            self.pager.free_extent(start, pages, 0); // ENOSPC (M2.3): owned by nothing
-            return Err(e);
-        }
-        self.counters.write_amp_key_index += extent.len() as u64;
-        self.held_outputs.insert(start, (pages, 0));
-        match crate::segment::SegmentHeader::parse(&extent[..self.pager.page_size]) {
-            Ok(h) => job.outputs.push(SegmentRef::of_header(
-                &h,
-                pages,
-                job.target_level,
-                job.target_group,
-                start,
-                self.pager.written_nonce,
-            )),
-            Err(e) => {
-                self.held_outputs.remove(&start);
-                self.pager.free_extent(start, pages, 0);
-                return Err(e);
-            }
-        }
+    /// Finishes the output being built and gives back what it did not fill.
+    fn rotate_output(&mut self, job: &mut CompactionJob) -> Result<()> {
+        let Some(b) = job.builder.as_mut() else { return Ok(()) };
+        let head = b.finish()?;
+        self.write_pages(job, true)?;
+        let space = job.space.as_ref().expect("a builder has its space");
+        let (start, pages) = (space.start, space.written);
+        self.pager.write_extent(start, &head)?;
+        let r = SegmentRef::of_header(
+            &crate::segment::SegmentHeader::parse(&head)?,
+            pages,
+            job.target_level,
+            job.target_group,
+            start,
+            self.pager.written_nonce,
+        );
+        let reserved = job.space.take().unwrap().pages;
+        self.held_outputs.get_mut(&start).expect("held since it was reserved").0 = pages;
+        self.pager.trim_extent(start, reserved, pages);
+        self.counters.write_amp_key_index += pages as u64 * self.pager.page_size as u64;
+        job.outputs.push(r);
+        self.extent_buf = job.builder.take().unwrap().into_bufs();
         Ok(())
     }
 
     /// Gives back a failed job's outputs: never published, so no reader holds
     /// them, and dropped with the job they leaked (M2.3).
     fn abandon_compaction(&mut self, job: CompactionJob) {
+        if let Some(o) = &job.space {
+            self.held_outputs.remove(&o.start);
+            self.pager.free_extent(o.start, o.pages, self.sb.commit_id);
+        }
         for r in &job.outputs {
             self.held_outputs.remove(&r.start_page);
             self.pager.free_extent(r.start_page, r.pages, 0);

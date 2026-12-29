@@ -302,6 +302,25 @@ void main() {
     expect(e.verifyStructure().findings.map((f) => f.invariant), ['01§9.4']);
   });
 
+  test('F-315: an output that outgrows its reservation moves', () async {
+    // One key's versions are never split over two outputs.
+    final e = Engine(segmentTargetBytes: 64 << 10);
+    await e.put(t, CNitriteId(1), b([9]));
+    await e.flush();
+    final s = e.snapshot();
+    for (var i = 0; i < 40000; i++) {
+      await e.put(t, CNitriteId(1), Uint8List(60)..fillRange(0, 60, i & 255));
+      if (i % 10000 == 0) await e.flush();
+    }
+    await e.compact();
+    await e.commit();
+    final r = e.manifest.all.single;
+    expect(r.pages * e.pageSize, greaterThan(2 << 20));
+    expect(e.get(t, CNitriteId(1))!.first, 39999 & 255);
+    expect(e.get(t, CNitriteId(1), at: s), [9]);
+    expect(e.verifyStructure().findings, isEmpty);
+  });
+
   test('F-309: overlapping range deletes match the model, scans and compaction', () async {
     // Nested, overlapping and touching ranges in two trees; the range deletes
     // go in the same pass, so a row kept in error shows.

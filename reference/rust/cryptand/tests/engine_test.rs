@@ -1061,3 +1061,29 @@ fn verify_reports_a_damaged_record_no_entry_names() {
     assert_eq!(r.findings.len(), 1, "{:?}", r.findings);
     assert!(r.findings[0].what.contains("CRC"), "{:?}", r.findings);
 }
+
+/// F-315: one key's versions are never split over two outputs, so an output can
+/// outgrow the extent reserved for it.
+#[test]
+fn an_output_that_outgrows_its_reservation_moves() {
+    let (_t, mut e) = engine("f315", Profile::Desktop);
+    e.sb.segment_target_bytes = 64 << 10;
+    e.put(T, &Value::NitriteId(1), b"first").unwrap();
+    e.flush().unwrap();
+    let s = e.snapshot().unwrap();
+    for i in 0..40_000u32 {
+        e.put(T, &Value::NitriteId(1), &[i as u8; 60]).unwrap();
+        if i % 10_000 == 0 {
+            e.flush().unwrap();
+        }
+    }
+    e.compact().unwrap();
+    e.commit(Durability::Os).unwrap();
+    let refs = e.all_refs().unwrap();
+    assert_eq!(refs.len(), 1);
+    assert!(refs[0].pages as usize * e.pager.page_size > 2 << 20, "{} pages", refs[0].pages);
+    assert_eq!(e.get(T, &Value::NitriteId(1)).unwrap().unwrap(), [(39_999u32) as u8; 60]);
+    assert_eq!(e.get_at(T, &Value::NitriteId(1), Some(&s)).unwrap().unwrap(), b"first");
+    let r = e.verify().unwrap();
+    assert!(r.ok(), "{:?}", r.findings);
+}

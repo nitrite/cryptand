@@ -82,8 +82,42 @@ final class _CJob implements _Job {
   @override
   Set<int> get levels => {for (final r in inputs) r.level, target};
 
-  SegmentBuilder _open() =>
-      out ??= e._builderId(level: target, group: group, id: _id());
+  /// F-315: the extent [out] is written into as it fills. Its size is not
+  /// known yet, so this is a reservation; [_rotate] gives back what is left.
+  int _start = 0, _reserved = 0;
+
+  SegmentBuilder _open() {
+    if (out case final b?) return b;
+    final b = e._builderId(level: target, group: group, id: _id());
+    final cap = (e._segTarget + e._segTarget ~/ 8 + e.pageSize - 1) ~/ e.pageSize;
+    final most = inputs.fold(0, (a, r) => a + r.pages);
+    // Filter and inner pages come on top of the leaves.
+    _reserve((most < cap ? most : cap) + 8);
+    b.streamTo(null, (i, page) {
+      if (i >= _reserved) _grow(i);
+      e.store.writeInExtent(_start + i, page);
+    });
+    return out = b;
+  }
+
+  void _reserve(int pages) {
+    _start = e.store.allocExtent(pages);
+    _reserved = pages;
+    e.store.held[_start] = (-1, pages); // 01 §6
+  }
+
+  /// Many versions of one key can pass the split size by any amount: moves the
+  /// output's first [pages] pages to twice the room.
+  void _grow(int pages) {
+    final from = _start, had = _reserved;
+    _reserve(pages * 2);
+    for (var i = 1; i < pages; i++) {
+      e.store.writeInExtent(_start + i, e.store.read(from + i));
+    }
+    e.store
+      ..held.remove(from)
+      ..freeExtent(from, had);
+  }
 
   int _id() {
     if (_nextId >= ids.length) {
@@ -95,7 +129,14 @@ final class _CJob implements _Job {
   void _rotate() {
     final b = out;
     if (b == null || b.entryCount == 0) return;
-    outputs.add(e.place(b.finish(), level: target, group: group));
+    final head = b.finish().single;
+    final pages = PageHeader.read(head).extentPages;
+    e.store.writeInExtent(_start, head); // last: it says what the others hold
+    outputs.add(
+        e._placed(head, _start, pages, e.store.writtenNonce, target, group));
+    e.store
+      ..held[_start] = (e.store.held[_start]!.$1, pages)
+      ..freeTrimmed(_start + pages, _reserved - pages, _start);
     out = null;
   }
 
@@ -633,6 +674,11 @@ extension _Maintain on Engine {
   void _abandonRunning() {
     for (final j in _running) {
       if (j is! _CJob) continue;
+      if (j.out != null) {
+        store
+          ..held.remove(j._start)
+          ..freeExtent(j._start, j._reserved);
+      }
       for (final r in j.outputs) {
         store
           ..held.remove(r.startPage)
