@@ -68,7 +68,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    N6 done: 11 §6 keeps 1.5x and 0.3 (human 12-26).
 2. N7: rungs done 12-26 (RESULTS §11). Soaks ended 12-28 (f57c575): Dart passed (45 cycles). Rust passed: 38 sound cycles, and the
    file is judged by the space bound now, not 10 % growth (RESULTS §11). Java failed at cycle 4: leaked pages, F-319, fixed 12-29.
-   The Java soak must be rerun on the fix: building on the remote since 12-29 03:58, then 24 h (`~/n7j.sh`, clone `~/n7j`, logs `~/n7j-logs`).
+   The Java soak must be rerun on the fix: running on the remote since 12-29 04:27, 24 h (`~/n7j.sh`, clone `~/n7j`, logs `~/n7j-logs`).
+   When it passes, close N7 (human 12-29): first rerun patho 10^6 in R and J (RESULTS §11 gives no reason for their slower totals; those runs
+   predate F-309's fix), then fill the soak row, update F-319, tick PLAN.
    Crash tests for F-309 and F-310 clean 12-28 (3,000 fault seeds and 1,000 kills per language, `~/n7-logs/crash-f309`).
 3. P2 at 40 GB with F-316's fix: done 12-29, all 8 R and D rows (RESULTS §13). 1000 B random: R WA 2.060 to 1.870 in 3,352 s, D 1.982 to
    1.867 in 10,203 s. G1 and G2 still met; G3 (F-315) and P2 wall time (F-307) still missed.
