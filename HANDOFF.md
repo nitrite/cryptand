@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-319 three are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-318 (R, D `verify` skips unreferenced records); 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-322 three are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-322 (`verify` slows as a file ages); 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -75,9 +75,12 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 3. P2 at 40 GB with F-316's fix: done 12-29, all 8 R and D rows (RESULTS §13). 1000 B random: R WA 2.060 to 1.870 in 3,352 s, D 1.982 to
    1.867 in 10,203 s. G1 and G2 still met; G3 (F-315) and P2 wall time (F-307) still missed.
 4. N8 (PLAN) comes first now (human 12-29): all its fixes, then the N7 soaks restart on that code.
-   F-318 fixed; its time on a 10^8 file is not measured. F-315 (and F-320, found with it) fixed, all suites green;
-   the 40 GB run that judges G3 and profiles F-307 is `~/f307.sh` on the remote (clone `~/n8`, logs `~/n8-logs`, db deleted at its end).
-   The old Java soak was stopped after 27 sound cycles; patho must be rerun on the final code. Kills (`tools/torture.py`) before the soaks restart.
+   Done: F-318 (63 GB aged file: R 518 s, J 1,217, D 1,264, all sound), F-320, F-321 (R lost unflushed rows when the disk refused a flush).
+   F-315: in code; R at 40 GB is 163.5 MB against 160, J and D to rerun. F-307: CPU cuts pushed (9c47404), about 12-29 % on short runs.
+   Running since 12-29 on the remote: `~/n8p2.sh 9c47404`, P2 40 GB in R, J, D one after the other (logs `~/n8-logs/p2-9c47404`, dbs deleted).
+   Then: judge G3 and G4 from it. What stays missed goes to the human with cause and number: G4 needs work in parallel (the engine uses one
+   CPU thread), J cannot meet 160 MB (the JVM alone takes most of it). After that: kills (`tools/torture.py`), soaks R, J, D (24 h each),
+   patho on the final code (`~/patho.sh` pins an old commit), close N7. F-322 (`verify` slows as a file ages) is open, S4.
 
 Carried to later milestones:
 - G3 is judged by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;
@@ -85,6 +88,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-29: N8: F-318, F-315, F-320, F-321 fixed; F-307 CPU cuts; every quick-gate stage and the attack test green. P2 40 GB reruns started.
 - 12-29: P2 40 GB rerun written up (R, D). A first R run was slow, probably because the remote Mac was in other use; its repeat was not.
 - 12-29: soaks read: D passed, R sound but grew, J leaked pages (F-319, fixed in J; R and D already did it right).
 - 12-27: F-316 fixed in R and D: tree 7 is written once per commit, not once per changed segment. P2 at 40 GB queued on the remote behind the soaks and crash tests.
