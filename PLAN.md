@@ -76,7 +76,8 @@ walks (F-240..F-251), so the three no longer run the same algorithm.
 | N4 | Delete the old machinery | done (12-23) |
 | N5 | Correctness: vectors, interop, fuzz, crash torture | done (12-24) |
 | N6 | Measure G1–G4 at 40 GB, tune | done (12-26, RESULTS §13); G3 and P2 wall time missed: F-315, F-307 |
-| N7 | Re-run scale and soak rungs | todo |
+| N7 | Re-run scale and soak rungs | in progress (Java soak and patho rerun left) |
+| N8 | Fix the misses: F-318, F-315, F-307 | todo, after N7 |
 
 ### N0 — Baseline and divergence map
 - 0.1 One P2 workload tool per language with identical output lines (Rust `p2`,
@@ -124,6 +125,15 @@ language, each in its own worktree)
 ### N7 — Rungs
 - Read rungs at 10^8, patho 10^6, soak 24 h per language. **Verify:** results
   in RESULTS.md, no regression past 1.0's numbers without a written reason.
+
+### N8 — Fix the misses (human 12-29; starts when N7 is closed)
+- 8.1 F-318: R and D `verify` check value-log records no row references, as J does. **Verify:** a damaged unreferenced record fails
+  `verify` in all three (the test fails without the fix); interop and trace gates green.
+- 8.2 F-315: split up the peak RSS in R, J and D, then bring it down. **Verify:** P2 at 40 GB, max RSS <= 160 MB (G3). The JVM alone
+  takes 141-247 MB, so J's limit goes to the human with the measured split.
+- 8.3 F-307: profile the steady phase first, then cut the wall time. **Verify:** P2 at 40 GB, 1000 B random, wall <= 1,602 s (G4),
+  G1 and G2 still met; what stays missed goes to the human with its cause and number.
+- A change to bytes on disk, a MUST or a vector goes to the human first.
 
 ## Out of scope
 - Publishing or tagging releases (human).
