@@ -5832,14 +5832,7 @@ public final class Engine implements AutoCloseable {
                             throw new IllegalStateException("a compaction ran out of its reserved segment ids");
                         }
                         int bits = target >= last2() ? sb.filterBitsLast : sb.filterBitsUpper;
-                        long most = 0;
-                        for (SegmentMeta m : inputs) {
-                            most += m.pages;
-                        }
-                        // Filter and inner pages come on top of the leaves.
-                        long cap = (targetBytes + targetBytes / 8 + sb.pageSize() - 1) / sb.pageSize();
-                        builder = SegmentBuilder.reserving(pager, ids[nextId++], target, group, bits,
-                                (int) Math.min(cap, most) + 8);
+                        builder = SegmentBuilder.reserving(pager, ids[nextId++], target, group, bits, expectedPages());
                     }
                     builder.add(out);
                     n += recordBytes(out);
@@ -5853,6 +5846,32 @@ public final class Engine implements AutoCloseable {
             }
             done = true;
             return n;
+        }
+
+        /**
+         * Room for the next output. Filter and inner pages come on top of the leaves. Full outputs of a level
+         * come out the same size: one page more than that, and the gap a retired one left does not fit (F-323).
+         */
+        private int expectedPages() {
+            long cap = targetBytes / sb.pageSize();
+            long most = (targetBytes + targetBytes / 8 + sb.pageSize() - 1) / sb.pageSize() + 8;
+            long full = 0;
+            for (SegmentMeta m : manifest.all()) {
+                if (m.level == target && m.pages > cap && m.pages < most) {
+                    full = Math.max(full, m.pages);
+                }
+            }
+            long left = 0;
+            for (SegmentMeta m : inputs) {
+                left += m.pages;
+            }
+            for (SegmentMeta m : outputs) {
+                left -= m.pages;
+                if (m.pages > cap && m.pages < most) {
+                    full = Math.max(full, m.pages);
+                }
+            }
+            return (int) Math.min(full == 0 ? most : full, Math.max(0, left) + 8);
         }
 
         /** Finishes the output being built; free in tree 1 until {@link #publish} (01 §6, F-319). */

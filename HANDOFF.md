@@ -1,6 +1,6 @@
 # HANDOFF — Cryptand 2 (one algorithm, WA 1.x)
 
-## State (2026-12-29)
+## State (2026-12-30)
 
 - N3 is done and merged into `dart-storage`: R 534e9a9, J 60c38ab, D 132f736. `tools/gate.sh quick` green on the merge
   (6c05836), interop, 3x3 multiproc and op-log hops included.
@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-322 three are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-322 (`verify` slows as a file ages); 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-323 four are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-323 (J, D rerun pending), F-322 (`verify` slows as a file ages); 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -76,10 +76,11 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    1.867 in 10,203 s. G1 and G2 still met; G3 (F-315) and P2 wall time (F-307) still missed.
 4. N8 (PLAN) comes first now (human 12-29): all its fixes, then the N7 soaks restart on that code.
    Done: F-318 (63 GB aged file: R 518 s, J 1,217, D 1,264, all sound), F-320, F-321 (R lost unflushed rows when the disk refused a flush).
-   F-315: in code; R at 40 GB is 163.5 MB against 160, J and D to rerun. F-307: CPU cuts pushed (9c47404), about 12-29 % on short runs.
-   Running since 12-29 on the remote: `~/n8p2.sh 9c47404`, P2 40 GB in R, J, D one after the other (logs `~/n8-logs/p2-9c47404`, dbs deleted).
-   Then: judge G3 and G4 from it. What stays missed goes to the human with cause and number: G4 needs work in parallel (the engine uses one
-   CPU thread), J cannot meet 160 MB (the JVM alone takes most of it). After that: kills (`tools/torture.py`), soaks R, J, D (24 h each),
+   P2 40 GB on 9c47404 done 12-30 (logs `~/n8-logs/p2-9c47404`, dbs deleted): R 3,081 s / 165 MB, J 8,540 s / 351 MB, D 9,506 s / 266 MB.
+   They also broke G2 (71.0-71.3 GB against 70.75): F-323, from F-315's fix, fixed; R rerun 69.94 GB, 2,660 s, 166 MB.
+   Running on the remote since 12-30: J and D again on the F-323 commit (`~/n8jd.sh`, logs `~/n8-logs/p2-<commit>`): check peak file.
+   G3 (160 MB) and G4 (1,602 s) are missed in all three; causes in F-307 and F-315. The human decides: accept, or move
+   collection and compaction to a second thread. After that: kills (`tools/torture.py`), soaks R, J, D (24 h each),
    patho on the final code (`~/patho.sh` pins an old commit), close N7. F-322 (`verify` slows as a file ages) is open, S4.
 
 Carried to later milestones:
@@ -88,6 +89,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-30: P2 40 GB on 9c47404 read: R, J and D all miss G3 and G4, and missed G2 (F-323, fixed; every quick-gate stage green).
 - 12-29: N8: F-318, F-315, F-320, F-321 fixed; F-307 CPU cuts; every quick-gate stage and the attack test green. P2 40 GB reruns started.
 - 12-29: P2 40 GB rerun written up (R, D). A first R run was slow, probably because the remote Mac was in other use; its repeat was not.
 - 12-29: soaks read: D passed, R sound but grew, J leaked pages (F-319, fixed in J; R and D already did it right).

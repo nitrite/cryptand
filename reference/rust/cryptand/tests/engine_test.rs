@@ -1087,3 +1087,24 @@ fn an_output_that_outgrows_its_reservation_moves() {
     let r = e.verify().unwrap();
     assert!(r.ok(), "{:?}", r.findings);
 }
+
+/// F-323: full outputs of a level come out the same size. Reserving more than
+/// that left gaps none of them fitted, and a 40 GB file outgrew 1.75x live.
+#[test]
+fn full_outputs_reserve_the_size_they_fill() {
+    let (_t, mut e) = engine("f323", Profile::Desktop);
+    e.sb.segment_target_bytes = 64 << 10;
+    for i in 0..20_000i64 {
+        e.put(T, &Value::NitriteId(i * 7919 % 20_000 + 1), &[i as u8; 60]).unwrap();
+        if i == 10_000 {
+            e.flush().unwrap();
+        }
+    }
+    e.flush().unwrap();
+    e.pager.alloc_trace = Some(Vec::new());
+    e.compact().unwrap();
+    let taken = e.pager.alloc_trace.take().unwrap();
+    let refs = e.all_refs().unwrap();
+    let exact = refs.iter().filter(|r| taken.contains(&(r.start_page, r.pages))).count();
+    assert!(refs.len() > 10 && exact * 2 > refs.len(), "{exact} of {} exact", refs.len());
+}

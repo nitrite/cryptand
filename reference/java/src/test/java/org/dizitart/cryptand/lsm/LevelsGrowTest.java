@@ -97,6 +97,35 @@ class LevelsGrowTest {
         }
     }
 
+    /** F-323: full outputs of a level come out the same size; reserving more left gaps none of them fitted. */
+    @Test
+    void fullOutputsReserveTheSizeTheyFill(@TempDir Path dir) {
+        Engine.Options o = new Engine.Options();
+        o.durability = Superblock.Durability.NONE;
+        Engine e = Engine.create(dir.resolve("db.cff"), o);
+        try {
+            e.superblock().segmentTargetBytes = 64 << 10;
+            byte[] v = new byte[60];
+            for (int i = 0; i < 20000; i++) {
+                e.batch().put(16, key(i * 7919 % 20000 + 1), v).commit();
+                if (i == 10000) {
+                    e.commitNow(true);
+                }
+            }
+            e.commitNow(true);
+            var taken = new java.util.ArrayList<long[]>();
+            e.pager().allocTrace = taken;
+            e.compact();
+            e.pager().allocTrace = null;
+            var refs = e.manifest().all();
+            long exact = refs.stream()
+                    .filter(r -> taken.stream().anyMatch(t -> t[0] == r.startPage && t[1] == r.pages)).count();
+            assertTrue(refs.size() > 10 && exact * 2 > refs.size(), exact + " of " + refs.size() + " exact");
+        } finally {
+            e.close();
+        }
+    }
+
     private static byte[] key(int k) {
         return Cke.encode(new Value.NitriteId(k));
     }

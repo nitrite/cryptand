@@ -89,10 +89,18 @@ final class _CJob implements _Job {
   SegmentBuilder _open() {
     if (out case final b?) return b;
     final b = e._builderId(level: target, group: group, id: _id());
-    final cap = (e._segTarget + e._segTarget ~/ 8 + e.pageSize - 1) ~/ e.pageSize;
-    final most = inputs.fold(0, (a, r) => a + r.pages);
-    // Filter and inner pages come on top of the leaves.
-    _reserve((most < cap ? most : cap) + 8);
+    // Filter and inner pages come on top of the leaves. Full outputs of a level
+    // come out the same size: one page more than that, and the gap a retired one
+    // left does not fit (F-323).
+    final cap = e._segTarget ~/ e.pageSize;
+    final most = (e._segTarget + e._segTarget ~/ 8 + e.pageSize - 1) ~/ e.pageSize + 8;
+    var full = 0;
+    for (final r in e.refsAt(target).followedBy(outputs)) {
+      if (r.pages > cap && r.pages < most) full = math.max(full, r.pages);
+    }
+    final done = outputs.fold(0, (a, r) => a + r.pages);
+    final left = math.max(0, inputs.fold(0, (a, r) => a + r.pages) - done) + 8;
+    _reserve(math.min(full == 0 ? most : full, left));
     b.streamTo(null, (i, page) {
       if (i >= _reserved) _grow(i);
       e.store.writeInExtent(_start + i, page);

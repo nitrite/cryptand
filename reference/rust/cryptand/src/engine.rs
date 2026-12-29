@@ -3505,9 +3505,15 @@ impl Engine {
                     )?;
                     b.commit_id = self.sb.commit_id + 1;
                     let ps = self.pager.page_size as u64;
+                    // Filter and inner pages come on top of the leaves. Full outputs of a
+                    // level come out the same size: one page more than that, and the gap
+                    // a retired one left does not fit (F-323).
+                    let (cap, most) = (job.cap_bytes / ps, (job.cap_bytes + job.cap_bytes / 8).div_ceil(ps) + 8);
+                    let level = self.refs_at(job.target_level)?;
+                    let full = level.iter().chain(&job.outputs).map(|r| r.pages as u64).filter(|n| (cap + 1..most).contains(n)).max();
                     let inputs: u64 = job.inputs.iter().map(|r| r.pages as u64).sum();
-                    // Filter and inner pages come on top of the leaves.
-                    let expect = (job.cap_bytes + job.cap_bytes / 8).div_ceil(ps).min(inputs) + 8;
+                    let done: u64 = job.outputs.iter().map(|r| r.pages as u64).sum();
+                    let expect = full.unwrap_or(most).min(inputs.saturating_sub(done) + 8);
                     let (pages, hashes) = std::mem::take(&mut self.extent_buf);
                     b.reuse(pages, (1 << 20) + ps as usize);
                     b.reuse_hashes(hashes, (expect * ps / 32) as usize); // about the smallest cell

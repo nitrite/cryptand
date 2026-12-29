@@ -321,6 +321,23 @@ void main() {
     expect(e.verifyStructure().findings, isEmpty);
   });
 
+  test('F-323: full outputs reserve the size they fill', () async {
+    // Reserving more left gaps none of them fitted.
+    final e = Engine(segmentTargetBytes: 64 << 10);
+    for (var i = 0; i < 20000; i++) {
+      await e.put(t, CNitriteId(i * 7919 % 20000 + 1), Uint8List(60));
+      if (i == 10000) await e.flush();
+    }
+    await e.flush();
+    final taken = e.store.allocTrace = [];
+    await e.compact();
+    e.store.allocTrace = null;
+    final refs = e.manifest.all.toList();
+    final exact = refs.where((r) => taken.contains((r.startPage, r.pages))).length;
+    expect(refs.length, greaterThan(10));
+    expect(exact * 2, greaterThan(refs.length)); // a filter rounds to a page either way
+  });
+
   test('F-309: overlapping range deletes match the model, scans and compaction', () async {
     // Nested, overlapping and touching ranges in two trees; the range deletes
     // go in the same pass, so a row kept in error shows.
