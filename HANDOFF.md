@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-323 four are open: F-307 (P2 40 GB wall time), F-315 (peak RSS), F-323 (J, D rerun pending), F-322 (`verify` slows as a file ages); 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-323 only F-322 (`verify` slows as a file ages) is open; F-307 (P2 40 GB wall time) and F-315 (peak RSS) are accepted misses; 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -42,6 +42,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Decisions in force (human)
 
+- G3 (160 MB) and G4 (1,602 s) stay as targets; missing them does not hold the release work back (human 12-30).
 - `tools/soak.py` judges file size by `space_bound` (1.75x live + 3 segments), not by 10 % growth (human 12-29).
 - `tombstone_count` counts DELETE only (04 §2); after corruption, background maintenance stays stopped until reopen, fine for 1.0
   (F-283, 13 §4) (human 12-23).
@@ -66,22 +67,15 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    `design/`, `adoption/rollout.md` and README describe CFF 2.0. Crash tests on 29be2a9 clean 12-26 (`~/n6-logs/crash2`).
    The full gate on aa627e0 found F-317 (Dart), fixed; every other stage was green, 200 kills per language included.
    N6 done: 11 §6 keeps 1.5x and 0.3 (human 12-26).
-2. N7: rungs done 12-26 (RESULTS §11). Soaks ended 12-28 (f57c575): Dart passed (45 cycles). Rust passed: 38 sound cycles, and the
-   file is judged by the space bound now, not 10 % growth (RESULTS §11). Java failed at cycle 4: leaked pages, F-319, fixed 12-29.
-   The Java soak must be rerun on the fix: running on the remote since 12-29 04:27, 24 h (`~/n7j.sh`, clone `~/n7j`, logs `~/n7j-logs`).
-   When it passes, close N7 (human 12-29): patho 10^6 in R and J, 1.0 against now, is queued behind the soak (`~/patho.sh`, logs `~/patho-logs`,
-   clones `~/patho`, delete after): RESULTS §11 gives no reason for their slower totals, and those runs predate F-309's fix. Then fill the soak row, update F-319, tick PLAN.
-   Crash tests for F-309 and F-310 clean 12-28 (3,000 fault seeds and 1,000 kills per language, `~/n7-logs/crash-f309`).
+2. N7: rungs done 12-26 (RESULTS §11). The 12-28 soaks (f57c575) are replaced by new ones on eed0cc9, R, J, D, 24 h each. Running on the
+   remote since 12-30 10:13: `~/n8final.sh eed0cc9`, status and logs `~/n8-logs/final-eed0cc9` (`STATUS`, `crash/`, `soak/`): crash tests
+   (3,000 fault seeds, 1,000 kills per language), then the soaks in `~/n8`, then patho 10^6 in R and J, 1.0 against eed0cc9 (`~/patho-logs`).
+   It stops with HELD if a crash test fails. About 4 days. Then fill the RESULTS §11 soak table, give the patho reason, update F-319, tick PLAN, close N7.
 3. P2 at 40 GB with F-316's fix: done 12-29, all 8 R and D rows (RESULTS §13). 1000 B random: R WA 2.060 to 1.870 in 3,352 s, D 1.982 to
    1.867 in 10,203 s. G1 and G2 still met; G3 (F-315) and P2 wall time (F-307) still missed.
-4. N8 (PLAN) comes first now (human 12-29): all its fixes, then the N7 soaks restart on that code.
-   Done: F-318 (63 GB aged file: R 518 s, J 1,217, D 1,264, all sound), F-320, F-321 (R lost unflushed rows when the disk refused a flush).
-   P2 40 GB on 9c47404 done 12-30 (logs `~/n8-logs/p2-9c47404`, dbs deleted): R 3,081 s / 165 MB, J 8,540 s / 351 MB, D 9,506 s / 266 MB.
-   They also broke G2 (71.0-71.3 GB against 70.75): F-323, from F-315's fix, fixed; R rerun 69.94 GB, 2,660 s, 166 MB.
-   Running on the remote since 12-30: J and D again on the F-323 commit (`~/n8jd.sh`, logs `~/n8-logs/p2-<commit>`): check peak file.
-   G3 (160 MB) and G4 (1,602 s) are missed in all three; causes in F-307 and F-315. The human decides: accept, or move
-   collection and compaction to a second thread. After that: kills (`tools/torture.py`), soaks R, J, D (24 h each),
-   patho on the final code (`~/patho.sh` pins an old commit), close N7. F-322 (`verify` slows as a file ages) is open, S4.
+4. N8 done 12-30: F-318, F-320, F-321, F-323 fixed. P2 40 GB 1000 B random on eed0cc9 (RESULTS §13): R 2,660 s / 166 MB, J 8,457 / 347,
+   D 9,491 / 268; G1 and G2 met. G3 and G4 missed; the human kept both targets and accepted the misses (12-30). F-322 is open, S4.
+   F-323 left R's compaction 2.9 GB more to write at 40 GB (WA 1.873 to 1.886), cause not traced.
 
 Carried to later milestones:
 - G3 is judged by the OS's max RSS, not the JVM's figure; R syncs with F_FULLFSYNC on macOS, J with fsync (10 §7), so times are not like for like;
@@ -89,6 +83,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-30: N8 closed; J and D under the size bound again; crash tests, soaks and patho started on eed0cc9. CI red only for want of macOS runners.
 - 12-30: P2 40 GB on 9c47404 read: R, J and D all miss G3 and G4, and missed G2 (F-323, fixed; every quick-gate stage green).
 - 12-29: N8: F-318, F-315, F-320, F-321 fixed; F-307 CPU cuts; every quick-gate stage and the attack test green. P2 40 GB reruns started.
 - 12-29: P2 40 GB rerun written up (R, D). A first R run was slow, probably because the remote Mac was in other use; its repeat was not.

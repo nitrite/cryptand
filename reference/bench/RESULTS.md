@@ -503,6 +503,19 @@ likely cause; what ran was not recorded.
 | | Java | 0.526 | 0.551 | 0.559 | 67.31 | 70.32 | 380 | 3 274 |
 | | Dart | 0.523 | 0.548 | 0.556 | 67.18 | 70.32 | 242 | 3 455 |
 
+**Rerun after N8** (12-30, 1000 B random only, eed0cc9: F-315, F-307 and F-323; logs remote `~/n8-logs/p2-fit`, `p2-eed0cc9`):
+
+| | total WA | steady WA | peak file, GB | bound, GB | max RSS, MB | wall, s |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust | 1.886 | 2.125 | 69.94 | 70.75 | 166 | 2 660 |
+| Java | 1.909 | 2.143 | 69.74 | 70.75 | 347 | 8 457 |
+| Dart | 1.890 | 2.130 | 70.11 | 70.75 | 268 | 9 491 |
+
+G1 and G2 are met. G3 and G4 are still missed in all three. The human kept both targets and accepted the misses (12-30). G4: processor
+time alone is over 1 602 s (R 2 282, J 10 167, D 9 083, user + sys) and collection and compaction share the writer's thread; a second
+thread might bring R close, not J or D. RocksDB ran with its default memory budget, not 160 MB. G3: the JVM alone takes 141-247 MB; D's
+excess is not explained.
+
 | goal | limit | result |
 |---|---|---|
 | G1 write amplification | total <= 2.3 random, <= 1.5 JSON; load <= 1.2 | **met** in all 12: worst 1.882, 0.920 and 1.171. The limit was set for 4 GB; it holds at 40 GB too |
