@@ -42,7 +42,7 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 
 ## Decisions in force (human)
 
-- G3 (160 MB) and G4 (1,602 s) stay as targets; missing them does not hold the release work back (human 12-30).
+- G3 (160 MB) and G4 (1,602 s) stay as targets; the misses are recorded and N8 goes no further on them (human 12-30).
 - `tools/soak.py` judges file size by `space_bound` (1.75x live + 3 segments), not by 10 % growth (human 12-29).
 - `tombstone_count` counts DELETE only (04 §2); after corruption, background maintenance stays stopped until reopen, fine for 1.0
   (F-283, 13 §4) (human 12-23).
@@ -83,7 +83,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
-- 12-30: N8 closed; J and D under the size bound again; crash tests, soaks and patho started on eed0cc9. CI red only for want of macOS runners.
+- 12-30: N8 closed; fuzz (60 s per target) clean on eed0cc9; J and D under the size bound again; crash tests, soaks and patho started on eed0cc9. CI red only for want of macOS runners.
 - 12-30: P2 40 GB on 9c47404 read: R, J and D all miss G3 and G4, and missed G2 (F-323, fixed; every quick-gate stage green).
 - 12-29: N8: F-318, F-315, F-320, F-321 fixed; F-307 CPU cuts; every quick-gate stage and the attack test green. P2 40 GB reruns started.
 - 12-29: P2 40 GB rerun written up (R, D). A first R run was slow, probably because the remote Mac was in other use; its repeat was not.
