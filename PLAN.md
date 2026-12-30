@@ -76,7 +76,7 @@ walks (F-240..F-251), so the three no longer run the same algorithm.
 | N4 | Delete the old machinery | done (12-23) |
 | N5 | Correctness: vectors, interop, fuzz, crash torture | done (12-24) |
 | N6 | Measure G1–G4 at 40 GB, tune | done (12-26, RESULTS §13); G3 and P2 wall time missed: F-315, F-307 |
-| N7 | Re-run scale and soak rungs | in progress (all three soaks and patho rerun on eed0cc9) |
+| N7 | Re-run scale and soak rungs | in progress (all three soaks and patho rerun on a1b97c3) |
 | N8 | Fix the misses: F-318, F-315, F-307 | done (12-30): F-318 fixed; G1, G2 met; G3, G4 missed, accepted by the human: F-315, F-307 |
 
 ### N0 — Baseline and divergence map

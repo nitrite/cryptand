@@ -20,7 +20,7 @@
   F-291 (S0): counts of unflushed rows were published and outlived a crash. `tools/fuzz.sh` found F-297 and F-298.
 - Backup is rewritten in all three (F-300): a copy of the last commit's pages plus a new superblock. The op-log checkers open and
   compare every backup.
-- FINDINGS: in F-252..F-323 only F-322 (`verify` slows as a file ages) is open; F-307 (P2 40 GB wall time) and F-315 (peak RSS) are accepted misses; 16 older rows (F-003..F-234) still read open or suspect.
+- FINDINGS: in F-252..F-324 only F-322 (`verify` slows as a file ages) is open; F-307 (P2 40 GB wall time) and F-315 (peak RSS) are accepted misses; 16 older rows (F-003..F-234) still read open or suspect.
 
 ## Must-keep (any Dart rewrite or refactor)
 
@@ -67,10 +67,10 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
    `design/`, `adoption/rollout.md` and README describe CFF 2.0. Crash tests on 29be2a9 clean 12-26 (`~/n6-logs/crash2`).
    The full gate on aa627e0 found F-317 (Dart), fixed; every other stage was green, 200 kills per language included.
    N6 done: 11 §6 keeps 1.5x and 0.3 (human 12-26).
-2. N7: rungs done 12-26 (RESULTS §11). The 12-28 soaks (f57c575) are replaced by new ones on eed0cc9, R, J, D, 24 h each. Running on the
-   remote since 12-30 10:13: `~/n8final.sh eed0cc9`, status and logs `~/n8-logs/final-eed0cc9` (`STATUS`, `crash/`, `soak/`): crash tests
-   (3,000 fault seeds, 1,000 kills per language), then the soaks in `~/n8`, then patho 10^6 in R and J, 1.0 against eed0cc9 (`~/patho-logs`).
-   It stops with HELD if a crash test fails. About 4 days. Then fill the RESULTS §11 soak table, give the patho reason, update F-319, tick PLAN, close N7.
+2. N7: rungs done 12-26 (RESULTS §11). The 12-28 soaks (f57c575) are replaced by new ones on a1b97c3, R, J, D, 24 h each. Running on the
+   remote since 12-30 13:37: `~/n8final.sh a1b97c3`, status and logs `~/n8-logs/final-a1b97c3` (`STATUS`, `crash/`, `soak/`): crash tests
+   (3,000 fault seeds, 1,000 kills per language), then the soaks in `~/n8`, then patho 10^6 in R and J, 1.0 against a1b97c3 (`~/patho-logs`).
+   The first try, on eed0cc9, had 1 failure in all its crash tests (J, F-324, fixed in J and D). It stops with HELD if a crash test fails. About 4 days. Then fill the RESULTS §11 soak table, give the patho reason, update F-319, tick PLAN, close N7.
 3. P2 at 40 GB with F-316's fix: done 12-29, all 8 R and D rows (RESULTS §13). 1000 B random: R WA 2.060 to 1.870 in 3,352 s, D 1.982 to
    1.867 in 10,203 s. G1 and G2 still met; G3 (F-315) and P2 wall time (F-307) still missed.
 4. N8 done 12-30: F-318, F-320, F-321, F-323 fixed. P2 40 GB 1000 B random on eed0cc9 (RESULTS §13): R 2,660 s / 166 MB, J 8,457 / 347,
@@ -83,6 +83,7 @@ Carried to later milestones:
 
 ## Log (older entries: git log -p HANDOFF.md)
 
+- 12-30: crash tests on eed0cc9 found F-324 (J, D: a refused file growth leaked its pages); fixed, quick gate green, crash tests and soaks restarted on a1b97c3.
 - 12-30: N8 closed; fuzz (60 s per target) clean on eed0cc9; J and D under the size bound again; crash tests, soaks and patho started on eed0cc9. CI red only for want of macOS runners.
 - 12-30: P2 40 GB on 9c47404 read: R, J and D all miss G3 and G4, and missed G2 (F-323, fixed; every quick-gate stage green).
 - 12-29: N8: F-318, F-315, F-320, F-321 fixed; F-307 CPU cuts; every quick-gate stage and the attack test green. P2 40 GB reruns started.
