@@ -629,9 +629,9 @@ final class PageStore {
       _pageCount = _pages.length;
       return;
     }
+    final want = (_pageCount + pages) * pageSize;
+    if (file!.lengthSync() < want) file!.truncateSync(want); // F-324: first, it can fail
     _pageCount += pages;
-    final want = _pageCount * pageSize;
-    if (file!.lengthSync() < want) file!.truncateSync(want);
   }
 
   /// A reused page starts blank in memory. On a file it is left as it was:

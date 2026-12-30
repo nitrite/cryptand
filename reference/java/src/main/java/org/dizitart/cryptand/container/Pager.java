@@ -568,8 +568,8 @@ public final class Pager {
             diagGrow(pages);
         }
         long start = pageCount;
+        extendFile(start + pages); // F-324: first, it can fail
         pageCount += pages;
-        extendFile();
         return start;
     }
 
@@ -581,8 +581,8 @@ public final class Pager {
      * about 8 MB of device writes per fsync (SyncCost "sparse": 1.129 against
      * 1.004 here; P2 load WA 1.280 against Rust's 1.110).
      */
-    private void extendFile() {
-        long want = (pageCount + GROW_CHUNK_PAGES - 1) / GROW_CHUNK_PAGES * GROW_CHUNK_PAGES * pageSize;
+    private void extendFile(long pages) {
+        long want = (pages + GROW_CHUNK_PAGES - 1) / GROW_CHUNK_PAGES * GROW_CHUNK_PAGES * pageSize;
         if (want <= fileLength || NO_EXTEND) {
             return;
         }
@@ -834,8 +834,8 @@ public final class Pager {
             throw new InvalidArgumentException("an extent is at least one page, asked for " + pages);
         }
         long start = pageCount;
+        extendFile(start + pages); // F-324: first, it can fail
         pageCount += pages;
-        extendFile();
         unpublished.put(start, pages);
         if (allocTrace != null) {
             allocTrace.add(new long[] {start, pages});

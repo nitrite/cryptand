@@ -350,6 +350,26 @@ class FaultTest {
         }
     }
 
+    /** F-324: growing the file raised page_count before the write that failed; nothing owned those pages. */
+    @Test
+    void aGrowthThatFailsLeaksNoPage(@TempDir Path dir) throws Exception {
+        Path path = dir.resolve("f324");
+        Engine e = Engine.create(path, options(false, true));
+        try {
+            Faults.Plan p = new Faults.Plan();
+            p.enospcAtWrite = 0; // the first value-log extent grows the file
+            Faults.arm(path, p);
+            org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                    () -> e.batch().put(TREE, k(1), filled(3000, (byte) 1)).commit());
+            Faults.disarm(path);
+            e.batch().put(TREE, k(2), filled(8, (byte) 2)).commit(); // inline: opens no extent
+            var bad = org.dizitart.cryptand.ops.Verify.run(e).findings();
+            assertTrue(bad.isEmpty(), bad.size() + " findings");
+        } finally {
+            e.close();
+        }
+    }
+
     /** F-321: a flush the disk refuses keeps its rows and gives back its pages. */
     @Test
     void aFlushThatFailsKeepsItsRows(@TempDir Path dir) throws Exception {

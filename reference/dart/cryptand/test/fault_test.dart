@@ -496,6 +496,21 @@ void main() {
     }
   });
 
+  /// F-324: page_count was raised before the growth that failed; nothing owned those pages.
+  test('a growth that fails leaks no page', () {
+    final dir = Directory.systemTemp.createTempSync('f324-');
+    final f = (File('${dir.path}/db')..writeAsBytesSync(Uint8List(8192))).openSync();
+    try {
+      final s = PageStore.onFile(f, pageSize: 4096, pageCount: 2); // read-only: it cannot grow
+      expect(() => s.allocExtent(8), throwsA(isA<FileSystemException>()));
+      expect(s.allocFresh, throwsA(isA<FileSystemException>()));
+      expect(s.pageCount, 2);
+    } finally {
+      f.closeSync();
+      dir.deleteSync(recursive: true);
+    }
+  });
+
   /// F-321: a flush the disk refuses keeps its rows and gives back its pages.
   test('a flush that fails keeps its rows', () async {
     final dir = Directory.systemTemp.createTempSync('f321-');
