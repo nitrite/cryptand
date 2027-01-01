@@ -70,7 +70,9 @@ F-137 key-on-plaintext refusal; F-138 `uvar() < 0 ||` checks; `_writeOwnerOnly`
 2. N7: rungs done 12-26 (RESULTS §11). The 12-28 soaks (f57c575) are replaced by new ones on a1b97c3, R, J, D, 24 h each. Running on the
    remote since 12-30 13:37: `~/n8final.sh a1b97c3`, status and logs `~/n8-logs/final-a1b97c3` (`STATUS`, `crash/`, `soak/`): crash tests
    (3,000 fault seeds, 1,000 kills per language), then the soaks in `~/n8`, then patho 10^6 in R and J, 1.0 against a1b97c3 (`~/patho-logs`).
-   The first try, on eed0cc9, had 1 failure in all its crash tests (J, F-324, fixed in J and D). On a1b97c3 they are clean (0 failures); the soaks started 12-30 16:24. About 4 days. Then fill the RESULTS §11 soak table, give the patho reason, update F-319, tick PLAN, close N7.
+   The first try, on eed0cc9, had 1 failure in all its crash tests (J, F-324, fixed in J and D). On a1b97c3 they are clean (0 failures).
+   Soaks there: R passed 12-31 (61 cycles, peak 44.4 GB of 64.0 allowed), J passed 1-1 (40 cycles, 75.7 of 97.0), every `verify` sound;
+   D started 1-1 17:37. About 4 days. Then fill the RESULTS §11 soak table, give the patho reason, update F-319, tick PLAN, close N7.
 3. P2 at 40 GB with F-316's fix: done 12-29, all 8 R and D rows (RESULTS §13). 1000 B random: R WA 2.060 to 1.870 in 3,352 s, D 1.982 to
    1.867 in 10,203 s. G1 and G2 still met; G3 (F-315) and P2 wall time (F-307) still missed.
 4. N8 done 12-30: F-318, F-320, F-321, F-323 fixed. P2 40 GB 1000 B random on eed0cc9 (RESULTS §13): R 2,660 s / 166 MB, J 8,457 / 347,
